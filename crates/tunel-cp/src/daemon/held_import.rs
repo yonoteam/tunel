@@ -123,10 +123,8 @@ impl Cp {
         // The same per-model gate every other lifecycle operation takes, so two
         // daemon threads cannot drain one model at once and write its pending
         // marks twice.
-        // Only the local gate is taken. It serialises with this daemon's stops,
-        // not with a one-shot command in another process.
         let gate = self.lifecycle.gate(model_id);
-        let draining = gate.lock();
+        let draining: LocalClaim<'_> = gate.lock();
         self.discharge_import_locked(&draining);
         if !self.marks_may_follow(model_id) {
             return;
@@ -385,10 +383,8 @@ impl Cp {
         if !self.shims.is_bound() {
             return;
         }
-        // Only the local gate is taken. It serialises with this daemon's stops,
-        // not with a one-shot command in another process.
         let gate = self.lifecycle.gate(model_id);
-        let importing = gate.lock();
+        let importing: LocalClaim<'_> = gate.lock();
         self.import_held_items(model_id, &items);
         if !self.marks_may_follow(model_id) {
             return;
@@ -566,7 +562,7 @@ impl Cp {
             Ok(held) => held,
             Err(why) => {
                 tracing::warn!(model_id, path = %path.display(), %why, "the harness's transcript could not be read");
-                let body = transcript::unreadable_body(now_ms(), &why.0);
+                let body = transcript::unreadable_body(now_ms(), &why);
                 return self.publish_imported(model_id, body);
             }
         };
@@ -582,7 +578,7 @@ impl Cp {
     ///
     /// **Both importers share it on purpose.** What the operator sees of a
     /// keyboard period (the boundary record that explains it, which records
-    /// are inline and which are behind the gap marker, and the marking of a
+    /// are inline and which are older history, and the marking of a
     /// message with no reply) is decided here, in one place, so a thread
     /// import and a transcript import produce the same records without two
     /// implementations having to agree. Only `body_of` differs, because a
@@ -600,7 +596,7 @@ impl Cp {
             return true;
         }
         // The reconstructed boundary record is published, not stored silently,
-        // because it explains every record after it, and behind the gap marker
+        // because it explains every record after it, and in older history
         // nobody would read it. No component observed this boundary. It is
         // inferred from the period's first timestamp, which is why it is an
         // imported record and not a lifecycle mark.
@@ -667,15 +663,15 @@ impl Cp {
             Err(err) => {
                 tracing::warn!(model_id, error = %err, "an imported record could not be written to the trace");
                 self.trace
-                    .notify(&self.outbox, None, PushKind::TraceStoreFailed);
+                    .notify(&self.outbox, None, None, PushKind::TraceStoreFailed);
                 false
             }
         }
     }
 
     /// Stores one imported record and delivers it to no device. Through
-    /// `Outbox::append_silently`, this places the held period behind the
-    /// phone's gap marker rather than on the operator's screen.
+    /// `Outbox::append_silently`, this leaves the held period in older
+    /// history rather than on the operator's screen.
     fn append_imported_silently(&self, model_id: &str, body: serde_json::Value) -> bool {
         let channel = format!("trace/{model_id}");
         match self
@@ -686,7 +682,7 @@ impl Cp {
             Err(err) => {
                 tracing::warn!(model_id, error = %err, "an imported record could not be written to the trace");
                 self.trace
-                    .notify(&self.outbox, None, PushKind::TraceStoreFailed);
+                    .notify(&self.outbox, None, None, PushKind::TraceStoreFailed);
                 false
             }
         }

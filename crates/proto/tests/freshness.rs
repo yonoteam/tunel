@@ -146,8 +146,6 @@ fn an_entry_older_than_the_window_is_gone_after_a_reopen() {
     );
 }
 
-/// Backdates the entry naming `nonce`, leaving every other line alone.
-///
 /// It edits the file the log wrote rather than composing one, so the test
 /// depends on the format only for the name of the time field.
 fn age_on_disk(path: &std::path::Path, nonce: &str) {

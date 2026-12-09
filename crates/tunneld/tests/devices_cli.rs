@@ -91,7 +91,7 @@ fn wg_calls(dir: &Path) -> Vec<String> {
 }
 
 /// The helper bounds the accept so a revoke that never dials fails instead of hanging
-/// the test. Return the received request when the thread joins.
+/// the test.
 fn fake_admin_socket(path: &Path) -> std::thread::JoinHandle<Option<String>> {
     let path = installer_fixture::relative(path);
     assert!(path.is_relative(), "socket path must be relative: {path:?}");

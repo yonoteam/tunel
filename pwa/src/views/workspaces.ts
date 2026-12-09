@@ -1,7 +1,10 @@
+import { linkIndicator } from './link-indicator.js';
 import { groupWorkspaces, workspaceRoute } from '../model/workspaces.js';
 import type { ActivityRow, DiskWarning, WorkspaceGroup } from '../model/types.js';
 import type { BulkRemovalState } from '../model/bulk-removal.js';
-import { dismissible, el, metaLine, stateWord } from './parts.js';
+import { dismissible, el, metaLine, stateWord, unfold } from './parts.js';
+import { rowReasonSentence } from '../model/server-words.js';
+import { EXPLAIN_LEAD } from '../model/trace-words.js';
 import { gearIcon, notificationButton, renderHomeFeedback, warnIcon } from './list.js';
 import { renderDeployCard, type DeployOverlayView } from './deploy.js';
 import { renderRootSlot, type RootOverlayView } from './root-card.js';
@@ -15,9 +18,10 @@ import { descendants } from '../model/workspaces.js';
 export interface WorkspacesViewOptions {
   readonly warnings?: readonly DiskWarning[];
   readonly connState?: string;
+  readonly recording?: boolean;
   /** Key launch dismissal by nonce so one outcome cannot hide the next.
    * Legacy string notices use their own text as the key. */
-  readonly notice?: string | { readonly text: string; readonly key: string };
+  readonly notice?: string | { readonly text: string; readonly key: string; readonly detail?: string };
   readonly list?: ListView;
   readonly deploy?: DeployOverlayView;
   /** Pending root-command approval or its outcome. */
@@ -78,6 +82,7 @@ function renderHomeDeploy(
   const previous = slot.querySelector('[data-deploy-request]') as HTMLElement | null;
   const node = deploy ? renderDeployCard(deploy.card, handlers, {
     result: deploy.result, verifying: deploy.verifying, pinError: deploy.pinError, checking: deploy.checking,
+    declining: deploy.declining, approved: deploy.approved,
     now, previous,
   }) : null;
   if (node === previous) return;
@@ -85,13 +90,19 @@ function renderHomeDeploy(
   if (node) slot.appendChild(node);
 }
 
-/** Return null once the operator has dismissed this key. */
-function haltBanner(text: string, marker: string, key: string): HTMLElement | null {
+/** Return null once the operator has dismissed this key. A detail is the
+ * server's words the line could not carry: they unfold inside `.s-main`, so
+ * the dismiss control stays last. */
+function haltBanner(
+  text: string, marker: string, key: string, explain?: { readonly lead: string; readonly detail: string },
+): HTMLElement | null {
   const line = el('div', { className: 'statusbanner is-halt' });
   line.setAttribute(marker, '');
   line.setAttribute('role', 'status');
   line.appendChild(warnIcon());
-  line.appendChild(el('div', { className: 's-main' }, text));
+  const main = el('div', { className: 's-main' }, explain ? undefined : text);
+  if (explain) main.appendChild(unfold({ key, message: text, ...explain }));
+  line.appendChild(main);
   return dismissible(line, key);
 }
 
@@ -105,8 +116,9 @@ function renderHomeFeedbackSlot(
   const nodes = renderHomeFeedback(models, state, now, previous);
   slot.replaceChildren();
   if (notice !== undefined) {
-    const { text, key } = typeof notice === 'string' ? { text: notice, key: notice } : notice;
-    const line = haltBanner(text, 'data-launch-notice', `launch:${key}`);
+    const { text, key, detail } = typeof notice === 'string' ? { text: notice, key: notice, detail: undefined } : notice;
+    const line = haltBanner(text, 'data-launch-notice', `launch:${key}`,
+      detail === undefined ? undefined : { lead: EXPLAIN_LEAD['launch-unlisted'], detail });
     if (line) slot.appendChild(line);
   }
   // After selection closes, report the removal outcome here. During
@@ -121,8 +133,32 @@ function renderHomeFeedbackSlot(
   slot.append(...nodes);
 }
 
+const DISK_WARNING_SENTENCE = 'Low disk space. Avoid large writes.';
+const DISK_WARNING_LEAD = EXPLAIN_LEAD.disk;
+
+/** One banner per low filesystem, in the landing's top slot so it precedes
+ * every card, a resident the disk stopped included. Path and figures go
+ * behind the disclosure. Keyed by path and level: dismissing one filesystem
+ * leaves the others, and the same one reaching a worse level shows again. */
+function diskWarning(warning: DiskWarning): HTMLElement | null {
+  const key = `disk:${warning.path}:${warning.level}`;
+  const gib = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+  const percent = (warning.available_bytes * 100 / warning.total_bytes).toFixed(1);
+  const line = el('div', { className: 'statusbanner is-pending' });
+  line.setAttribute('data-disk-warning', warning.path);
+  line.setAttribute('role', 'status');
+  line.appendChild(warnIcon());
+  const main = el('div', { className: 's-main' });
+  main.appendChild(unfold({
+    key, message: DISK_WARNING_SENTENCE, lead: DISK_WARNING_LEAD,
+    detail: `path: ${warning.path}\nfree: ${gib(warning.available_bytes)} GiB of ${gib(warning.total_bytes)} GiB (${percent}%)\nlevel: ${warning.level}`,
+  }));
+  line.appendChild(main);
+  return dismissible(line, key);
+}
+
 const harnessName = (harness: string, provider?: string): string => {
-  const name = harness === 'codex' ? 'Codex' : 'Claude Code';
+  const name = harness === 'codex' ? 'Codex' : 'Claude';
   return provider === 'ollama' ? `${name} · Ollama` : name;
 };
 
@@ -130,15 +166,41 @@ function residentMeta(row: ActivityRow): string[] {
   const values = [harnessName(row.harness, row.provider)];
   if (row.capabilities.coordinator) values.push('Coordinator');
   values.push(stateWord(row.state));
-  if (row.origin === 'tunel-spawned') values.push('Spawned');
-  else if (row.origin === 'native') values.push('Native');
-  if (row.pending_approvals) values.push('waiting for you');
+  if (row.origin === 'tunel-spawned') values.push('Sub-agent');
+  else if (row.origin === 'native') values.push('Sub-agent');
+  if (row.pending_approvals) values.push('Waiting for you');
   return values;
 }
 
 /** Workspace cards share one selection scope so Edit applies to all
  * removable residents on the landing. */
 const ALL_SCOPE = { kind: 'all' } as const;
+
+/** The lead for a row reason this build has no sentence for, written for
+ * the resident the operator may paste the explanation to. */
+const ROW_REASON_LEAD = EXPLAIN_LEAD['row-reason-unmapped'];
+
+/** A resident's reason replaces its meta line: the reason first, then
+ * "waiting for you" and the selection facts. A reason this build does not
+ * know keeps the ordinary meta line as the disclosure's message, with the
+ * server's prose behind it. */
+function reasonLine(row: ActivityRow, facts: readonly string[]): HTMLElement | null {
+  if (!row.reason) return null;
+  const sentence = rowReasonSentence(row.reason);
+  if (sentence === undefined) {
+    const metadata = metaLine([...residentMeta(row), ...facts]);
+    metadata.setAttribute('data-resident-meta', row.id);
+    const disclosure = unfold({
+      key: `row-reason:${row.id}:${row.reason}`, message: metadata, lead: ROW_REASON_LEAD, detail: row.reason,
+    });
+    disclosure.setAttribute('data-resident-reason', row.id);
+    return disclosure;
+  }
+  const line = metaLine([sentence, ...(row.pending_approvals ? ['Waiting for you'] : []), ...facts]);
+  line.classList.add('is-reason');
+  line.setAttribute('data-resident-reason', row.id);
+  return line;
+}
 
 function residentEntry(
   row: ActivityRow, handlers: Handlers, className = '', notify = false, linkLost = false,
@@ -155,14 +217,14 @@ function residentEntry(
     ));
   }
   main.appendChild(residentName(row, handlers, selection !== undefined));
-  const metadata = metaLine([...residentMeta(row), ...selectionMeta(row, selection)]);
-  metadata.setAttribute('data-resident-meta', row.id);
-  main.appendChild(metadata);
-  if (row.state === 'stopped' && row.reason) {
-    const reason = el('div', { className: 'reasonline' });
-    reason.setAttribute('data-resident-reason', row.id);
-    reason.append(warnIcon(), el('span', {}, row.reason));
+  const facts = selectionMeta(row, selection);
+  const reason = reasonLine(row, facts);
+  if (reason) {
     main.appendChild(reason);
+  } else {
+    const metadata = metaLine([...residentMeta(row), ...facts]);
+    metadata.setAttribute('data-resident-meta', row.id);
+    main.appendChild(metadata);
   }
   const blocker = selection ? blockerLine(row, selection) : null;
   if (blocker) main.appendChild(blocker);
@@ -202,18 +264,16 @@ function rootBlocker(
   return closureBlocker(selection.allRows, row);
 }
 
-/** During selection, count the hidden sub-agents removed with a root, or
- * explain that a running root must first be stopped. */
 function selectionMeta(
   row: ActivityRow, selection: { state: BulkRemovalState; allRows: readonly ActivityRow[] } | undefined,
 ): string[] {
   if (!selection) return [];
   if (row.parent_id === undefined && row.execution_kind === 'independent' && row.state === 'running') {
-    return ['stop it to remove'];
+    return ['Stop it to remove'];
   }
   if (!stoppedRoot(row) || rootBlocker(row, selection) !== undefined) return [];
   const n = removalClosure(selection.allRows, row.id).length - 1;
-  return n > 0 ? [`removes ${n} sub\u2011agent${n === 1 ? '' : 's'} too`] : [];
+  return n > 0 ? [`Removes ${n} sub-agent${n === 1 ? '' : 's'} too`] : [];
 }
 
 /** The blocker line matches complete descendant names against the tree before
@@ -243,7 +303,7 @@ function indicator(kind: 'residents' | 'spawned' | 'stopped', count: number): HT
   element.setAttribute('data-indicator', kind);
   element.setAttribute('data-tone', tone);
   element.append(el('span', { className: 'indicator-label' }, kind === 'residents'
-    ? 'Residents' : kind === 'spawned' ? 'Spawned' : 'Stopped'));
+    ? 'Residents' : kind === 'spawned' ? 'Sub-agents' : 'Stopped'));
   element.append(el('span', { className: 'indicator-count' }, String(count)));
   return element;
 }
@@ -274,14 +334,17 @@ function workspaceCard(
   heading.appendChild(counts);
   card.appendChild(heading);
 
+  // A reason tints the whole card when the card is that one resident, and
+  // only the resident's own entry when the card holds several.
   if (route.kind === 'inline') {
     const residents = el('div', { className: 'workspace-residents-inline' });
     for (const row of workspace.residents) {
-      residents.appendChild(residentEntry(row, handlers, '', notify.has(row.id), linkLost, selection));
+      residents.appendChild(residentEntry(row, handlers, row.reason ? 'has-reason' : '', notify.has(row.id), linkLost, selection));
     }
     card.appendChild(residents);
   } else if (route.kind === 'direct') {
     const row = workspace.residents[0]!;
+    if (row.reason) card.classList.add('has-reason');
     card.appendChild(residentEntry(row, handlers, '', notify.has(row.id), linkLost, selection));
   }
   return card;
@@ -308,10 +371,9 @@ function homeEditButton(
   const active = bulk?.active === true && bulk.scope?.kind === 'all';
   if (!hasResidents && !active) return null;
   if (active && bulk?.confirming) return null;
-  const button = el('button', { className: 'home-edit-button' }, active ? 'Done' : 'Edit') as HTMLButtonElement;
+  const button = el('button', { className: 'btn--text' }, active ? 'Done' : 'Edit') as HTMLButtonElement;
   button.type = 'button';
   button.setAttribute('data-home-edit', '');
-  button.style.cssText = 'flex:none;min-width:44px;height:44px;padding:0 6px;';
   if (active) {
     button.setAttribute('data-bulk-done', '');
     button.setAttribute('aria-label', 'Done editing residents');
@@ -340,24 +402,17 @@ export function renderWorkspaces(
   const restoreBulkFocus = captureBulkSelectionFocus(slots.content);
 
   const top = el('header', { className: 'workspaces-top' });
-  top.appendChild(el('div', { className: 'workspaces-brand' }, 'tunel'));
+  top.appendChild(el('div', { className: 'workspaces-brand' }, 'Tunel'));
   const right = el('div', { className: 'workspaces-top-actions' });
   const linkLost = options.connState !== undefined && options.connState !== 'live';
-  // Use a dot for the ordinary linked state and text only for link loss.
-  const link = linkLost
-    ? el('span', { className: 'workspaces-link is-lost' }, options.connState!)
-    : el('span', { className: 'workspaces-link is-linked' });
-  if (!linkLost) {
-    link.setAttribute('role', 'img');
-    link.setAttribute('aria-label', 'Linked');
-    link.appendChild(el('span', { className: 'dot' }));
-  }
-  link.setAttribute('data-link-state', '');
-  right.appendChild(link);
+  const linkSlot = slots.top.querySelector<HTMLElement>('[data-link-slot]') ?? el('span');
+  linkSlot.setAttribute('data-link-slot', '');
+  linkIndicator(linkSlot, options.connState, options.recording ?? false);
+  right.appendChild(linkSlot);
   const edit = homeEditButton(handlers, options.bulkRemoval, groups.length > 0);
   if (edit) right.appendChild(edit);
   if (handlers.onOpenSettings) {
-    const settings = el('button', { className: 'gear-btn workspace-settings' }) as HTMLButtonElement;
+    const settings = el('button', { className: 'icon-btn workspace-settings' }) as HTMLButtonElement;
     settings.setAttribute('data-open-settings', '');
     settings.setAttribute('aria-label', 'Settings');
     settings.title = 'Settings';
@@ -381,13 +436,8 @@ export function renderWorkspaces(
   toolbar.appendChild(launch);
   const topNodes: HTMLElement[] = [top, toolbar];
   for (const warning of options.warnings ?? []) {
-    const line = el('div', { className: 'statusbanner is-pending' });
-    line.setAttribute('data-disk-warning', warning.path);
-    line.setAttribute('role', 'status');
-    line.style.cssText = 'overflow-wrap:anywhere;white-space:normal;';
-    line.appendChild(warnIcon());
-    line.appendChild(el('span', {}, `Low disk space at ${warning.path}: ${(warning.available_bytes / 1024 ** 3).toFixed(1)} GiB available (${(warning.available_bytes * 100 / warning.total_bytes).toFixed(1)}%). Inspect the filesystem and avoid large writes.`));
-    topNodes.push(line);
+    const line = diskWarning(warning);
+    if (line) topNodes.push(line);
   }
   // Keep one selection toolbar between heading and cards. Edit/Done already
   // appear in the header, so remove their shared-control copies.
@@ -418,6 +468,6 @@ export function renderWorkspaces(
   for (const group of groups) list.appendChild(workspaceCard(group, handlers, notify, linkLost, selection));
   slots.content.appendChild(list);
 
-  if (groups.length === 0) slots.content.appendChild(el('p', { className: 'workspace-empty' }, 'No sessions yet. Tap + to start one.'));
+  if (groups.length === 0) slots.content.appendChild(el('p', { className: 'workspace-empty' }, 'No residents yet. Tap + to start one.'));
   restoreBulkFocus();
 }

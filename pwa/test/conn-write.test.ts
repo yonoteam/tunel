@@ -21,7 +21,6 @@ const part = (over: Record<string, unknown> = {}) => ({
 const answer = (body: Record<string, unknown>): Frame => ({
   v: PROTO_V, channel: 'control', seq: 0, ts: 1, type: 'file_write', content_type: 'application/json', body,
 });
-/** The paired connection with a sender for server frames and a reader of what it sent. */
 function pairedConn(opts: { writeAnswerTimeoutMs?: number } = {}) {
   const p = paired(opts);
   const frames = readReader(p.sent, p.serverSession, null);
@@ -118,7 +117,6 @@ describe('saving a file in parts', () => {
     deliver(answer({ model_id: 'm1', path: 'a/b.txt', upload_id: 'ab12', part: 0, nonce: n, outcome: 'saved' }));
     expect(writes(events)).toEqual([]);
     expect(events.filter((e) => e.kind === 'error')).toMatchObject([{ about: 'files' }]);
-    // Exactly one terminal event follows, and the deadline adds no second.
     const unanswered = () => events.filter((e) => e.kind === 'write-unanswered');
     expect(unanswered()).toEqual([{ kind: 'write-unanswered', modelId: 'm1', path: 'a/b.txt', uploadId: 'ab12', part: 0 }]);
     vi.advanceTimersByTime(60_000);
@@ -139,7 +137,6 @@ describe('saving a file in parts', () => {
     const base = { modelId: 'm1', path: 'a/b.txt', uploadId: 'ab12', baseSha256: SHA };
     const parts = splitForUpload(text, fitsWithWorstCase((p) => conn.writeFits(p), base));
     expect(parts.length).toBeGreaterThanOrEqual(4);
-    // Send each part with the real numbers, and again as if there were ten.
     parts.forEach((t, i) => {
       expect(conn.writeFits({ ...base, part: i, parts: parts.length, text: t })).toBe(true);
       expect(conn.writeFits({ ...base, part: 9, parts: 10, text: t })).toBe(true);
@@ -164,10 +161,8 @@ describe('saving a file in parts', () => {
     // The split is what measures. The hash beside it in `prepareSave` signs nothing.
     const save = { uploadId: 'cd'.repeat(16), parts: splitForUpload(text, fits) };
     expect(signs).not.toHaveBeenCalled();
-    // No probe is longer than a frame could ever hold.
     expect(Math.max(...probed)).toBeLessThanOrEqual(WRITE_PART_FRAME_BYTES);
     expect(save.parts.join('')).toBe(text);
-    // Each part is still as long as a frame allows: one more character would not fit.
     let at = 0;
     save.parts.slice(0, -1).forEach((t) => {
       at += t.length;

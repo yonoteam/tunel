@@ -78,6 +78,8 @@ fn replay(records: &[serde_json::Value]) -> Replayed {
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     for r in records {
         source.classify(&r.to_string());
@@ -139,8 +141,6 @@ fn child_words(records: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
-/// The calls the owner itself made: `tool_use` blocks on lines carrying
-/// no `agent_id`.
 fn owner_calls(records: &[serde_json::Value]) -> Vec<String> {
     records
         .iter()

@@ -144,7 +144,7 @@ pub const CODEX_USAGE_ARGV: [&str; 7] = [
     "apps",
 ];
 
-/// The running check, if any, and the last reading. Defined in `harness_probe`.
+/// The running check, if any, and the last reading.
 pub type Flight = harness_probe::Flight<UsageLimits>;
 
 /// Where and how the harnesses are started.
@@ -235,9 +235,6 @@ pub fn codex_home_from(env: Option<std::ffi::OsString>, home: &Path) -> PathBuf 
         .unwrap_or_else(|| home.join(".codex"))
 }
 
-/// One `-c mcp_servers.<name>.enabled=false` pair for every MCP server the
-/// config at `path` names, except `keep`, or why one of them cannot be turned
-/// off (see [`configured_mcp_servers`]).
 pub fn mcp_off_args(path: &Path, keep: Option<&str>) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     for name in configured_mcp_servers(path)? {
@@ -250,9 +247,6 @@ pub fn mcp_off_args(path: &Path, keep: Option<&str>) -> Result<Vec<String>, Stri
     Ok(args)
 }
 
-/// The MCP server names in a Codex `config.toml`, sorted, or why one of them
-/// cannot be turned off from the command line.
-///
 /// A file that is absent names none. One that cannot be read or parsed is
 /// refused rather than read as naming none: Codex reads the same file, and a
 /// server missing from this list is one Codex would start.
@@ -298,26 +292,36 @@ fn addressable(name: &str) -> bool {
 
 // ------------------------------------------------------------ the sentences
 
-/// The sentences below are every error the operator can read about a harness
-/// that gave no number. The phone displays them unchanged.
-const CODEX_CONFIG_UNREADABLE: &str = "Codex wasn't checked: its config file couldn't be read.";
-const CODEX_SERVER_CANNOT_BE_TURNED_OFF: &str =
-    "Codex wasn't checked: an MCP server in its config can't be turned off for the check.";
-
-fn not_installed(name: &str) -> String {
-    format!("{name} isn't installed.")
+/// Fixed diagnostics for a limits check that could not produce a reading.
+pub mod error_sentence {
+    pub const CONFIG_UNREADABLE: &str = "Not checked. Its config file couldn’t be read.";
+    pub const SERVER_CANNOT_BE_TURNED_OFF: &str =
+        "Not checked. An MCP server in its config can’t be turned off for the check.";
+    pub const NOT_INSTALLED: &str = "Not installed.";
+    pub const COULD_NOT_START: &str = "Couldn’t start.";
+    pub const DID_NOT_ANSWER: &str = "No answer.";
+    pub const NO_WEEKLY_LIMIT: &str = "No weekly limit for this account.";
 }
 
-fn could_not_start(name: &str) -> String {
-    format!("{name} couldn't be started.")
+use error_sentence::{
+    CONFIG_UNREADABLE as CODEX_CONFIG_UNREADABLE,
+    SERVER_CANNOT_BE_TURNED_OFF as CODEX_SERVER_CANNOT_BE_TURNED_OFF,
+};
+
+fn not_installed(_name: &str) -> String {
+    error_sentence::NOT_INSTALLED.into()
 }
 
-fn did_not_answer(name: &str) -> String {
-    format!("{name} didn't answer.")
+fn could_not_start(_name: &str) -> String {
+    error_sentence::COULD_NOT_START.into()
 }
 
-fn no_weekly_limit(name: &str) -> String {
-    format!("{name} doesn't report a weekly limit for this account.")
+fn did_not_answer(_name: &str) -> String {
+    error_sentence::DID_NOT_ANSWER.into()
+}
+
+fn no_weekly_limit(_name: &str) -> String {
+    error_sentence::NO_WEEKLY_LIMIT.into()
 }
 
 fn refused(name: &str, said: &str) -> String {
@@ -329,7 +333,7 @@ fn refused(name: &str, said: &str) -> String {
     }
 }
 
-const CLAUDE: &str = "Claude Code";
+const CLAUDE: &str = "Claude";
 const CODEX: &str = "Codex";
 
 fn failed(error: String) -> HarnessLimits {
@@ -341,8 +345,7 @@ fn failed(error: String) -> HarnessLimits {
     }
 }
 
-/// A reading with its windows, carrying an error sentence when the weekly
-/// window is missing. The caller sets `checked_at_ms`.
+/// The caller sets `checked_at_ms`.
 fn reading(name: &str, weekly: Option<Window>, five_hour: Option<Window>) -> HarnessLimits {
     HarnessLimits {
         error: weekly.is_none().then(|| no_weekly_limit(name)),
@@ -354,8 +357,6 @@ fn reading(name: &str, weekly: Option<Window>, five_hour: Option<Window>) -> Har
 
 // ------------------------------------------------------------ the parsers
 
-/// A percentage as a harness reported it: rounded to whole percent, never
-/// below zero. `None` for anything that is not a number.
 fn percent(v: &Value) -> Option<u32> {
     let n = v.as_f64()?;
     if !n.is_finite() {
@@ -388,9 +389,6 @@ pub fn parse_claude_usage(v: &Value) -> HarnessLimits {
 }
 
 /// Codex's reply to `account/rateLimits/read` — the whole JSON-RPC line.
-///
-/// The weekly window is the one whose `windowDurationMins` is a week and the
-/// 5-hour one the one that is five hours, wherever each sits.
 pub fn parse_codex_rate_limits(v: &Value) -> HarnessLimits {
     if let Some(err) = v.get("error") {
         return failed(refused(CODEX, err["message"].as_str().unwrap_or_default()));
@@ -561,7 +559,7 @@ fn ask_claude(cfg: &UsageProbeConfig, dir: &Path, now: &impl Fn() -> i64) -> Har
 }
 
 /// The `initialize` request Codex's app-server requires before any other,
-/// naming the client `tunel`. Request id 1.
+/// naming the client `tunel`.
 pub(crate) fn codex_initialize() -> Value {
     serde_json::json!({
         "id": 1,

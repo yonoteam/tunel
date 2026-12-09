@@ -168,10 +168,7 @@ pub fn listing(root: &Path, requested: &str) -> FileListing {
             // the device must not be told. It goes to the operator's log, and
             // the device's answer names only the requested path.
             tracing::warn!(requested, error = %err, "a device asked to list a path it may not reach");
-            return refused_listing(
-                requested,
-                "that path is not inside this session's directory",
-            );
+            return refused_listing(requested, OUTSIDE_SESSION);
         }
     };
     let read = match std::fs::read_dir(&dir) {
@@ -377,11 +374,10 @@ pub fn names_a_regular_file(root: &Path, requested: &str) -> bool {
 /// request unchanged, and its normalisation collapses the doubled separator
 /// left by a request beginning with `/`.
 ///
-/// Public because [`crate::preview`] resolves the same kind of path, a name
-/// relative to one resident's working directory. A second copy of this join
-/// would be a second interpretation of the path, which this module's boundary
-/// exists to prevent, and a copy could be rewritten with `Path::join`.
-pub fn resolve(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {
+/// A second copy of this join elsewhere in the crate would be a second
+/// interpretation of the path, which this module's boundary exists to prevent,
+/// and a copy could be rewritten with `Path::join`.
+pub(crate) fn resolve(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {
     let root_str = root
         .to_str()
         .context("a session root that is not valid UTF-8 cannot be joined to a request")?;
@@ -415,8 +411,6 @@ fn refused_listing(requested: &str, error: &str) -> FileListing {
     }
 }
 
-/// A window that carries a refusal word instead of text.
-///
 /// `total` is the file size when it was read before the refusal and zero when
 /// it was not, so a refusal reports a size only when it measured one.
 fn refused_window(requested: &str, offset: u64, total: u64, word: &str) -> FileWindow {
@@ -434,13 +428,23 @@ fn refused_window(requested: &str, offset: u64, total: u64, word: &str) -> FileW
     }
 }
 
+/// The error a listing carries for a path that resolves outside the
+/// session's directory. The app maps it to its own words, so its text is
+/// pinned by a generated file the app's tests read.
+pub const OUTSIDE_SESSION: &str = "that path is not inside this session's directory";
+/// The error a listing carries for a directory that does not exist.
+pub const NOTHING_THERE: &str = "there is nothing at that path";
+/// The error a listing carries for a directory that exists but could not be
+/// read.
+pub const DIRECTORY_UNREADABLE: &str = "that directory could not be read";
+
 /// The sentence a device receives for a directory that could not be read.
 /// There are only two, absent or unreadable, because any finer distinction
 /// describes the operator's filesystem, which a listing withholds.
 fn sentence_for(err: &std::io::Error) -> &'static str {
     match err.kind() {
-        std::io::ErrorKind::NotFound => "there is nothing at that path",
-        _ => "that directory could not be read",
+        std::io::ErrorKind::NotFound => NOTHING_THERE,
+        _ => DIRECTORY_UNREADABLE,
     }
 }
 
@@ -483,7 +487,7 @@ fn read_at(file: &mut std::fs::File, offset: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Reads until the buffer is full or the file ends. A single `read` may return
+/// A single `read` may return
 /// fewer bytes than requested, and a short read would look like the end of the
 /// file.
 fn fill(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {

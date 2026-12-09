@@ -18,6 +18,25 @@ struct KeysFile {
     sign_priv: String,
 }
 
+/// A fresh Ed25519 signing key: a 32-byte seed from the operating system's
+/// random source ([`rand::rngs::OsRng`], never the thread RNG), used as the
+/// key's seed form through [`SigningKey::from_bytes`]. The seed is what
+/// `Keys::save` writes as `sign_priv` and `Keys::load` reads back, so a key
+/// made here round-trips through the keys file unchanged.
+///
+/// It exists because `ed25519-dalek` 3's `SigningKey::generate` takes an RNG
+/// from `rand_core` 0.10, which this workspace's `rand` 0.8 does not provide;
+/// `generate` itself only fills a seed and calls `from_bytes`, so this is the
+/// same construction over the RNG the rest of the workspace already uses for
+/// secrets. Every freshly generated signing key comes from here. Keys read
+/// back from a keys file and fixed-seed test keys do not.
+pub fn new_signing_key() -> SigningKey {
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
+}
+
 impl Keys {
     pub fn generate() -> Self {
         let noise = snow::Builder::new(crate::noise::XX.parse().expect("params"))
@@ -26,7 +45,7 @@ impl Keys {
         Self {
             noise_priv: noise.private,
             noise_pub: noise.public,
-            sign: SigningKey::generate(&mut rand::rngs::OsRng),
+            sign: new_signing_key(),
         }
     }
 
@@ -40,24 +59,7 @@ impl Keys {
             noise_pub: hex::encode(&self.noise_pub),
             sign_priv: hex::encode(self.sign.to_bytes()),
         };
-        let data = serde_json::to_vec_pretty(&file)?;
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600) // applies only when the file is created
-                .open(path)?;
-            f.write_all(&data)?;
-            // An existing file keeps its old mode, so set 0600 explicitly.
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        #[cfg(not(unix))]
-        std::fs::write(path, data)?;
-        Ok(())
+        write_secret(path, &serde_json::to_vec_pretty(&file)?)
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -73,6 +75,26 @@ impl Keys {
     }
 }
 
+pub fn write_secret(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600) // applies only when the file is created
+            .open(path)?;
+        f.write_all(data)?;
+        // An existing file keeps its old mode, so set 0600 explicitly.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, data)?;
+    Ok(())
+}
+
 /// Returns `{"payload": "<exact JSON string>", "sig": "<base64 ed25519 signature over those bytes>"}`.
 pub fn signed_body(keys: &Keys, payload: &serde_json::Value) -> serde_json::Value {
     let s = payload.to_string();
@@ -80,7 +102,13 @@ pub fn signed_body(keys: &Keys, payload: &serde_json::Value) -> serde_json::Valu
     serde_json::json!({ "payload": s, "sig": B64.encode(sig.to_bytes()) })
 }
 
-/// Returns the parsed payload iff the signature verifies for `sign_pub_hex`.
+/// Device signatures use the non-strict [`Verifier::verify`], not
+/// [`VerifyingKey::verify_strict`]. Enrolment does not reject a weak
+/// (small-order) device key, so a strict check here would refuse a device
+/// that enrolment accepted. Making device signatures strict, or refusing weak
+/// keys at enrolment, is a separate decision. Deploy, root and revoke
+/// approvals stay strict in `tunel-updated` and `tunel-wg-helper`.
+/// [`verify_pop`] keeps the same policy.
 pub fn verify_body(sign_pub_hex: &str, body: &serde_json::Value) -> Option<serde_json::Value> {
     let payload = body.get("payload")?.as_str()?;
     let sig_bytes: [u8; 64] = B64
@@ -95,7 +123,6 @@ pub fn verify_body(sign_pub_hex: &str, body: &serde_json::Value) -> Option<serde
     serde_json::from_str(payload).ok()
 }
 
-/// `Some(lowercased)` iff `s` is exactly 64 hex chars; else `None`.
 pub fn normalize_sign_pub(s: &str) -> Option<String> {
     if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(s.to_ascii_lowercase())
@@ -109,7 +136,8 @@ pub fn sign_pop(keys: &Keys, handshake_hash: &[u8]) -> String {
     B64.encode(keys.sign.sign(handshake_hash).to_bytes())
 }
 
-/// True iff `pop_b64` is a valid ed25519 signature by `sign_pub_hex` over `handshake_hash`.
+/// Non-strict [`Verifier::verify`], for the reason [`verify_body`] gives: a
+/// device whose enrolled key is weak must still prove possession of it.
 pub fn verify_pop(sign_pub_hex: &str, handshake_hash: &[u8], pop_b64: &str) -> bool {
     let Some(pub_hex) = normalize_sign_pub(sign_pub_hex) else {
         return false;

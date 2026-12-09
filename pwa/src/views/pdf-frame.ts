@@ -8,9 +8,13 @@
  *  the bytes into the frame. The capability itself never enters the frame.
  *
  *  Protocol (`src/pdf-viewer/viewer.ts`): the viewer says `{t:'ready'}` once
- *  pdf.js has loaded, then takes `{t:'pdf', bytes}`, and says `{t:'fatal'}`
- *  when it cannot show the document. Only messages from this frame's own
+ *  pdf.js has loaded, then takes `{t:'pdf', bytes}`, says `{t:'rendered'}`
+ *  once its first pages are drawn, and says `{t:'fatal'}` when it cannot show
+ *  the document. The word Loading is over the frame until `rendered`. Only messages from this frame's own
  *  window count: any other window may post to the app. */
+
+import { noteDiagnosticPdf } from '../diagnostics/sources.js';
+import { LOADING } from './parts.js';
 
 export const PDF_VIEWER_SRC = '/pdf-viewer.html';
 
@@ -53,9 +57,11 @@ export function mountPdfFrame(slot: HTMLElement, token: string, opts: PdfFrameOp
     if (!frame.isConnected) { dispose(); return; }
     if (e.source === null || e.source !== frame.contentWindow) return;
     const t = (e.data as { t?: unknown } | null)?.t;
-    if (t === 'fatal') { fail(); return; }
+    if (t === 'rendered') { wait.remove(); noteDiagnosticPdf(frame.ownerDocument, t); return; }
+    if (t === 'fatal') { wait.remove(); fail(); noteDiagnosticPdf(frame.ownerDocument, t); return; }
     if (t !== 'ready' || asked) return;
     asked = true;
+    noteDiagnosticPdf(frame.ownerDocument, t);
     void (async () => {
       try {
         const res = await fetch(`/preview/${token}`);
@@ -75,11 +81,18 @@ export function mountPdfFrame(slot: HTMLElement, token: string, opts: PdfFrameOp
     live.delete(frame);
     window.removeEventListener('message', onMessage);
     frame.remove();
+    wait.remove();
   };
   live.set(frame, dispose);
   // Listen before the frame can load, so its first `ready` is not missed.
   window.addEventListener('message', onMessage);
   slot.appendChild(frame);
+  const wait = document.createElement('div');
+  wait.className = 'pdf-loading';
+  wait.setAttribute('data-pdf-loading', '');
+  wait.setAttribute('role', 'status');
+  wait.textContent = LOADING;
+  slot.appendChild(wait);
   return dispose;
 }
 
@@ -96,7 +109,6 @@ export function syncPdfFrame(slot: HTMLElement, token: string, onFailed: (token:
   shown.set(slot, { token, dispose: mountPdfFrame(slot, token, { onFailed: () => onFailed(token) }) });
 }
 
-/** Take the frame out of `slot`, if one is there. */
 export function clearPdfFrame(slot: HTMLElement): void {
   shown.get(slot)?.dispose();
   shown.delete(slot);

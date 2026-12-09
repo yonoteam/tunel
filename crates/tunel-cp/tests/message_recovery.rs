@@ -87,6 +87,7 @@ fn startup_repairs_both_missing_message_projections_without_resending_text() {
             native_context: None,
         })
         .unwrap();
+    journal.mark_dispatch_started(&message.message_id).unwrap();
     journal
         .transition_outcome(
             &message.message_id,

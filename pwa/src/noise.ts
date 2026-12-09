@@ -1,4 +1,3 @@
-// Implement Noise XX and IK initiators over vendored @noble primitives.
 // Use Noise_{XX,IK}_25519_ChaChaPoly_BLAKE2s from specification revision 34.
 // The local implementation addresses browser-library incompatibility with
 // the daemon's suite. Tests check individual steps and complete a handshake

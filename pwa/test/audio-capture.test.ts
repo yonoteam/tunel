@@ -149,7 +149,6 @@ describe('startPcmCapture', () => {
   // answer so the column can restore its position.
   // A repeated permission sheet displaced the screen downward, and allowing access
   // did not restore its position.
-  // Count events reaching `window` per answer.
   it('getUserMedia settling, granted or refused, is announced once on window', async () => {
     const target = new EventTarget();
     vi.stubGlobal('window', target);

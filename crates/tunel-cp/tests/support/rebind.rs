@@ -1,7 +1,9 @@
 use tunel_cp::daemon::CpConfig;
 
 // Startup app cleanup can retain the singleton after the fixture drops `Cp`.
-// Retry only the exact contention error. Propagate path and other errors.
+// Retry only the exact contention error. Propagate path and other errors:
+// the lock and singleton wrappers convert the I/O error to text, and the
+// refusal's shared prefix also wraps permission and malformed-path failures.
 pub fn probe<T>(cfg: &CpConfig, attempt: anyhow::Result<T>) -> Result<Option<T>, String> {
     match attempt {
         Ok(cp) => Ok(Some(cp)),

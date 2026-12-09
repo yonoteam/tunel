@@ -17,7 +17,7 @@ vi.mock('../src/conn.js', () => ({
     on(cb: (event: ConnEvent) => void): void { mocks.onEvent = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
     subscribe(): void {}
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     setPushSubscription(): void {}
     sendDeployCommit(): boolean { return true; }
     dispose(): void {}
@@ -75,9 +75,9 @@ test.each([
   expect.soft(root.querySelector('[data-stop]') !== null).toBe(stopOffered);
   expect.soft(root.querySelector('[data-pick-up]')).toBeNull();
   expect.soft(root.querySelector('[data-session-remove]')).toBeNull();
-  const cancel = root.querySelector<HTMLButtonElement>('[data-cancel-native]');
+  const cancel = root.querySelector<HTMLElement>('[data-cancel-native]');
   expect.soft(cancel !== null).toBe(cancelOffered);
-  if (cancel) expect.soft(cancel.disabled).toBe(cancelDisabled);
+  if (cancel) expect.soft(cancel.getAttribute('aria-disabled') === 'true').toBe(cancelDisabled);
   expect.soft(root.querySelector('[data-native-owner-stop]') !== null).toBe(kind === 'native');
   expect.soft(root.querySelector('[data-native-read-only]') !== null).toBe(kind === 'native');
   expect.soft(root.querySelector('[data-context-gauge]') !== null).toBe(kind === 'independent' || nativeState === 'discovered');

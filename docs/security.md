@@ -189,9 +189,10 @@ usage check as they apply to every other start.
 `launch_models` is signed for the same reason. The Codex row makes the control plane
 start Codex briefly under the operator's credentials, in a fresh, owner-only,
 empty folder, with the same lean start, to read the model list the launch
-wheel offers. Unsigned, a captured frame would be a replayable stream of Codex
-starts, though the answer is cached for `CACHE_MS` so at most one start
-happens per window.
+wheel offers. The Claude row does the same with Claude Code, which answers its
+model catalogue before any turn. Unsigned, a captured frame would be a
+replayable stream of harness starts, though each row's answer is cached for
+`CACHE_MS` so at most one start per harness happens per window.
 
 Listing Ollama's models makes one outbound HTTPS request beyond the local
 service: `tunel-cp`, and the Codex resident's shim when it starts, make a
@@ -205,6 +206,34 @@ The Rust gate (`scripts/check-rust-advisories.mjs`) requires zero vulnerabilitie
 and zero advisory warnings, including unmaintained, unsound and yanked packages.
 There are no ignored advisories or accepted exceptions. The npm gate fails on
 any advisory severity as well.
+
+### Resolved 1 December 2026: Ed25519 and Noise curve arithmetic
+
+`RUSTSEC-2026-0620` affected `curve25519-dalek 4.1.3`: an arithmetic error in
+its AVX-512 backend. On 4.x that backend is compiled only with a nightly
+compiler, and the release build uses stable, so the shipped binaries did not
+contain it. The two paths were `ed25519-dalek 2.2.0` (every signature) and
+`snow 0.9.6` (the Noise handshake). The workspace now uses `ed25519-dalek 3`
+and `snow 0.10`, and the lock resolves only the patched
+`curve25519-dalek 5.1.0`, which fixes that backend. `5.0.0` would still be
+affected. The comparison of accepted inputs below was made on the serial
+backend.
+
+What is accepted did not change. Point decompression, the canonical-scalar
+check and the small-order checks behind `verify_strict` and `is_weak` read the
+same in the old and new sources. Deploy, root and revoke approvals still use
+`verify_strict`; device signatures still use `verify`. `legacy_compatibility`
+stays off. A keys file and a signature recorded on the old crates are pinned
+by a test: the file still loads, gives the same device id, and signs the same
+bytes. Signing keys now come from `proto::identity::new_signing_key`, a 32-byte
+seed from `OsRng`, because `ed25519-dalek 3`'s `generate` wants a newer
+`rand_core` than the workspace uses. `snow 0.10` refuses a Noise key that is
+not exactly 32 bytes, which `snow 0.9` zero-padded into a different key. The
+wire and `PROTO_V` are unchanged.
+
+The updater and the WireGuard helper are desk installs. They carry the old
+crates until `scripts/install-updater.sh` and `scripts/install-wg-helper.sh`
+are run again; mixed versions interoperate.
 
 ### Resolved 23 November 2026: URL parsing dependencies
 
@@ -385,6 +414,27 @@ resolver as a read, so it cannot leave the working directory by `..`. The file
 is replaced only if it still has the hash the phone loaded, under one write
 lock, and the size is bounded by `EDIT_MAX_BYTES`. This is part of the
 capability set that revoking a device takes back, with the rest.
+
+## Phone diagnostics
+
+An enrolled device may create files in one directory beside the trace store
+and cause old recordings there to be deleted (`diagnostics`, unsigned,
+authenticated by the Noise session). The app sends recordings only while its
+recording switch is on, but the switch is not sent to the server, which
+accepts pieces from any enrolled device. Both are bounded: the size of one
+file, the total size and the number of files by `Caps::SHIPPED`, and the rate
+at which pieces are accepted by the admission constants in
+`crates/tunel-cp/src/daemon/diagnostics.rs`. Unlike `write_file`, which only
+replaces an existing file, this capability creates files, but only in that
+directory and only with a fixed name shape.
+
+Recordings hold references to what was on screen and the text typed into the
+composer, a card answer or search. The recorder excludes secrets at the
+source: it never reads a password field, a secret answer or the pairing
+screen, so the deploy PIN and pairing codes are never sent. Residents can
+read the recordings, which is consistent with the dedicated-host trust
+boundary above. They never leave the server. This is part of the capability
+set that revoking a device takes back, with the rest.
 
 ## The sandbox: `tunel-sandbox`
 

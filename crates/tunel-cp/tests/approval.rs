@@ -41,39 +41,10 @@ fn register_running(tmp: &std::path::Path, model_id: &str) {
 }
 
 fn register_in(tmp: &std::path::Path, model_id: &str, state: tunel_cp::registry::ResidentState) {
-    let mut registry =
-        tunel_cp::registry::Registry::load_or_create(&tmp.join("registry.json")).unwrap();
-    registry
-        .insert(tunel_cp::registry::ResidentRecord {
-            model_id: model_id.to_string(),
-            unit: tunel_cp::launcher::unit_for(model_id),
-            dir: std::path::PathBuf::from(format!("/nonexistent/{model_id}")),
-            mandate_path: std::path::PathBuf::from(format!("/nonexistent/{model_id}/mandate.md")),
-            session_id: None,
-            state,
-            last_trace_ts: proto::frame::now_ms(),
-            disk_bytes: 0,
-            reason: None,
-            created_at: proto::frame::now_ms(),
-            state_since: proto::frame::now_ms(),
-            legacy_declared_at: None,
-            marks_owed: Vec::new(),
-            imported_through: None,
-            import_owed: None,
-            harness: proto::harness::Harness::ClaudeCode,
-            last_seen_turn_id: None,
-            harness_model: None,
-            provider: None,
-            name: String::new(),
-            parent_id: None,
-            origin: proto::payload::ResidentOrigin::Operator,
-            capabilities: proto::payload::ResidentCapabilities {
-                coordinator: false,
-                can_spawn: false,
-            },
-            execution: Default::default(),
-        })
-        .unwrap();
+    let registry = tmp.join("registry.json");
+    tunel_cp::testing::register_resident_with(&registry, model_id, state, |record| {
+        record.mandate_path = record.dir.join("mandate.md");
+    });
 }
 
 fn request_fixture() -> ApprovalRequest {
@@ -115,8 +86,6 @@ fn next_shim_message(sock: &mut BufReader<std::os::unix::net::UnixStream>) -> Cp
     serde_json::from_str(&line).expect("a message the shim understands")
 }
 
-/// Whether the control plane said nothing at all to a resident's shim.
-///
 /// Instantaneous: every caller runs after the work that would have written has
 /// finished — [`deliver_and_settle`] waits out the worker — so anything sent is
 /// already buffered. Without that wait this would report "nothing" about a
@@ -382,7 +351,6 @@ fn a_decision_that_does_not_reach_the_resident_leaves_the_request_answerable() {
         began.elapsed()
     );
 
-    // Nothing in the transcript claims the harness was answered.
     assert!(
         cp.records("approval_resolved").is_empty(),
         "the transcript recorded an answer the resident never received"

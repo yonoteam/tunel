@@ -147,7 +147,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 
 use proto::identity::normalize_sign_pub;
-use proto::update::{deploy_inner_string, DeployTarget};
+use proto::update::{deploy_inner_string, deploy_reason, DeployTarget, SHA256_HEX_LEN};
 
 use crate::store::{LogEntry, LogEvent, SignerKey, StagedMeta, Store};
 
@@ -158,13 +158,8 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 /// signed bytes.
 const DEPLOY_ACTION: &str = "deploy";
 
-/// Length of a `request_id`: the 128 bits from `stage::mint_request_id` in
-/// hex.
-const REQUEST_ID_HEX_LEN: usize = 32;
-
-/// Length of a hex SHA-256 digest, the width [`proto::update::DeployCard`]
-/// also checks `bundle_sha256` against.
-const SHA256_HEX_LEN: usize = 64;
+/// Length of a `request_id` in hex, which `stage::mint_request_id` mints.
+pub(crate) const REQUEST_ID_HEX_LEN: usize = 32;
 
 /// A verified approval, built from this process's [`StagedMeta`] and
 /// [`Store::peek_next_serial`], never from the payload. The card handler uses
@@ -256,6 +251,25 @@ pub enum VerifyError {
     StoreError(String),
 }
 
+impl VerifyError {
+    /// The closed word a `refused` result carries for this refusal, so a
+    /// device draws its own sentence rather than this error's text.
+    pub fn reason_word(&self) -> &'static str {
+        match self {
+            Self::Expired => deploy_reason::EXPIRED,
+            Self::RequestSpent => deploy_reason::ALREADY_USED,
+            Self::NoSuchRequest => deploy_reason::NOT_WAITING,
+            Self::BadSignature | Self::NoPinnedSigner => deploy_reason::KEY_NOT_TRUSTED,
+            Self::Malformed { .. }
+            | Self::WrongShape { .. }
+            | Self::WrongAction
+            | Self::BadEncoding { .. } => deploy_reason::INVALID,
+            Self::HashMismatch | Self::SerialMismatch => deploy_reason::MISMATCH,
+            Self::StoreError(_) => deploy_reason::INTERNAL,
+        }
+    }
+}
+
 /// Checks the outer-verified body of a `deploy_response` frame against
 /// `store`. On success it appends the `Approved` log entry, and every call
 /// runs inside [`Store::with_log_gate`]. The module doc gives the payload
@@ -299,7 +313,6 @@ fn verify_deploy_gated(store: &Store, payload: &Value) -> Result<VerifiedDeploy,
         _ => return Err(VerifyError::NoSuchRequest),
     };
 
-    // From here on every comparison is against `meta`, the store's record.
     // The hash and serial comparisons refuse a claim that differs from the
     // record, which the rebuilt signed message never reads.
     if !constant_time_eq(bundle_sha256.as_bytes(), meta.sha256.as_bytes()) {
@@ -341,8 +354,7 @@ fn verify_deploy_gated(store: &Store, payload: &Value) -> Result<VerifiedDeploy,
 /// Logs a refusal that `verify_deploy` is about to return. `request_id` and
 /// `bundle_sha256` are read from `payload` without [`require_hex`]'s
 /// validation, so a payload refused before validation still gets an entry,
-/// with an empty string for a field that is not a string. A failed append is
-/// reported with `tracing::error!` and does not change the returned error.
+/// with an empty string for a field that is not a string.
 fn record_refusal(store: &Store, payload: &Value, err: &VerifyError) {
     let request_id = payload
         .get("request_id")
@@ -375,8 +387,7 @@ fn record_refusal(store: &Store, payload: &Value, err: &VerifyError) {
     }
 }
 
-/// Whether `log.jsonl` has an `Approved` or `Installed` entry for
-/// `request_id`. `Installed` counts too because a caller that installs is not
+/// `Installed` counts too because a caller that installs is not
 /// required to log `Approved` again, and either entry means the request has
 /// been verified once.
 fn already_approved(store: &Store, request_id: &str) -> Result<bool, VerifyError> {
@@ -464,9 +475,6 @@ fn require_str<'a>(payload: &'a Value, field: &'static str) -> Result<&'a str, V
         .ok_or(VerifyError::Malformed { field })
 }
 
-/// A string of exactly `len` lowercase hex characters. A missing field or
-/// wrong JSON type is [`VerifyError::Malformed`], and a string of the wrong
-/// shape is [`VerifyError::WrongShape`].
 fn require_hex<'a>(
     payload: &'a Value,
     field: &'static str,
@@ -506,4 +514,41 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::Signer as _;
+
+    use super::*;
+
+    /// A damaged pinned key ahead of a valid one must not stop the valid one
+    /// from verifying. The damaged entry is 64 hex characters, so
+    /// `normalize_sign_pub` and the hex decode pass, but it is `y = 2`, which
+    /// no curve point has, so only `VerifyingKey::from_bytes` refuses it. It is
+    /// listed first because a key after the valid one is never reached.
+    /// Observed mutation: `return false` in place of the `continue` after
+    /// `VerifyingKey::from_bytes` failed this test.
+    #[test]
+    fn a_damaged_pinned_key_ahead_of_a_valid_one_is_skipped() {
+        let damaged_hex = format!("02{}", "00".repeat(31));
+        let damaged_bytes: [u8; 32] = hex::decode(&damaged_hex).unwrap().try_into().unwrap();
+        assert!(normalize_sign_pub(&damaged_hex).is_some());
+        assert!(VerifyingKey::from_bytes(&damaged_bytes).is_err());
+
+        let key = proto::identity::new_signing_key();
+        let message = deploy_inner_string(&"11".repeat(16), &"22".repeat(32), 1);
+        let signature = key.sign(message.as_bytes());
+        let pinned = [
+            SignerKey {
+                fingerprint: "damaged".to_string(),
+                public_key: damaged_hex,
+            },
+            SignerKey {
+                fingerprint: "valid".to_string(),
+                public_key: hex::encode(key.verifying_key().as_bytes()),
+            },
+        ];
+        assert!(any_signer_verifies(&pinned, &message, &signature));
+    }
 }

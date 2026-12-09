@@ -6,7 +6,7 @@ import { expect, test } from 'vitest';
 import {
   hasRenderedView, isMarkdown, pdfSiblingOf, texPdfSibling, utf8Bytes,
 } from '../../src/model/editor-doc.js';
-import { editorHashed, editorWindow, openPreview, type EditedReport } from '../../src/model/navigation.js';
+import { editorHashed, editorWindow, openFile, type EditedReport } from '../../src/model/navigation.js';
 import { apply, initialState, type AppEvent } from '../../src/model/app-model.js';
 import { nextFileBatch } from '../../src/model/path-links.js';
 import type { AppState, Effect } from '../../src/model/types.js';
@@ -27,10 +27,9 @@ const previews = (effects: readonly Effect[]) => effects.filter((e) => e.kind ==
 /** The `.tex` file opened from the chat on its App view, as the shell opens it. */
 function texOpen(path = TEX): AppState {
   return run(initialState, { kind: 'ui-open-session', modelId: M },
-    { kind: 'ui-open-file', modelId: M, path, from: { kind: 'chat' }, rendered: hasRenderedView(path) });
+    { kind: 'ui-open-file', modelId: M, path, from: { kind: 'chat' }, screen: 'ab'.repeat(16) });
 }
 
-/** Ask `candidates` for the open file and answer them with `results`. */
 function resolve(s: AppState, path: string, candidates: string[], results: (string | null)[]): { state: AppState; effects: readonly Effect[] } {
   s = run(s, { kind: 'ui-file-resolve-wanted', modelId: M, path, candidates });
   expect(nextFileBatch(s.pathLinks, M)?.candidates).toEqual(candidates);
@@ -41,7 +40,6 @@ function resolve(s: AppState, path: string, candidates: string[], results: (stri
   });
 }
 
-/** Land the file's text whole, and hash it. */
 function landed(s: AppState, path: string, text: string): AppState {
   const nav = editorWindow(s.navigation, {
     kind: 'file-window', modelId: M, path, total: utf8Bytes(text), offset: 0, length: utf8Bytes(text), text,
@@ -98,7 +96,6 @@ test('the answer to the PDF ask lands on the .tex file’s view, and a missing a
   expect(ready.navigation.editor!.pdf).toEqual({ token: 'tok' });
   const none = run(asked, { kind: 'preview-unanswered', modelId: M, path: PDF });
   expect(none.navigation.editor!.pdf).toEqual({ unanswered: true });
-  // Another resident's answer is not this file's.
   expect(apply(asked, { kind: 'preview-ready', modelId: 'm2', token: 'x', previewKind: 'pdf' }).state).toBe(asked);
 });
 
@@ -111,7 +108,7 @@ test('a frame that could not show its document says nothing came back; a stale o
 
 test('the same for a .pdf row’s preview', () => {
   let s = run(initialState, { kind: 'ui-open-session', modelId: M });
-  s = { ...s, navigation: openPreview({ ...s.navigation, files: { modelId: M, path: '', entries: [] } }, M, 'a.pdf', 10).state };
+  s = { ...s, navigation: openFile({ ...s.navigation, files: { modelId: M, path: '', entries: [] } }, M, 'a.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 10 }).state };
   s = run(s, { kind: 'preview-ready', modelId: M, token: 'tok', previewKind: 'pdf' });
   expect(s.navigation.preview?.token).toBe('tok');
   expect(apply(s, { kind: 'ui-pdf-failed', token: 'older' }).state).toBe(s);
@@ -142,7 +139,7 @@ test('App off shows the editor; App on again asks for a fresh document, saving f
 
 test('a .tex file opened on its editor asks nothing until App is turned on', () => {
   let s = run(initialState, { kind: 'ui-open-session', modelId: M },
-    { kind: 'ui-open-file', modelId: M, path: TEX, from: { kind: 'chat' }, rendered: false });
+    { kind: 'ui-open-file', modelId: M, path: TEX, from: { kind: 'chat' }, screen: 'ab'.repeat(16) }, { kind: 'ui-show-rendered', on: false });
   const t = resolve(s, TEX, [PDF], [PDF]);
   expect(t.state.navigation.rendered).toBe(false);
   expect(pdfSiblingOf(t.state.navigation.editor!)).toBe(PDF);
@@ -155,7 +152,7 @@ test('a .tex file opened on its editor asks nothing until App is turned on', () 
 
 test('Markdown is untouched: no PDF is asked for', () => {
   const s = run(initialState, { kind: 'ui-open-session', modelId: M },
-    { kind: 'ui-open-file', modelId: M, path: 'notes/a.md', from: { kind: 'chat' }, rendered: true });
+    { kind: 'ui-open-file', modelId: M, path: 'notes/a.md', from: { kind: 'chat' }, screen: 'ab'.repeat(16) });
   const t = resolve(s, 'notes/a.md', ['notes/a.pdf'], ['notes/a.pdf']);
   expect(t.state.navigation.rendered).toBe(true);
   expect(t.state.navigation.editor!.pdf).toBeUndefined();
@@ -186,7 +183,6 @@ for (const [what, e] of [
     expect(pdfSiblingOf(ed)).toBe(null);
     expect(ed.pdfMissing, 'not known missing: it may still be found').toBeUndefined();
     expect(previews(t.effects)).toEqual([]);
-    // The batch is asked again, as before.
     expect(nextFileBatch(t.state.pathLinks, M)?.candidates).toEqual([PDF]);
   });
 }
@@ -202,7 +198,7 @@ test('a later answer confirming the sibling offers the switch, off, and changes 
 
 test('a failed lookup for a .tex file opened on its editor changes nothing', () => {
   let s = run(initialState, { kind: 'ui-open-session', modelId: M },
-    { kind: 'ui-open-file', modelId: M, path: TEX, from: { kind: 'chat' }, rendered: false });
+    { kind: 'ui-open-file', modelId: M, path: TEX, from: { kind: 'chat' }, screen: 'ab'.repeat(16) }, { kind: 'ui-show-rendered', on: false });
   s = run(s, { kind: 'ui-file-resolve-wanted', modelId: M, path: TEX, candidates: [PDF] },
     { kind: 'file-path-request', modelId: M, nonce: 'n1' });
   const t = apply(s, { kind: 'resolve-paths-unanswered', modelId: M, nonce: 'n1' });

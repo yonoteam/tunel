@@ -42,7 +42,7 @@
         "rust"
       ],
       "shape": "marker",
-      "why": "a refusal's two words are matched against tables that fall back rather than quote, so a word this build has never heard of — an empty one included — reads as \"a command this build does not know\". That is what lets a phone draw a refusal a later server invents a word for, and it is why the sender's own text never reaches a screen. A word that is not a string at all is a different matter and refused by both"
+      "why": "a refusal's two words are matched against tables that fall back rather than quote, so a word this build has never heard of — an empty one included — reads as \"A command was refused.\". That is what lets a phone draw a refusal a later server invents a word for, and it is why the sender's own text never reaches a screen. A word that is not a string at all is a different matter and refused by both"
     },
     {
       "accepted_by": [
@@ -53,7 +53,7 @@
         "rust"
       ],
       "shape": "marker",
-      "why": "the same rule for the second word: the sentence under REFUSED is composed from this app's own tables, never from the record's text"
+      "why": "the same rule for the second word: the sentence after \"was refused.\" is composed from this app's own tables, never from the record's text"
     },
     {
       "accepted_by": [

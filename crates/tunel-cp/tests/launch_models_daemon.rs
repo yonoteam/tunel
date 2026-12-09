@@ -26,6 +26,24 @@ use tunel_cp::testing::{CollectedLink, CpBuilder, TestCp};
 const ASKED: &str = "phone-a";
 const OTHER: &str = "phone-b";
 
+/// The values of Claude 2.1.332's catalogue, in Claude's order, as the fake
+/// Claude answers `list_models` (`fixtures/claude-catalog-2.1.332.json`).
+const CATALOGUE_VALUES: [&str; 13] = [
+    "opus",
+    "fable",
+    "sonnet",
+    "haiku",
+    "claude-fable-5-1",
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-5",
+    "claude-opus-5",
+    "claude-fable-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+];
+
 fn launch_models_payload(
     row: &serde_json::Value,
     nonce: &str,
@@ -77,12 +95,16 @@ fn ollama() -> serde_json::Value {
 }
 
 fn stop_frame(keys: &Keys, nonce: &str) -> Frame {
+    stop_frame_for(keys, "nobody-here", nonce)
+}
+
+fn stop_frame_for(keys: &Keys, model_id: &str, nonce: &str) -> Frame {
     frame_of(
         "stop",
-        Some("nobody-here"),
+        Some(model_id),
         signed_body(
             keys,
-            &serde_json::json!({"action": "stop", "model_id": "nobody-here",
+            &serde_json::json!({"action": "stop", "model_id": model_id,
                                 "nonce": nonce, "issued_at": now_ms()}),
         ),
     )
@@ -127,10 +149,18 @@ fn answer_for(cp: &TestCp, nonce: &str) -> LaunchModelsAnswer {
 }
 
 fn stop_acked(sent: &[CpToTun], nonce: &str) -> bool {
-    sent.iter().any(|m| {
-        matches!(m, CpToTun::Deliver { frame, .. }
+    stop_ack(sent, nonce).is_some()
+}
+
+fn stop_ack(sent: &[CpToTun], nonce: &str) -> Option<serde_json::Value> {
+    sent.iter().find_map(|m| match m {
+        CpToTun::Deliver { frame, .. }
             if frame.kind == "stop_ack"
-                && frame.body.as_ref().is_some_and(|b| b["nonce"] == nonce))
+                && frame.body.as_ref().is_some_and(|b| b["nonce"] == nonce) =>
+        {
+            frame.body.clone()
+        }
+        _ => None,
     })
 }
 
@@ -259,13 +289,45 @@ impl Fakes {
         path.display().to_string()
     }
 
+    /// Writes a line to `starts` when started, reads the `list_models`
+    /// request, then holds its answer (Claude 2.1.332's catalogue) on a FIFO
+    /// until the test releases it.
+    fn held_claude(&self) -> String {
+        let fifo = self.path("release");
+        let c = std::ffi::CString::new(fifo.display().to_string()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        let path = self.path("claude");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 echo started >> '{starts}'\n\
+                 IFS= read -r line\n\
+                 timeout {bound} sh -c \"IFS= read -r go < '{fifo}'\" || exit 1\n\
+                 cat '{reply}'\n\
+                 exec cat >/dev/null\n",
+                bound = BOUND_SECS,
+                starts = self.path("starts").display(),
+                fifo = fifo.display(),
+                reply = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/claude-catalog-2.1.332.json"
+                ),
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
     fn starts(&self) -> usize {
         std::fs::read_to_string(self.path("starts"))
             .map(|s| s.lines().count())
             .unwrap_or(0)
     }
 
-    fn release_codex(&self) {
+    fn release(&self) {
         let mut fifo = std::fs::OpenOptions::new()
             .write(true)
             .open(self.path("release"))
@@ -338,7 +400,12 @@ fn a_signed_launch_models_is_answered_direct_to_the_asking_device_and_never_stor
     assert_eq!(frame.channel, "control");
     assert_eq!(frame.seq, 0, "a direct answer carried a sequence");
     let ids: Vec<&str> = answer.models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["opus", "sonnet", "haiku", "fable"]);
+    assert_eq!(ids, CATALOGUE_VALUES);
+    let labels: Vec<&str> = answer.models.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(
+        labels[..4],
+        ["Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"]
+    );
     assert_eq!(answer.default.as_deref(), Some("opus"));
     assert!(!answer.unreachable);
     assert!(
@@ -429,11 +496,15 @@ fn an_unsigned_a_stale_and_a_replayed_launch_models_are_refused_and_recorded() {
             ("stale".to_string(), "b2".to_string()),
         ]
     );
-    assert!(tunel_cp::testing::wait_for_inbound_workers(&t.cp));
-    let answered: Vec<String> = answers_in(t.link.sent())
-        .into_iter()
-        .map(|(_, a, _)| a.nonce)
-        .collect();
+    // A Claude ask is answered on its row's own thread, not a worker slot, so
+    // the wait is for its answer. The replay was refused before reaching it.
+    let answered: Vec<String> = wait("the answer to c3", || {
+        let answered: Vec<String> = answers_in(t.link.sent())
+            .into_iter()
+            .map(|(_, a, _)| a.nonce)
+            .collect();
+        Ok((!answered.is_empty()).then_some(answered))
+    });
     assert_eq!(
         answered,
         ["c3"],
@@ -485,10 +556,18 @@ fn a_payload_signed_for_launch_models_cannot_be_rekinded() {
         ]
     );
     assert!(tunel_cp::testing::wait_for_inbound_workers(&t.cp));
-    assert!(
-        answers_in(t.link.sent()).is_empty(),
-        "a re-kinded payload was answered"
-    );
+    // A Claude ask is answered on its row's own thread, in arrival order, so a
+    // genuine ask sent last is answered no earlier than one a re-kinded
+    // payload could have queued.
+    t.ask(ask_frame(&keys, claude(), "d4"));
+    let answered: Vec<String> = wait("the answer to d4", || {
+        let answered: Vec<String> = answers_in(t.link.sent())
+            .into_iter()
+            .map(|(_, a, _)| a.nonce)
+            .collect();
+        Ok(answered.contains(&"d4".to_string()).then_some(answered))
+    });
+    assert_eq!(answered, ["d4"], "a re-kinded payload was answered");
     assert!(
         !t.link.sent().iter().any(|m| matches!(m,
             CpToTun::Deliver { frame, .. } if frame.kind == "launch_ack" || frame.kind == "stop_ack")),
@@ -530,7 +609,7 @@ fn codex_asks_run_off_the_reader_and_concurrent_ones_share_one_harness_start() {
         "Codex's answer came before the stop's, so the ask ran on the reader"
     );
 
-    f.release_codex();
+    f.release();
     let first = answer_for(&cp, "e1");
     let second = answer_for(&cp, "e2");
     let routed: Vec<(String, String)> = answers_in(cp.sent())
@@ -550,6 +629,48 @@ fn codex_asks_run_off_the_reader_and_concurrent_ones_share_one_harness_start() {
         assert!(!answer.unreachable);
     }
     assert_eq!(f.starts(), 1, "two asks started Codex twice");
+}
+
+/// Claude's catalogue asks are coalesced onto one thread, never a worker
+/// slot each. More asks than there are slots, all held on one Claude start,
+/// leave a Stop its slot, and every ask is answered from that one start.
+#[test]
+fn stop_succeeds_while_claude_catalogue_requests_exceed_the_worker_pool() {
+    let f = Fakes::new();
+    let launcher = Arc::new(RecordingLauncher::default());
+    let cp = CpBuilder::new_temp_with(|b| b.claude_bin(f.held_claude()).launcher(launcher));
+    cp.collect_link();
+    tunel_cp::testing::configure_usage_probe(&cp, |cfg| cfg.dir = f.path("usage-probe"));
+    tunel_cp::testing::configure_launch_models(&cp, OllamaSource::for_control_plane());
+    // A clock that stands still, so the held start never reaches its deadline
+    // however long the machine takes.
+    tunel_cp::testing::set_usage_clock(&cp, Arc::new(|| 1_000_000));
+    let keys = Keys::generate();
+    let id = cp.register_running("tunel-held");
+
+    let asks = tunel_cp::daemon::MAX_INBOUND_WORKERS + 2;
+    for n in 0..asks {
+        let device = if n % 2 == 0 { ASKED } else { OTHER };
+        ask(&cp, device, ask_frame(&keys, claude(), &format!("m{n}")));
+    }
+    wait_past(PROCESS_START, "Claude has started", || {
+        Ok((f.starts() >= 1).then_some(()))
+    });
+    ask(&cp, ASKED, stop_frame_for(&keys, &id, "s-pool"));
+    let ack = cp.wait("the stop's ack", || Ok(stop_ack(&cp.sent(), "s-pool")));
+    assert_eq!(ack["result"], "stopped", "{ack}");
+    assert!(
+        answers_in(cp.sent()).is_empty(),
+        "Claude's answer came before the stop's"
+    );
+
+    f.release();
+    for n in 0..asks {
+        let answer = answer_for(&cp, &format!("m{n}"));
+        let ids: Vec<&str> = answer.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, CATALOGUE_VALUES, "m{n}");
+    }
+    assert_eq!(f.starts(), 1, "the asks started Claude more than once");
 }
 
 /// The test holds the Ollama response to verify its socket read cannot block a later Stop on the link
@@ -684,6 +805,7 @@ fn an_accepted_switch_records_its_model_and_a_failed_one_does_not() {
         model_id: id.clone(),
         harness_model: Some("claude-opus-5".into()),
         available: vec!["opus".into(), "sonnet".into(), "haiku".into()],
+        entries: Vec::new(),
     })
     .unwrap();
 

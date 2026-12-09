@@ -246,7 +246,7 @@ runIf('edit mode keeps "reporter" on one line and the toolbar on one row, at fou
       const m = await measure(page, landing.reporter, '[data-home-bulk] .bulk-removal-toolbar button');
       record('edit', width, m);
       expect(m.viewport).toBe(width);
-      expect.soft(m.meta.startsWith('Claude Code · Coordinator · Stopped'), `${width}px: reporter's meta reads "${m.meta}"`).toBe(true);
+      expect.soft(m.meta.startsWith('Claude · Coordinator · Stopped'), `${width}px: reporter's meta reads "${m.meta}"`).toBe(true);
       expect.soft(m.nameLines, `${width}px: "reporter" takes ${m.nameLines} lines`).toBe(1);
       expect.soft(m.toolbarRows, `${width}px: the toolbar's buttons take ${m.toolbarRows} rows`).toBe(1);
       expect.soft(m.toolbarButtons, `${width}px: the toolbar draws ${m.toolbarButtons} buttons`).toBeGreaterThanOrEqual(2);
@@ -295,7 +295,7 @@ runIf('the launch form, a session and its Spawned toolbar fit at four widths', a
     await page.locator('[data-new-resident]').tap();
     await page.locator('[data-dir="my_projects"] .rowhit').waitFor();
     await page.locator('[data-dir="my_projects"] .rowhit').tap();
-    await page.locator('[data-occupied-warning]').waitFor();
+    await page.locator('[data-crumb][aria-current="page"]', { hasText: 'my_projects' }).waitFor();
     for (const width of WIDTHS) {
       await atWidth(screen, width);
       const radios = await Promise.all(['claude-code', 'codex'].map((h) => smallChoice(page, `[data-harness="${h}"]`, 'i')));

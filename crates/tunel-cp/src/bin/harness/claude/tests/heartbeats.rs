@@ -42,7 +42,6 @@ fn channel(c: &mut children::Children, record: &serde_json::Value) -> Option<Vec
             .collect()
     })
 }
-/// The owner made `Agent` call `toolu_A`, which started child `kid`.
 fn with_one_child() -> children::Children {
     let mut c = children::Children::default();
     c.session = "S".into();
@@ -120,8 +119,6 @@ fn agent_id_and_call_disagreeing_stays_unidentified() {
 fn an_unknown_agent_id_over_a_known_call_is_unidentified() {
     // An owner's long tool calls drew an unidentified sub-agent row. An unknown
     // `agent_id` must prevent routing to the owner even when the call is known.
-    // A line naming no known child over the owner's own call goes to the
-    // unidentified row, never to the owner's conversation.
     let mut c = with_one_child();
     let bash = owner_line(serde_json::json!([{"type":"tool_use","id":"toolu_012z","name":"Bash"}]));
     channel(&mut c, &bash);

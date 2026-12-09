@@ -17,7 +17,8 @@
 // files let vitest run stories in parallel. Importing helpers from a test file would run
 // that file's stories twice.
 import { test, expect, vi } from 'vitest';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, unlinkSync, truncateSync } from 'node:fs';
+import { PREVIEW_MAX_BYTES } from '../../src/views/reader-limits.js';
 import https from 'node:https';
 import path from 'node:path';
 import { startStack, binariesBuilt, type Stack } from './server.js';
@@ -25,6 +26,7 @@ import { story } from './story.js';
 import { testWindow } from '../helpers/test-window.js';
 import { pdfFixture } from '../helpers/pdf-fixture.js';
 import { Phone } from './phone.js';
+import { openTheFiles } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
@@ -61,16 +63,6 @@ function getThroughTunnel(stack: Stack, pathname: string): Promise<{
 }
 
 
-/** This helper duplicates the explorer flow in `stories-files.test.ts` because importing
- * that test file would run its stories twice. */
-async function openTheFiles(phone: Phone, modelId: string): Promise<void> {
-  await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 15000);
-  phone.openResident(modelId);
-  await phone.until('the conversation is open', () => phone.$('[data-chat]'), 10000);
-  phone.tap(`[data-open-files="${modelId}"]`);
-  await phone.until('the explorer is on screen', () => phone.$('[data-files-shell]'), 10000);
-}
-
 /** The explorer shell appears before its listing arrives. Wait for the entry: tapping
  * immediately after `openTheFiles` raced the listing in two observed failures. */
 async function tapEntry(phone: Phone, name: string): Promise<void> {
@@ -78,9 +70,6 @@ async function tapEntry(phone: Phone, name: string): Promise<void> {
   phone.tap(`[data-entry="${name}"] .rowhit`);
 }
 
-/** The document the app drew. Wait for a viewer frame other than `previous`, answer
- * `ready` from that frame's window as the viewer does, and return the capability the
- * app fetched and the bytes it transferred into the frame. */
 async function drawnInApp(phone: Phone, previous: Element | null = null): Promise<{
   url: string; bytes: string; frame: HTMLIFrameElement;
 }> {
@@ -153,14 +142,9 @@ runIf('only a real PDF is previewed, whatever a file is named', async () => {
     await openTheFiles(phone, modelId);
 
     await tapEntry(phone, 'notreally.pdf');
-    // No token is minted for non-PDF content. A matching `request_refused` ends the
-    // request with the same `unanswered` state as `previewAnswerTimeoutMs` would produce
-    // for a missing response.
-    await phone.until(
-      'the preview deadline fires and the screen says nothing came back',
-      () => phone.$('[data-preview-state="unanswered"]'),
-      25000,
-    );
+    await phone.until('the server refuses non-PDF content with its cause',
+      () => phone.$('[data-preview-state="refused"]'));
+    expect(phone.screen()).toContain('This file could not be shown as a document.');
     expect(phone.navigations, 'a file that is not a PDF sends the view nowhere').toEqual([]);
     expect(phone.$('iframe'), 'nothing is framed for it').toBe(null);
     expect(phone.$('[data-scripts-switch]')).toBe(null);
@@ -170,7 +154,6 @@ runIf('only a real PDF is previewed, whatever a file is named', async () => {
     await phone.until('the explorer is back', () => phone.$('[data-files-shell]'), 10000);
     expect(phone.$('[data-entry="notreally.pdf"]')).not.toBe(null);
 
-    // The real PDF beside it is drawn in the app, from exactly its bytes.
     await tapEntry(phone, 'paper.pdf');
     const drawn = await drawnInApp(phone);
     expect(drawn.bytes).toBe(pdf);
@@ -193,7 +176,6 @@ runIf('a second preview retires the first token', async () => {
     const first = await drawnInApp(phone);
     expect(first.bytes).toBe(a);
 
-    // Back returns to the folder it was opened from, for the next file.
     phone.tap('[data-preview-back]');
     await phone.until('the listing is back', () => phone.$('[data-entry="b.pdf"]'), 10000);
     expect(phone.$('iframe'), 'the viewer goes with its screen').toBe(null);
@@ -268,12 +250,11 @@ runIf('a PDF is drawn in the app, from its own bytes, and never leaves it', asyn
     await tapEntry(phone, 'paper.pdf');
     const drawn = await drawnInApp(phone);
     expect(drawn.bytes, 'every byte of the file reaches the viewer').toBe(pdf);
-    // The preview screen stays: Back is drawn in the app, so the way back is on screen.
     expect(phone.$('[data-preview-shell]')).not.toBe(null);
     expect(phone.$('[data-preview-back]')).not.toBe(null);
     expect(phone.$('[data-preview-note]'), 'and nothing said about limits').toBe(null);
 
-    // The route's own response. The app fetches it, same origin.
+    // The app fetches it, same origin.
     const opened = await getThroughTunnel(stack, drawn.url);
     expect(opened.status).toBe(200);
     expect(opened.headers['content-type']).toBe('application/pdf');
@@ -287,7 +268,6 @@ runIf('a PDF is drawn in the app, from its own bytes, and never leaves it', asyn
     await testWindow(1500, 'several heartbeats arrive in this, and none may rebuild the viewer');
     expect(phone.$('iframe[data-pdf-frame]'), 'the same frame').toBe(drawn.frame);
 
-    // The second document needs its own token serving its own bytes.
     phone.tap('[data-preview-back]');
     await tapEntry(phone, 'notes.pdf');
     const second = await drawnInApp(phone, drawn.frame);
@@ -320,17 +300,14 @@ runIf('a .tex file opens on its PDF beside it, and only that one', async () => {
     const sw = phone.$('[data-file-switch]') as HTMLInputElement;
     expect(sw.checked).toBe(true);
 
-    // App off: the source, in the editor. The frame goes.
     sw.click();
     await phone.until('the editor is on screen', () => phone.$('[data-editor-host]'), 15000);
     expect(phone.$('iframe')).toBe(null);
-    // App on again: a new frame, a new token.
     (phone.$('[data-file-switch]') as HTMLInputElement).click();
     const again = await drawnInApp(phone, drawn.frame);
     expect(again.url).not.toBe(drawn.url);
     expect(again.bytes).toBe(pdf);
 
-    // A .tex file whose only PDF of that name is elsewhere: the editor, and no switch.
     phone.tap('[data-file-back]');
     await phone.until('the folder is back', () => phone.$('[data-files-shell]'), 10000);
     const field = phone.$('[data-files-path]') as HTMLInputElement;
@@ -365,3 +342,49 @@ runIf('a stack that was never told where the preview socket is still serves one'
     expect(drawn.bytes).toBe(pdf);
   }, { derivePreviewSocket: true });
 }, 90000);
+
+runIf('preview refusals explain files changed since listing and an unavailable handoff', async () => {
+  await story('preview-refusal-causes', async stack => {
+    const work = seed(stack, 'refusals', {'grown.pdf': pdfFixture(1, 'grown'), 'gone.pdf': pdfFixture(1, 'gone'),
+      'socket.pdf': pdfFixture(1, 'socket')});
+    const id = await stack.startResident('refusals');
+    const phone = new Phone(stack);
+    await phone.open();
+    await openTheFiles(phone, id);
+    await phone.until('the original small file is listed', () => phone.$('[data-entry="grown.pdf"]'));
+    truncateSync(path.join(work, 'grown.pdf'), PREVIEW_MAX_BYTES + 1);
+    await tapEntry(phone, 'grown.pdf');
+    await phone.until('the server reports the new size', () => phone.$('[data-preview-state="refused"]'));
+    expect(phone.screen()).toContain('This file is too large to show.');
+    phone.tap('[data-preview-back]');
+    await phone.until('the soon deleted file is listed', () => phone.$('[data-entry="gone.pdf"]'));
+    unlinkSync(path.join(work, 'gone.pdf'));
+    await tapEntry(phone, 'gone.pdf');
+    await phone.until('the deleted file is refused', () => phone.$('[data-preview-state="refused"]'));
+    expect(phone.screen()).toContain('Nothing is there any more.');
+    phone.tap('[data-preview-back]');
+    await phone.until('the valid file is listed', () => phone.$('[data-entry="socket.pdf"]'));
+    await stack.withControlPlaneStopped(() => {
+      const cfg = path.join(stack.dir, 'cp.toml');
+      writeFileSync(cfg, readFileSync(cfg, 'utf8').replace(/^preview_socket = .*$/m,
+        `preview_socket = ${JSON.stringify(path.join(stack.dir, 'unbound-preview.sock'))}`));
+    });
+    await tapEntry(phone, 'socket.pdf');
+    await phone.until('the unavailable handoff is refused', () => phone.$('[data-preview-state="refused"]'));
+    expect(phone.screen()).toContain('Couldn’t open. Try again.');
+  });
+}, 120_000);
+
+runIf('a refused PDF beside a tex file shows its cause instead of loading', async () => {
+  await story('preview-tex-refused', async stack => {
+    seed(stack, 'tex-refused', {'paper.tex': '\\section{Paper}\n', 'paper.pdf': 'plain text'});
+    const id = await stack.startResident('tex-refused');
+    const phone = new Phone(stack);
+    await phone.open();
+    await openTheFiles(phone, id);
+    await tapEntry(phone, 'paper.tex');
+    await phone.until('the tex PDF refusal is shown', () => phone.$('[data-file-pdf-refused]'));
+    expect(phone.screen()).toContain('This file could not be shown as a document.');
+    expect(phone.$('[data-file-loading]')).toBeNull();
+  });
+}, 90_000);

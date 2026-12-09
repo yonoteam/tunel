@@ -31,7 +31,7 @@ test('openingId prefers the newest recent, then the fallback, then the first row
   expect(openingId([], ['a'], 'a')).toBeUndefined();
 });
 
-test('a settled ask becomes the view: an answer, a silence, or a refusal in the landing’s words', () => {
+test('a settled ask becomes the view: an answer, a silence, or a refusal that says the models could not be loaded', () => {
   const row = { harness: 'codex' } as const;
   const answer = { nonce: 'n', models: [{ id: 'a', label: 'a' }], recent: ['a'], default: 'a', unreachable: false };
   expect(launchModelsView(row, { kind: 'launch-models', answer }))
@@ -40,8 +40,7 @@ test('a settled ask becomes the view: an answer, a silence, or a refusal in the 
     .toEqual({ row, state: 'unreachable' });
   expect(launchModelsView(row, { kind: 'launch-models-unanswered' })).toEqual({ row, state: 'unreachable' });
   expect(launchModelsView(row, { kind: 'launch-models-refused', because: 'stale' }))
-    .toEqual({ row, state: 'refused', sentence: 'it was signed too long ago — send it again' });
-  // Unknown refusal words fall back to the `unreachable` view.
+    .toEqual({ row, state: 'refused', sentence: 'Couldn’t load the models. Try again.' });
   expect(launchModelsView(row, { kind: 'launch-models-refused', because: 'no_such_word' }))
     .toEqual({ row, state: 'unreachable' });
 });
@@ -76,7 +75,7 @@ test('only the newest ask settles the list, and settling retires its nonce', () 
   expect(silent.launchModels).toEqual({ nonce: null, view: { row: claude, state: 'unreachable' } });
   const refused = apply(s, { kind: 'launch-models-refused', nonce: 'new', because: 'stale' }).state;
   expect(refused.launchModels).toEqual({
-    nonce: null, view: { row: claude, state: 'refused', sentence: 'it was signed too long ago — send it again' },
+    nonce: null, view: { row: claude, state: 'refused', sentence: 'Couldn’t load the models. Try again.' },
   });
 });
 

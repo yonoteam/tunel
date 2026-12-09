@@ -60,7 +60,6 @@ impl ResidentLauncher for UnconfirmedStopLauncher {
         self.inner.verify_peer(model_id, peer)
     }
 
-    /// The function uses the inner launcher's liveness for the real child.
     fn liveness(&self, unit: &str) -> Liveness {
         self.inner.liveness(unit)
     }

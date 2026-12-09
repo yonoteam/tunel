@@ -48,6 +48,31 @@ pub struct Frame {
     pub parts: Option<u32>,
 }
 
+impl Frame {
+    /// A whole JSON frame stamped now with sequence zero: an answer that holds
+    /// no position in a channel log.
+    pub fn unsequenced(
+        channel: &str,
+        kind: &str,
+        model_id: Option<String>,
+        body: Option<serde_json::Value>,
+    ) -> Frame {
+        Frame {
+            v: PROTO_V,
+            channel: channel.to_string(),
+            model_id,
+            seq: 0,
+            ts: now_ms(),
+            kind: kind.to_string(),
+            content_type: "application/json".to_string(),
+            body,
+            blob_ref: None,
+            part: None,
+            parts: None,
+        }
+    }
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

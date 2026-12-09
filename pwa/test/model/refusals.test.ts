@@ -2,24 +2,25 @@ import { test, it, expect } from 'vitest';
 import { resumeStatusText, resumeBannerClass } from '../../src/views/session-status.js';
 import {
   initialRefusals, noteRefusal, isRefusalFrame, MAX_REFUSALS,
-  commandWord, refusalReason, APP_REFUSAL_SENTENCE,
+  commandWord, refusalSentence, APP_REFUSAL_SENTENCE, readRefusalSentence,
+  REFUSAL_SENTENCE, refusalLabel, refusalLine, COMMAND_WORDS,
 } from '../../src/model/refusals.js';
 
 const AT = 1_700_000_000_000;
 test('slice setup failure explains why no App was started', () => {
   expect(APP_REFUSAL_SENTENCE['resource-safety-unavailable'])
-    .toBe('Tunel could not establish the shared resident safety boundary. No App was started.');
+    .toBe('Safety limits could not be set up. No app was started.');
 });
 test('a pickup safety refusal has the exact resident sentence and a halt tone', () => {
   const status = { state: 'acknowledged' as const, result: 'resource-safety-unavailable' };
   expect(resumeStatusText(status))
-    .toBe('Tunel could not establish the shared resident safety boundary. No resident was started.');
+    .toBe('Couldn’t pick it up. Safety limits could not be set up.');
   expect(resumeBannerClass(status)).toBe('is-halt');
 });
 test('a pick-up refused for the sandbox says what to do at the desk, as a halt', () => {
   const status = { state: 'acknowledged' as const, result: 'sandbox-unavailable' };
   expect(resumeStatusText(status))
-    .toBe('The sandbox on the server is missing or out of date. Run the installer again at the desk.');
+    .toBe('Couldn’t pick it up. The sandbox is missing or out of date. Run the installer again on the computer.');
   expect(resumeBannerClass(status)).toBe('is-halt');
 });
 const body = (over: Record<string, unknown> = {}) => ({ command: 'launch', because: 'wrong_type', ...over });
@@ -98,7 +99,8 @@ test('every word the server can send has a sentence on this side', () => {
     'missing_field', 'wrong_type', 'unknown_field', 'unknown_action', 'malformed',
     'unknown_model', 'stale', 'replayed',
   ]) {
-    expect(refusalReason(w), w).toBeTruthy();
+    expect(refusalSentence(w), w).toBe(REFUSAL_SENTENCE[w as keyof typeof REFUSAL_SENTENCE]);
+    expect(refusalSentence(w), w).toBeTruthy();
   }
 });
 
@@ -106,11 +108,11 @@ test('the three refusals with a remedy say what it is, in the words that were ap
   // These requests have valid shapes. A stale command can be signed again
   // and a missing session can be started again. A replayed command has already
   // run. Keep the operator's approved sentences literal and independent of
-  // `REASON_WORDS` so rewording fails a test.
-  expect(refusalReason('stale')).toBe('it was signed too long ago — send it again');
-  expect(refusalReason('replayed')).toBe('it had already been carried out once');
-  expect(refusalReason('unknown_model'))
-    .toBe('it named a session this server is not running — start it again');
+  // `REFUSAL_SENTENCE` so rewording fails a test.
+  expect(REFUSAL_SENTENCE.stale).toBe('It was signed too long ago. Send it again.');
+  expect(REFUSAL_SENTENCE.replayed).toBe('It had already been carried out once.');
+  expect(REFUSAL_SENTENCE.unknown_model)
+    .toBe('It named a resident this computer is not running. Start it again.');
 });
 
 test('the words are the operator\'s, not the protocol\'s', () => {
@@ -121,8 +123,8 @@ test('the words are the operator\'s, not the protocol\'s', () => {
   expect(commandWord('notify')).toBe('Alerts');
   expect(commandWord('deploy_response')).toBe('Answer deploy');
   expect(commandWord('deploy_enroll')).toBe('Enroll deploy key');
-  expect(refusalReason('missing_field')).toBe('something it needs was missing');
-  expect(refusalReason('unknown_field')).toBe('it carried a field this server does not know');
+  expect(REFUSAL_SENTENCE.missing_field).toBe('It was not understood.');
+  expect(REFUSAL_SENTENCE.unknown_field).toBe('It was not understood.');
 });
 
 test('a surplus field does not stop a refusal being read', () => {
@@ -133,12 +135,70 @@ test('a surplus field does not stop a refusal being read', () => {
   expect(t.state.refused.length).toBe(1);
 });
 test('disk emergency and unavailable are distinct measured claims', () => {
-  expect(APP_REFUSAL_SENTENCE['disk-emergency']).toBe('A writable filesystem is at Tunel’s emergency reserve. No App was started. Free space, then try again.');
-  expect(APP_REFUSAL_SENTENCE['disk-safety-unavailable']).toBe('Tunel could not read the disk safety status. No App was started. Try again shortly.');
+  expect(APP_REFUSAL_SENTENCE['disk-emergency']).toBe('The disk is almost full. No app was started. Free space, then try again.');
+  expect(APP_REFUSAL_SENTENCE['disk-safety-unavailable']).toBe('The disk could not be checked. No app was started. Try again.');
   const emergency = { state: 'acknowledged' as const, result: 'disk-emergency' };
-  expect(resumeStatusText(emergency)).toBe('A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.');
+  expect(resumeStatusText(emergency)).toBe('Couldn’t pick it up. The disk is almost full. Free space, then try again.');
   expect(resumeBannerClass(emergency)).toBe('is-halt');
   const unavailable = { state: 'acknowledged' as const, result: 'disk-safety-unavailable' };
-  expect(resumeStatusText(unavailable)).toBe('Tunel could not read the disk safety status. No resident was started. Try again shortly.');
+  expect(resumeStatusText(unavailable)).toBe('Couldn’t pick it up. The disk could not be checked. Try again.');
   expect(resumeBannerClass(unavailable)).toBe('is-halt');
+});
+
+// The conversation's refusal boundary, the landing refusal block and the
+// limits wait share one sentence per reason word. The three with a remedy keep
+// the words the operator approved, "session" and "server" included.
+test('each refusal reason reads as one full sentence', () => {
+  expect(REFUSAL_SENTENCE).toEqual({
+    missing_field: 'It was not understood.',
+    wrong_type: 'It was not understood.',
+    unknown_field: 'It was not understood.',
+    unknown_action: 'It was not understood.',
+    malformed: 'It was not understood.',
+    unknown_model: 'It named a resident this computer is not running. Start it again.',
+    stale: 'It was signed too long ago. Send it again.',
+    replayed: 'It had already been carried out once.',
+  });
+});
+
+test('a refused command is named, then said to be refused, with its reason as a sentence', () => {
+  expect(refusalLine('stop', 'unknown_model'))
+    .toBe('Stop was refused. It named a resident this computer is not running. Start it again.');
+  expect(refusalLine('usage_limits', 'stale'))
+    .toBe('Check limits was refused. It was signed too long ago. Send it again.');
+  expect(refusalLabel('stop')).toBe('Stop refused');
+  expect(refusalLabel('forget_many')).toBe('Remove selected refused');
+});
+
+test('a command or reason this build does not know is described, never quoted', () => {
+  expect(refusalLabel('reboot')).toBe('Refused');
+  expect(refusalLine('reboot', 'stale')).toBe('A command was refused. It was signed too long ago. Send it again.');
+  expect(refusalLine('stop', 'cosmic_ray')).toBe('Stop was refused. It was not understood.');
+  // Inherited names are unknown words, not lookups on the prototype chain.
+  expect(refusalLabel('constructor')).toBe('Refused');
+  expect(refusalLine('constructor', 'toString')).toBe('A command was refused. It was not understood.');
+});
+
+test('cancelling a sub-agent is called Cancel', () => {
+  expect(COMMAND_WORDS.cancel_native).toBe('Cancel');
+});
+
+// Mutation: restore an old app refusal sentence or the old reader size sentence.
+test('the app refusal table uses the approved words and keeps unchanged outcomes', () => {
+  expect(APP_REFUSAL_SENTENCE).toEqual({
+    'disk-emergency': 'The disk is almost full. No app was started. Free space, then try again.',
+    'disk-safety-unavailable': 'The disk could not be checked. No app was started. Try again.',
+    'resource-safety-unavailable': 'Safety limits could not be set up. No app was started.',
+    'not-an-app': 'This folder is not an app.',
+    'bad-manifest': 'The app’s settings file has a mistake.',
+    'start-failed': 'The app’s command could not be started.',
+    exited: 'Stopped while starting.',
+    'not-ready': 'The app started but did not answer in time.',
+    'entry-failed': 'Its first page did not load.',
+    'listens-beyond-loopback': 'The app was reachable from your network, so it was stopped.',
+    'refuses-framing': 'This app can’t be shown here.',
+    'port-unavailable': 'The app’s address is in use by something else.',
+    'no-free-port': 'Too many apps have been opened, and no address is free.',
+  });
+  expect(readRefusalSentence('too_large')).toBe('This file is too large to open.');
 });

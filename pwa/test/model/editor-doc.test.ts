@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import {
-  initialNavigation, openFiles, fileListing, openFileInEditor, editorWindow, editorHashed, editorDirty,
+  initialNavigation, openFiles, fileListing, openFile, showRendered, editorWindow, editorHashed, editorDirty,
   leaveEditor, fileWrite, resolveConflict, editorReadUnanswered, editorRetry,
   type EditedReport, type FileWindowEvent,
 } from '../../src/model/navigation.js';
@@ -20,7 +20,6 @@ function win(offset: number, text: string, total: number, extra: Partial<FileWin
   return { kind: 'file-window', modelId: M, path: P, total, offset, length: utf8Bytes(text), text, ...extra };
 }
 
-/** A listing of `src` with the file opened from it. */
 function listed(): NavigationState {
   const opened = openFiles(initialNavigation, M, 'src').state;
   return fileListing(opened, {
@@ -29,10 +28,10 @@ function listed(): NavigationState {
 }
 
 function open(s: NavigationState = listed()): Transition<NavigationState> {
-  return openFileInEditor(s, M, P, { kind: 'listing', folder: 'src' });
+  const t = openFile(s, M, P, { kind: 'listing', folder: 'src' }, { screen: 'screen1' });
+  return { state: showRendered(t.state, false).state, effects: t.effects };
 }
 
-/** Opened, every window landed, hashed as `sha`. */
 function loaded(text: string, sha: string, s?: NavigationState): Transition<NavigationState> {
   const t = editorWindow(open(s).state, win(0, text, utf8Bytes(text)));
   return editorHashed(t.state, M, P, sha);
@@ -143,7 +142,6 @@ test('leaving without an edit writes nothing and goes at once', () => {
   const left = leaveEditor(t.state, { kind: 'back' }, { dirty: false, text: 'body', save: null });
   expect(writes(left.effects)).toEqual([]);
   expect(left.state.editor).toBeUndefined();
-  // Nothing is kept either: there was nothing to keep.
   expect(left.state.drafts).toEqual({});
 });
 
@@ -176,7 +174,6 @@ test('parts go one after another, and saved lands the text, drops the draft and 
   expect(writes(p1.effects)).toMatchObject([{ part: 1, parts: 3, text: 'cd', baseSha256: 'h0' }]);
   const p2 = ans(1, 'received', p1.state);
   expect(writes(p2.effects)).toMatchObject([{ part: 2, text: 'ef' }]);
-  // An answer for a part already passed changes nothing.
   expect(ans(0, 'received', p2.state).state).toBe(p2.state);
   const done = ans(2, 'saved', p2.state);
   expect(done.state.editor).toBeUndefined();
@@ -321,7 +318,6 @@ test('Compare reads the version on disk into the sheet', () => {
   expect(one.effects).toEqual([{ kind: 'send-read', modelId: M, path: P, offset: 5 }]);
   const two = editorWindow(one.state, win(5, 'text', 9));
   expect(two.state.editor?.conflict?.diskText).toBe('disk text');
-  // What was loaded and the held save are untouched.
   expect(two.state.editor?.loaded).toBe('ab');
   expect(two.state.editor?.conflict?.save.text).toBe('abc');
 });

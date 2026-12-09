@@ -31,7 +31,7 @@ function readFramesIn(sent: (Uint8Array | string)[]): ReadFrame[] {
 }
 
 /** Fill irrelevant total/text fields with defaults so queue tests can focus on the next
- * requested offset. Deliver direct sequence-zero replies correlated by nonce.
+ * requested offset.
  */
 function deliverWindowFrame(
   conn: Conn,
@@ -209,8 +209,8 @@ test('a superseded read takes its own deadline with it', () => {
   vi.useRealTimers();
 });
 
-// Drop superseded read answers without caching them. They describe a folder the
-// operator has left and remain unstored replies even when ignored.
+// They describe a folder the operator has left and remain unstored replies even when
+// ignored.
 test('an answer this device is no longer waiting for is dropped, and still not cached', () => {
   const { conn, cache, events, sent, feed, serverSession } = pairedConn();
   conn.subscribe('control', 'live');
@@ -331,8 +331,8 @@ describe('two reads in flight', () => {
     expect(events).toContainEqual({ kind: 'read-queue-released', modelId: 'm1', path: 'a.md', offset: 9000 });
   });
 
-  // Emit release only for an actual queued request. A release after the sole
-  // outstanding read completes would display a spinner over a finished screen.
+  // A release after the sole outstanding read completes would display a spinner over a
+  // finished screen.
   it('does not announce a release when nothing was queued', async () => {
     const { conn, events } = await connected();
     const nonce = conn.sendRead('m1', 'a.md', 0)!;

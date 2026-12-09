@@ -237,7 +237,6 @@ impl Host for FakeHost {
             }
         }
         match self.admin_answers.borrow_mut().pop_front() {
-            // A scripted answer that never arrives: the socket failed.
             Some(answer) if answer == lost() => anyhow::bail!("the answer was lost"),
             Some(answer) => Ok(answer),
             None => anyhow::bail!("no scripted admin answer for {request}"),
@@ -279,7 +278,6 @@ fn cancelled() -> serde_json::Value {
     serde_json::json!({ "closed": "cancelled" })
 }
 
-/// A host that pairs at the first code and has the candidate waiting.
 fn happy_host() -> FakeHost {
     FakeHost::new()
         .admin_says(&[session(), paired(true)])

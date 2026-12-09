@@ -7,10 +7,17 @@ import {
   parseDictationReady, parseDictationPartial, parseDictationFinal, parseDictationFailed,
   parseLaunchModelsAnswer,
   parseResolvePathsAnswer,
-  parseFinishedChildrenAnswer,
+  parseFinishedChildrenAnswer, parseAppReady,
 } from '../src/frame-body.js';
 import { rejoin, type Pieces } from '../src/conn-rejoin.js';
 import type { Frame } from '../src/wire.js';
+
+it('app_ready carries manifest when present and omits it when absent', () => {
+  const base = { model_id: 'm1', path: 'site', name: 'Notes', origin: 'https://10.7.0.1:8601', started: true };
+  expect(parseAppReady({ ...base, manifest: false })).toEqual({ ok: true, value: { ...base, manifest: false } });
+  expect(parseAppReady(base)).toEqual({ ok: true, value: base });
+  expect(parseAppReady({ ...base, manifest: 'no' }).ok).toBe(false);
+});
 
 it('parses optional disk warnings and rejects malformed capacity without losing old-map compatibility', () => {
   const warning = { kind: 'disk', path: '/work', available_bytes: 15 * 1024 ** 3, total_bytes: 100 * 1024 ** 3, level: 'warning' };
@@ -99,6 +106,17 @@ describe('parseListing', () => {
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.value.error).toBe('outside the root');
   });
+
+  it('a listing carries its reason word, and its absence stays absent', () => {
+    const body = { path: '/x', parent: null, entries: [], error: 'outside the root' };
+    expect(parseListing({ ...body, reason: 'outside' })).toEqual({
+      ok: true, value: { ...body, reason: 'outside' },
+    });
+    expect(parseListing(body)).toStrictEqual({ ok: true, value: body });
+    for (const reason of [null, 1, false, [], {}]) {
+      expect(parseListing({ ...body, reason }).ok).toBe(false);
+    }
+  });
 });
 
 describe('parseActivity', () => {
@@ -180,6 +198,40 @@ describe('parseActivity', () => {
     expect(parseActivity({
       models: [{ id: 'a', state: 'running', last_activity: 1, stopping_note: 7 }],
     }).ok).toBe(false);
+  });
+
+  it('carries offered models with their names beside the ids, and omits them when absent', () => {
+    const entries = [
+      { id: 'opus', label: 'Opus 5.5', resolved: 'claude-opus-5-5' },
+      { id: 'claude-opus-4-8', label: 'Opus 4.8' },
+    ];
+    const r = parseActivity({
+      models: [
+        { id: 'a', state: 'running', last_activity: 1,
+          harness_models: ['opus', 'claude-opus-4-8'], harness_model_entries: entries },
+        { id: 'b', state: 'running', last_activity: 1, harness_models: ['opus'] },
+      ],
+    });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.models[0]!.harness_model_entries).toEqual(entries);
+    expect(r.value.models[0]!.harness_models).toEqual(['opus', 'claude-opus-4-8']);
+    // A row from a resident started before the names existed keeps its ids,
+    // and the names stay absent rather than invented.
+    expect(r.value.models[1]!.harness_models).toEqual(['opus']);
+    expect(r.value.models[1]!.harness_model_entries).toBeUndefined();
+  });
+
+  it('refuses an offered model entry of the wrong shape', () => {
+    for (const harness_model_entries of [
+      null, 'opus', ['opus'], [{ id: 'opus' }], [{ id: 'opus', label: 7 }],
+      [{ label: 'Opus' }], [{ id: 'opus', label: 'Opus', resolved: null }],
+      [{ id: 'opus', label: 'Opus', resolved: 5 }],
+    ]) {
+      expect(parseActivity({
+        models: [{ id: 'a', state: 'running', last_activity: 1, harness_model_entries }],
+      }).ok, JSON.stringify(harness_model_entries)).toBe(false);
+    }
   });
 
   it('carries a pending-approval count through, and omits it when absent', () => {
@@ -742,7 +794,7 @@ describe('the kinds this module answers for', () => {
   const SERVER_KINDS = [
     'heartbeat', 'models', 'listing', 'stop_ack', 'launch_ack', 'resume_ack',
     'forget_ack', 'chat_ack', 'approval_ack', 'notify_state', 'resident_exited', 'refused',
-    'file_listing', 'file_window', 'preview_ready',
+    'file_listing', 'file_window', 'preview_ready', 'preview_refused',
     'deploy_card', 'deploy_result', 'deploy_fingerprint',
   ];
 
@@ -832,7 +884,6 @@ describe('parseDeployCard', () => {
     }
   });
 
-  // Deploy cards require a bundle hash.
   // There is no preexisting deploy-card shape requiring that leniency.
   // Mutation: read `bundle_sha256` through `?? ''` instead of refusing an
   // absent one — this passes wrongly, since a card claiming no hash at all
@@ -995,7 +1046,6 @@ describe('parseDeployResult', () => {
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.value.outcome).toBe('pending');
-      // Preserve the diagnostic message even for an unrecognized outcome.
       expect(r.value.message).toBe(RESULT_INSTALLED.message);
     }
   });
@@ -1225,7 +1275,6 @@ describe('parseResolvePathsAnswer', () => {
       results: [{ path: 'crates/proto/src/payload.rs' }, null, { path: 'a..b.md' }],
     };
     expect(parseResolvePathsAnswer(body)).toEqual({ ok: true, value: body });
-    // Tolerate additive fields on both the answer and its result entries.
     expect(parseResolvePathsAnswer({
       nonce: 'n2', later: 1, results: [{ path: 'a.md', later: 1 }, null],
     })).toEqual({ ok: true, value: { nonce: 'n2', results: [{ path: 'a.md' }, null] } });
@@ -1253,5 +1302,19 @@ describe('parseResolvePathsAnswer', () => {
     expect(parseResolvePathsAnswer({
       nonce: 'n1', results: [{ path: 'ok.md' }, { path: '/abs' }],
     }).ok).toBe(false);
+  });
+});
+
+describe('a preview refusal correlates its cause and tolerates future reasons', () => {
+  it('requires a nonce and a string reason', () => {
+    const parse = parserFor('preview_refused');
+    expect(parse).toBeTypeOf('function');
+    if (!parse) return;
+    expect(parse({nonce: 'n1', reason: 'future_reason', extra: true})).toEqual({ok: true,
+      value: {nonce: 'n1', reason: 'future_reason'}});
+    for (const body of [null, [], {}, {nonce: '', reason: 'not_found'}, {nonce: 'n1'},
+      {nonce: 2, reason: 'not_found'}, {nonce: 'n1', reason: null}, {nonce: 'n1', reason: false}]) {
+      expect(parse(body).ok).toBe(false);
+    }
   });
 });

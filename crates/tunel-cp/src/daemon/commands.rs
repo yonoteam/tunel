@@ -95,6 +95,7 @@ pub(crate) fn dispatch(cp: &Arc<Cp>, msg: TunToCp) -> anyhow::Result<()> {
             from_part,
             ask,
         } => {
+            let started = std::time::Instant::now();
             // The reply is a frame- and byte-bounded prefix of durable history,
             // and the caller pages for the rest.
             let frames = cp.store.range_page(
@@ -105,6 +106,21 @@ pub(crate) fn dispatch(cp: &Arc<Cp>, msg: TunToCp) -> anyhow::Result<()> {
                 MAX_HISTORY_FRAMES,
                 MAX_HISTORY_BYTES,
             )?;
+            let read = started.elapsed();
+            if tracing::enabled!(tracing::Level::TRACE) {
+                tracing::trace!(
+                    %channel,
+                    from_seq,
+                    to_seq,
+                    records = frames.len(),
+                    json_bytes = frames
+                        .iter()
+                        .map(|f| serde_json::to_string(f).map_or(0, |s| s.len()))
+                        .sum::<usize>(),
+                    read_us = read.as_micros() as u64,
+                    "a history page was served"
+                );
+            }
             if let Some(last) = frames.last() {
                 // More remains to fetch when the range continues past this
                 // page's last record, or when that record is a piece whose
@@ -350,12 +366,9 @@ fn inbound(cp: &Arc<Cp>, device_id: String, frame: Frame) -> anyhow::Result<()> 
             // Here the nonce only correlates acknowledgements. Replay was
             // already refused when `signed_command` spent it.
             let nonce = stop.nonce;
-            // Duplicates are joined before a worker slot is taken.
             if cp.dispatch.join_stop_in_flight(&model_id, mode, &nonce) {
                 return Ok(());
             }
-            // The reader continues immediately. The stop and its ack run on
-            // one of a bounded number of worker threads.
             let Some(slot) = cp.take_worker_slot() else {
                 // Refused immediately, so the stop acknowledgement arrives
                 // before the phone's deadline.
@@ -967,7 +980,7 @@ fn inbound(cp: &Arc<Cp>, device_id: String, frame: Frame) -> anyhow::Result<()> 
             ask_usage(cp, device_id);
         }
         CommandKind::LaunchModels => {
-            // Signed because answering the Codex row starts a harness. Checked
+            // Signed because answering starts a harness: Claude for its catalogue, Codex for its row. Checked
             // here for freshness and single use like every signed command,
             // with the row read from inside the signature. Never answered on
             // the reader thread (see `launch_models::ask`).
@@ -1025,7 +1038,7 @@ fn inbound(cp: &Arc<Cp>, device_id: String, frame: Frame) -> anyhow::Result<()> 
                     "a device asked to preview a file on a server with no preview socket \
                      configured; nothing was minted"
                 );
-                refuse_request(cp, device_id, &frame.kind, refused_nonce(&frame));
+                refuse_preview(cp, device_id, nonce, "unavailable");
                 return Ok(());
             };
             // The reader continues immediately. Opening and verifying the file
@@ -1037,7 +1050,7 @@ fn inbound(cp: &Arc<Cp>, device_id: String, frame: Frame) -> anyhow::Result<()> 
                     in_flight = MAX_INBOUND_WORKERS,
                     "too many inbound frames are already being handled; a preview was not minted"
                 );
-                refuse_request(cp, device_id, &frame.kind, refused_nonce(&frame));
+                refuse_preview(cp, device_id, nonce, "unavailable");
                 return Ok(());
             };
             let me = cp.clone();
@@ -1228,6 +1241,13 @@ fn inbound(cp: &Arc<Cp>, device_id: String, frame: Frame) -> anyhow::Result<()> 
                 forget_many_and_ack(&me, model_ids, nonce);
             });
         }
+        CommandKind::Diagnostics => {
+            if let Ok(daemon) = cp.daemon() {
+                daemon
+                    .diagnostics()
+                    .admit(&device_id, frame, std::time::Instant::now());
+            }
+        }
         // Routed elsewhere by the table, so refused above. Listed rather than
         // matched by a wildcard, so a kind added to the table must be placed
         // here or given its own arm.
@@ -1241,7 +1261,8 @@ fn inbound(cp: &Arc<Cp>, device_id: String, frame: Frame) -> anyhow::Result<()> 
         | CommandKind::ListDevices
         | CommandKind::RenameDevice
         | CommandKind::Notify
-        | CommandKind::DeployCommit => not_for_this_daemon(cp, device_id, &frame),
+        | CommandKind::DeployCommit
+        | CommandKind::DeployDecline => not_for_this_daemon(cp, device_id, &frame),
     }
     Ok(())
 }
@@ -1297,6 +1318,23 @@ fn refuse_request(cp: &Cp, device_id: String, command: &str, nonce: Option<Strin
     });
 }
 
+/// The specific answer uses the nonce route; the following generic refusal
+/// ends the same request immediately on clients predating preview_refused.
+fn refuse_preview(cp: &Cp, device_id: String, nonce: Option<String>, reason: &str) {
+    let Some(nonce) = nonce.filter(|n| !n.is_empty() && n.len() <= payload::MAX_NONCE_BYTES) else {
+        return;
+    };
+    let body = payload::PreviewRefused {
+        nonce: nonce.clone(),
+        reason: reason.into(),
+    };
+    cp.queue(CpToTun::Direct {
+        device_id: device_id.clone(),
+        frame: frame("control", None, payload::PREVIEW_REFUSED, body.to_body()),
+    });
+    refuse_request(cp, device_id, "preview", Some(nonce));
+}
+
 fn stop_and_ack(cp: &Cp, model_id: String, mode: StopMode, nonce: String) {
     let result = match cp.stop_resident(&model_id, mode) {
         Ok(result) => result,
@@ -1310,7 +1348,6 @@ fn stop_and_ack(cp: &Cp, model_id: String, mode: StopMode, nonce: String) {
     // Cleared before publishing, so a later stop cannot join a completed one.
     let mut nonces = vec![nonce];
     nonces.extend(cp.dispatch.finish_stop_in_flight(&model_id, mode));
-    // A failed publish is logged and the remaining acks are still sent.
     for nonce in nonces {
         if let Err(err) = cp.publish(frame_for_ack(&model_id, &nonce, result)) {
             tracing::warn!(
@@ -1323,13 +1360,10 @@ fn stop_and_ack(cp: &Cp, model_id: String, mode: StopMode, nonce: String) {
     }
 }
 
-/// Runs a resume on a worker thread and acks its result, whichever word it
-/// is.
 fn resume_and_ack(cp: &Cp, model_id: String, prompt: Option<String>, nonce: String) {
     let result = match cp.resume_resident(&model_id, prompt) {
         Ok(result) => result,
         Err(err) => {
-            // An error is acked as `failed`.
             tracing::warn!(model_id, error = %err, "the resume could not be carried out");
             "failed"
         }
@@ -1491,6 +1525,8 @@ fn deliver_chat(
     }
 }
 
+pub(crate) const COMPACT_DELIVERY_FAILED: &str = "Compacting may not have run. Try again.";
+
 /// Sends a compact to the resident's shim, and acks only a failure.
 ///
 /// A successful send acks *nothing* here. The instruction has been delivered,
@@ -1547,7 +1583,7 @@ fn deliver_compact(cp: &Cp, model_id: String, nonce: String) {
             &model_id,
             &nonce,
             payload::CompactResult::Failed,
-            Some(&err.to_string()),
+            Some(COMPACT_DELIVERY_FAILED),
         )) {
             tracing::warn!(model_id, error = %err, "an undelivered compact could not be acked");
         }
@@ -1748,11 +1784,12 @@ fn serve_browse(cp: &Cp, requested: &str, nonce: Option<&str>) {
                 })
                 .collect(),
             error: None,
+            reason: None,
             // The browse's token, or none for a device that sent none. An
             // invented token would match no request the caller made.
             nonce: nonce.map(str::to_string),
         },
-        Err(err) => refused_listing(requested, &err.to_string(), nonce),
+        Err((reason, err)) => refused_listing(requested, &err.to_string(), reason, nonce),
     };
     if let Err(err) = cp.publish(frame("control", None, payload::LISTING, listing.to_body())) {
         tracing::warn!(error = %err, "a directory listing could not be published");
@@ -1902,7 +1939,7 @@ fn serve_read(
             let refusal_sentence = if native.is_some() {
                 "native file access is unsupported or its execution-owner authority is unverified"
             } else {
-                "that session's directory could not be read"
+                SESSION_DIRECTORY_UNREADABLE
             };
             let mut refusal = frame_for_refused_read(
                 &model_id,
@@ -1940,12 +1977,10 @@ fn serve_read(
 /// normal outcome of a first request, a blank page indistinguishable from an
 /// empty file, which is why this order is kept.
 ///
-/// **A refusal is reported only in the operator's log.** There is no
-/// `preview_refused` on the wire (the app parses only `preview_ready` here),
-/// so a file that cannot be previewed leaves the asking screen with no
-/// answer. A deadline on that screen is therefore required, as for a read,
-/// whose answer can also be lost without notice. A dedicated refusal message
-/// would be a separate piece of work.
+/// A refusal carries its cause to the requesting connection, followed by a
+/// generic refusal for older clients. Requests without a nonce cannot be
+/// correlated and receive neither answer. The phone retains its deadline for
+/// a lost answer even though known server failures now answer immediately.
 fn mint_preview(
     cp: &Cp,
     device_id: String,
@@ -1971,6 +2006,7 @@ fn mint_preview(
                 "a device asked to preview a file in a session whose directory could not be \
                  resolved"
             );
+            refuse_preview(cp, device_id, nonce, "unavailable");
             return;
         }
     };
@@ -1983,6 +2019,13 @@ fn mint_preview(
                 ?refusal,
                 "a file a device asked to preview will not be served as one"
             );
+            let reason = match refusal {
+                crate::preview::PreviewRefusal::NotFound => "not_found",
+                crate::preview::PreviewRefusal::NotAFile => "not_a_file",
+                crate::preview::PreviewRefusal::TooLarge => "too_large",
+                crate::preview::PreviewRefusal::NotPreviewable => "not_previewable",
+            };
+            refuse_preview(cp, device_id, nonce, reason);
             return;
         }
     };
@@ -1994,6 +2037,7 @@ fn mint_preview(
             error = %err,
             "a verified preview could not be handed to the tunnel; no token was announced"
         );
+        refuse_preview(cp, device_id, nonce, "unavailable");
         return;
     }
     cp.queue(CpToTun::PreviewMinted {
@@ -2068,6 +2112,7 @@ fn open_app(
             name: opened.name,
             port: opened.port,
             started: opened.started,
+            manifest: Some(opened.from_manifest),
         }),
         Err((proto::app::AppRefusal::Superseded, _)) => {
             tracing::debug!(
@@ -2088,8 +2133,6 @@ fn open_app(
     }
 }
 
-/// A preview token: 32 bytes from the OS random source, hex.
-///
 /// **From `OsRng`, not the thread RNG.** This is a bearer credential: the
 /// plain GET that redeems it identifies no device, so guessing a token means
 /// reading a file. The thread generator is seeded once per thread and is not
@@ -2117,8 +2160,6 @@ fn frame_for_file_listing(
     read_frame(model_id, payload::FILE_LISTING, listing.to_body())
 }
 
-/// One window of one file, stamped with the session id and the read's
-/// token.
 fn frame_for_file_window(
     model_id: &str,
     mut window: payload::FileWindow,
@@ -2428,9 +2469,6 @@ pub(crate) fn validate_signed_command(
     }
 }
 
-/// Adds a device to the usage-limit waiters, and starts the check if none is
-/// running.
-///
 /// **The check never runs on the reader or on a worker slot.** It starts two
 /// harnesses and can wait up to [`crate::usage::DEADLINE_MS`] for them, and a
 /// slot held that long is unavailable to a stop. There is therefore at most
@@ -2452,8 +2490,6 @@ fn ask_usage(cp: &Arc<Cp>, device_id: String) {
     }
 }
 
-/// Runs the usage check and answers every waiting device, until none is left.
-///
 /// A device that asked while a check was running gets that check's reading,
 /// which is at most the deadline old. The loop then calls
 /// [`crate::usage::check_all`] again for devices that arrived meanwhile, and
@@ -2464,16 +2500,7 @@ fn answer_usage(cp: &Cp) {
     // A panic below would otherwise leave the check marked as running, and
     // every later request would join a check that never answers. The devices
     // already waiting stay listed, so the next check answers them.
-    struct Release<'a>(&'a Cp);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                let mut waiters = self.0.usage.usage_waiters();
-                waiters.running = false;
-            }
-        }
-    }
-    let _release = Release(cp);
+    let _release = super::usage_state::OnPanic(|| cp.usage.usage_waiters().running = false);
     #[cfg(feature = "testing")]
     if cp.test_hooks.take_usage_panic() {
         panic!("a usage check panicked, because a test asked it to");
@@ -2554,8 +2581,6 @@ fn note_refusal(
     }
 }
 
-/// Converts the wire's stop mode to the daemon's.
-///
 /// Two types rather than one: the modes a device may request, and the meaning
 /// of an absent or unreadable field, belong to the wire type and are decided
 /// before this conversion.
@@ -2586,9 +2611,6 @@ pub(crate) fn frame_for_ack(model_id: &str, nonce: &str, result: &str) -> Frame 
     )
 }
 
-/// The chat outcome, with its correlation nonce and an optional failure
-/// reason.
-///
 /// `delivered` and `reason` report *delivery* and nothing else. When text and
 /// nonce parsed but later validation refuses the request, a `false` ack
 /// completes the correlated send while the refusal record in the trace carries
@@ -2612,8 +2634,6 @@ pub(crate) fn frame_for_chat_ack(
     frame("control", Some(model_id), payload::CHAT_ACK, ack.to_body())
 }
 
-/// The answer to a compact, correlated by the nonce the request carried.
-///
 /// `detail` is the harness's own sentence when it gives one. Claude Code
 /// 2.1.251 refuses a compaction with "Not enough messages to compact.", which
 /// is more informative than any word this side could substitute.
@@ -2637,8 +2657,6 @@ pub(crate) fn frame_for_compact_ack(
     )
 }
 
-/// The answer to a model switch, correlated by the nonce the request carried.
-///
 /// `detail` comes from the component that determined the reason and is never
 /// composed here. On a `Refused` it is this control plane's own sentence,
 /// which distinguishes a model the resident does not offer from a resident
@@ -2743,6 +2761,8 @@ pub(crate) fn frame_for_forget_many_ack(
     )
 }
 
+pub(crate) const SESSION_DIRECTORY_UNREADABLE: &str = "that session's directory could not be read";
+
 /// A busy refusal of a browse, in the normal listing-error shape including the
 /// token, because a refusal that cannot be matched to the tap that caused it
 /// would be shown against whatever folder is on screen.
@@ -2754,6 +2774,7 @@ pub(crate) fn frame_for_busy_listing(requested: &str, nonce: Option<&str>) -> Fr
         refused_listing(
             requested,
             "the server is too busy to read a directory right now",
+            payload::browse_refusal::BUSY,
             nonce,
         )
         .to_body(),
@@ -2766,7 +2787,12 @@ pub(crate) fn frame_for_busy_listing(requested: &str, nonce: Option<&str>) -> Fr
 /// trail drawn from an invented root would point somewhere the operator cannot
 /// open, and a reply that never read the directory cannot claim it holds no
 /// residents. `path` is the path as requested, since it was never resolved.
-fn refused_listing(requested: &str, error: &str, nonce: Option<&str>) -> payload::Listing {
+fn refused_listing(
+    requested: &str,
+    error: &str,
+    reason: &str,
+    nonce: Option<&str>,
+) -> payload::Listing {
     payload::Listing {
         path: requested.to_string(),
         parent: None,
@@ -2774,6 +2800,7 @@ fn refused_listing(requested: &str, error: &str, nonce: Option<&str>) -> payload
         here_sessions: None,
         entries: Vec::new(),
         error: Some(error.to_string()),
+        reason: Some(reason.to_string()),
         nonce: nonce.map(str::to_string),
     }
 }

@@ -18,7 +18,11 @@
 //!   unrecognised method produces a visible record, never nothing.
 //! - **Where the operator's words go.** Into the running turn if there is one
 //!   (`turn/steer`), into a new turn if there is not, and into a new turn
-//!   if the steer is refused. Every path ends with the words sent and a trace
+//!   if the steer is refused. One at a time and in order (`Inner::outgoing`):
+//!   a message a manual compaction refused is sent again once a turn has
+//!   completed, and one left unsent too long is reported with its text. A
+//!   coordinator's message is never queued; a refusal goes back to it.
+//!   Every path ends with the words sent and a trace
 //!   record naming the path that sent them, because a message dropped without
 //!   a record is the worst failure here.
 //!
@@ -38,7 +42,7 @@ use tunel_cp::adapter::{CpToShim, ShimToCp};
 use tunel_cp::approval::Decision;
 
 use super::ollama_start::{ask_ollama, OllamaLaunch};
-use super::rpc::{classify, Incoming, Rpc};
+use super::rpc::{classify, our_id, Incoming, Rpc};
 use crate::harness::child_group::{self, Line, Lines};
 use crate::harness::{HarnessSink, HarnessSource, StartArgs, StartFailure, Started};
 
@@ -201,10 +205,12 @@ const BOOKKEEPING: [&str; 1] = ["thread/status/changed"];
 pub(super) const BOOKKEEPING_PREFIX: &str = "item/autoApprovalReview/";
 
 /// App-server versions whose sub-agent records were measured: 0.162.1
-/// (17 October 2026) and 0.163.0, whose contract was unchanged and whose
-/// captures replay without failures. Any other version is accepted, and the
-/// owner's conversation gets one record saying it is unmeasured.
-const MEASURED_VERSIONS: [&str; 2] = ["0.162.1", "0.163.0"];
+/// (17 October 2026), 0.163.0, whose contract was unchanged and whose
+/// captures replay without failures, and 0.172.0, whose seven sub-agent
+/// captures of 30 November 2026 replay without failures. Any other version
+/// is accepted, and the owner's conversation gets one record saying it is
+/// unmeasured.
+const MEASURED_VERSIONS: [&str; 3] = ["0.162.1", "0.163.0", "0.172.0"];
 
 // How long the whole handshake may take before the resident writes a record
 // saying so and exits.
@@ -277,7 +283,7 @@ const HANDSHAKE_FAILED_EXIT: i32 = 69;
 /// this client cannot honour lets the server send a request that then blocks a
 /// turn forever.
 fn initialize_params(native_metadata: bool) -> Value {
-    json!({
+    let mut params = json!({
         "clientInfo": {
             "name": "tunel",
             // Required and nullable in the installed build's own types. A
@@ -291,7 +297,16 @@ fn initialize_params(native_metadata: bool) -> Value {
             "requestAttestation": false,
             "optOutNotificationMethods": OPTED_OUT_NOTIFICATIONS,
         },
-    })
+    });
+    if native_metadata {
+        // Codex sends a `humanCommand` approval only to a client that declares
+        // this, and the capability requires `experimentalApi`. Undeclared, the
+        // command a managed rule holds for a person fails with no card. The
+        // approvals module answers it with the one-time words it accepts. A
+        // build that predates the field ignores it (measured on 0.163.0).
+        params["capabilities"]["requiredHumanApproval"] = json!(true);
+    }
+    params
 }
 
 /// The method and params that open a thread, or resume one.
@@ -317,9 +332,9 @@ fn initialize_params(native_metadata: bool) -> Value {
 /// the corresponding request reach `approvals.rs`. The config file remains the
 /// one place where every Codex client reads both choices.
 ///
-/// The resident's remaining confinement comes from its systemd unit, not the
-/// harness: `ProtectHome=read-only` with explicit `ReadWritePaths`, and the
-/// control sockets made inaccessible (see `launcher::systemd_run_argv`).
+/// The resident's remaining confinement comes from `tunel-sandbox`, not the
+/// harness: a read-only home with explicit writable roots, and the control
+/// sockets hidden, from the policy that `sandbox_policy.rs` renders.
 ///
 /// **`model` is sent and `sandbox` is not, and the two are consistent.** The
 /// operator chose the model in this app, for this session, and it is stored so
@@ -360,6 +375,16 @@ fn thread_params(
 ///
 /// The field `text_elements` is a required field of the text variant. It is empty
 /// because this client adds no spans or annotations to the operator's text.
+/// True when a refusal of operator text says a manual compaction is running.
+/// Measured on 0.163.0 in two shapes: a `turn/steer` refusal carrying
+/// `data.codexErrorInfo.activeTurnNotSteerable.turnKind` "compact", and a
+/// `turn/start` refusal with code -32603 that names it only in its message.
+/// Neither error code identifies it alone.
+fn compaction_refused(code: i64, message: &str, data: &Value) -> bool {
+    data["codexErrorInfo"]["activeTurnNotSteerable"]["turnKind"] == "compact"
+        || (code == -32603 && message.contains("ActiveTurnNotSteerable { turn_kind: Compact }"))
+}
+
 fn text_input(text: &str) -> Value {
     json!({ "type": "text", "text": text, "text_elements": [] })
 }
@@ -427,20 +452,6 @@ fn turn_at(turn: &Value, previous: u64) -> u64 {
     }
 }
 
-/// The numeric id of one of this client's requests, read from a reply.
-///
-/// The type `RequestId` is `string | number` on this protocol. The transport normalises
-/// ids with the same rule privately, and the two must agree: an id that
-/// resolves an outstanding request in one and not the other loses the state
-/// stored against that request.
-fn our_id(id: &Value) -> Option<u64> {
-    match id {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.parse().ok(),
-        _ => None,
-    }
-}
-
 /// Whether a handler processed a message, or the session applies its default
 /// rule to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,36 +515,28 @@ struct Inner {
     /// chronological period it received before pagination: every item followed
     /// by `HeldDone`, or on failure `HeldDone` with no items.
     history: Option<HistoryHydration>,
-    /// The turn a steer would name, and its owner. Set by `turn/started`,
-    /// cleared by `turn/completed`.
+    /// The turn a message would join. Set by `turn/started` and by the
+    /// `turn/start` reply, which names the turn that took the text: measured
+    /// on 0.163.0, a `turn/start` during a running turn joins that turn and no
+    /// second `turn/started` follows. Cleared only through `end_turn`.
+    active_turn: Option<String>,
+    /// The operator's messages this adapter still owes Codex, oldest first.
     ///
-    /// **The owner is a default until corrected.** `turn/started` does not
-    /// distinguish an operator's turn from a compaction's (see [`TurnOwner`]),
-    /// so every new turn starts as `Operator` and becomes `Compaction` only when
-    /// that turn's own `contextCompaction` item arrives
-    /// (`note_if_compaction_item`). Steering reads this field, so a steer sent
-    /// between a compaction's `turn/started` and its first item can still be
-    /// sent into the compaction. The width of that interval was never measured.
-    active_turn: Option<(String, TurnOwner)>,
-    /// The nonce of a `compact` request sent and not yet resolved. Set when the
-    /// request is sent, and read and cleared where the outcome is known: that
-    /// turn's `turn/completed`, an `error` notification inside it, or a refusal
-    /// of the request. The function `note_if_compaction_item` does not clear it, because
-    /// identifying the compaction turn is not knowing its outcome. Only one
-    /// compaction can be outstanding (`compact` answers a second one `busy`
-    /// while a turn is active), so the nonce stays valid across that
-    /// identification.
-    compact_nonce: Option<String>,
-    /// Turn ids identified by their own `contextCompaction` item as
-    /// compactions rather than operator turns.
-    ///
-    /// When that turn's `turn/completed` arrives, its entry is removed and the
-    /// turn is never reported as an ordinary [`ShimToCp::TurnCompleted`],
-    /// whether or not `compact_nonce` still names it. The outcome may already
-    /// have been sent on the `error` path, and a compaction this client did not
-    /// request (whether this harness starts one itself is unmeasured) has no
-    /// nonce to answer, but neither is a completed turn for the pick-up bound.
-    compacting: BTreeSet<String>,
+    /// Only the head is ever submitted, and it stays here until its request
+    /// is answered, so one operator message is outstanding at a time and
+    /// they reach the model in order. Measured on 0.163.0: Codex refuses a
+    /// `turn/start` or `turn/steer` while a manual compaction runs, even
+    /// before its `turn/started`, and keeps nothing of the refused text. The
+    /// head is kept and sent again after the compaction (`after_completions`).
+    outgoing: VecDeque<Outgoing>,
+    /// The owner's turns completed so far. A compaction refusal is answered
+    /// by sending again once this has moved past the count the refused
+    /// attempt was sent at, which is how "the compaction has ended" is told
+    /// from "it has not been announced yet".
+    completions: u64,
+    /// The manual compaction this client requested and has not finished
+    /// with.
+    compact: Option<CompactOp>,
     /// The model the harness last reported running, in its own naming,
     /// unmapped.
     ///
@@ -564,10 +567,6 @@ struct Inner {
     /// Messages not yet passed to the control plane. One app-server line can
     /// produce zero or several messages, so this is a queue.
     outbound: VecDeque<ShimToCp>,
-    /// The text and the named turn of each outstanding steer, keyed by request
-    /// id. Kept only until the reply, so a refused steer can be resent as a new
-    /// turn instead of losing the operator's text.
-    steered: BTreeMap<u64, (String, String)>,
     /// The coordinator's message id and request id for each outstanding
     /// `turn/start` or `turn/steer` carrying a `ResidentMessage`, keyed by RPC
     /// request id, so the reply or refusal is reported for exactly that
@@ -584,7 +583,152 @@ struct Inner {
     /// echo. Matching by id rather than text makes the suppression exact: two
     /// identical messages a minute apart are two messages, and a `userMessage`
     /// the harness creates itself carries no id from this set and is traced.
-    ours: BTreeSet<String>,
+    ///
+    /// Kept in the order the ids were made, oldest first, so the cap removes
+    /// the oldest. The ids do not sort by age as text (`-100` sorts before
+    /// `-11`), so a sorted set would remove recent ids once a session passed
+    /// message 100.
+    ours: VecDeque<String>,
+}
+
+/// How long an operator message may wait unsent behind a compaction before it
+/// is reported undelivered with its text. Retries do not extend it. Longer
+/// than a manual compaction has been seen to take from the phone.
+const UNSENT_TEXT_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
+/// Why `pump` dropped the head message.
+enum Dropped {
+    Expired(String),
+    NotSent(&'static str, anyhow::Error),
+}
+
+/// One operator message this adapter is responsible for.
+struct Outgoing {
+    text: String,
+    /// When it is reported undelivered if it is still unsent.
+    deadline: Instant,
+    /// The request carrying it, while that request is unanswered.
+    attempt: Option<Attempt>,
+    /// Set by a compaction refusal: sent again once more than this many
+    /// turns have completed.
+    after_completions: Option<u64>,
+}
+
+struct Attempt {
+    request: u64,
+    /// The turn a steer named, `None` for a `turn/start`.
+    steered_into: Option<String>,
+    /// `Inner::completions` when this attempt was sent.
+    completions: u64,
+}
+
+/// A manual compaction from `compact` to its end.
+struct CompactOp {
+    nonce: String,
+    /// The detail of a final `error` notification for this compaction. It
+    /// explains a failed completion and decides nothing by itself.
+    error: Option<String>,
+    /// The `thread/compact/start` request, while it is unanswered.
+    request: Option<u64>,
+    /// The compaction's turn: the first to start while this is pending.
+    /// Its completion ends the operation, whether or not a
+    /// `contextCompaction` item named it. Such an item also appears inside
+    /// ordinary turns when Codex compacts automatically, so it identifies
+    /// nothing.
+    turn: Option<String>,
+    /// Set by an accepted request: when it is given up if no turn has
+    /// started.
+    start_by: Option<Instant>,
+}
+
+impl Inner {
+    /// Writes `text` as a `turn/steer` into `steer_into`, or as a
+    /// `turn/start`, and records everything keyed by its request id under
+    /// the same lock, so a fast answer cannot outrun the bookkeeping.
+    fn submit_text(
+        &mut self,
+        text: &str,
+        steer_into: Option<&str>,
+        resident_message: Option<(String, String)>,
+    ) -> anyhow::Result<u64> {
+        let thread = self
+            .thread
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("the codex resident has no thread yet"))?;
+        let client_id = format!("tunel-{}", uuid_like());
+        let mut params = json!({
+            "threadId": thread,
+            "input": [text_input(text)],
+            "clientUserMessageId": client_id,
+        });
+        // The field `expectedTurnId` is a required precondition on
+        // `TurnSteerParams` in the installed build, and the request fails when
+        // it does not match the active turn. Measured: the steered text
+        // arrives as a `userMessage` item inside the running turn.
+        //
+        // The installed build documents `model` on `turn/start` as an override
+        // for this turn and every later turn, so one accepted turn completes
+        // the switch. A steer carries no model, so the switch can take effect
+        // later than the operator's next message.
+        let chosen = match steer_into {
+            Some(turn) => {
+                params["expectedTurnId"] = json!(turn);
+                None
+            }
+            None => self.chosen_harness_model.clone(),
+        };
+        if let Some(model) = &chosen {
+            params["model"] = json!(model);
+        }
+        let method = if steer_into.is_some() {
+            "turn/steer"
+        } else {
+            "turn/start"
+        };
+        let id = self.rpc.request_within(method, params, TURN_DEADLINE)?;
+        self.last_id = Some(id);
+        if self.ours.len() >= MAX_REMEMBERED_CLIENT_IDS {
+            self.ours.pop_front();
+        }
+        self.ours.push_back(client_id);
+        if let Some(correlation) = resident_message {
+            if self.resident_messages.len() >= MAX_PENDING_RESIDENT_MESSAGES {
+                self.resident_messages.pop_first();
+            }
+            self.resident_messages.insert(id, correlation);
+        }
+        // Recorded against the request id, and `chosen_harness_model` stays
+        // set until the server accepts the turn, so a refused `turn/start`
+        // leaves the choice for the next turn.
+        if let Some(model) = chosen {
+            self.turn_harness_model.insert(id, model);
+        }
+        Ok(id)
+    }
+
+    /// Resolves the request `id` answers. For a `turn/start`, the turn the
+    /// reply names is installed in the same step: `compact` is admitted only
+    /// while no `turn/start` is pending and no turn is recorded, so with a
+    /// gap between the two a compaction could be admitted and take this
+    /// ordinary turn as its own.
+    fn resolve_reply(&mut self, id: &Value, result: &Value) -> Option<super::rpc::Pending> {
+        let pending = self.rpc.resolve(id)?;
+        if pending.method == "turn/start" {
+            // The reply names the turn that took the text, which may be one
+            // already running.
+            if let Some(turn) = result["turn"]["id"].as_str() {
+                self.active_turn = Some(turn.to_string());
+            }
+        }
+        Some(pending)
+    }
+
+    fn head_attempt(&self, request: u64) -> Option<&Attempt> {
+        self.outgoing
+            .front()
+            .and_then(|head| head.attempt.as_ref())
+            .filter(|attempt| attempt.request == request)
+    }
 }
 
 /// A resume-time snapshot, collected newest first, because the app-server's
@@ -604,24 +748,6 @@ struct HistoryRequest {
     method: &'static str,
     cursor: String,
     limit: u64,
-}
-
-/// The owner of the turn `active_turn` names.
-///
-/// Every match on it has no catch-all arm, as with the control plane's
-/// lifecycle states, so adding a third variant fails to compile at every match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TurnOwner {
-    /// A turn started by the operator's text, through `turn/start` or
-    /// `turn/steer`. Every new `turn/started` gets this owner until corrected
-    /// (see the doc comment on `Inner::active_turn`).
-    Operator,
-    /// A turn started by `thread/compact/start`, identified by that turn's own
-    /// `contextCompaction` item and never inferred from notification order. An
-    /// operator's turn can start between the request and the compaction's
-    /// `turn/started`, so assuming "the next turn to start is mine"
-    /// would mislabel whichever of the two arrived first.
-    Compaction,
 }
 
 /// A conversation with one `codex app-server`.
@@ -663,18 +789,18 @@ impl Session {
                 thread: None,
                 history: None,
                 active_turn: None,
-                compact_nonce: None,
-                compacting: BTreeSet::new(),
+                outgoing: VecDeque::new(),
+                completions: 0,
+                compact: None,
                 harness_model: None,
                 harness_models: None,
                 chosen_harness_model: None,
                 turn_harness_model: BTreeMap::new(),
                 initialized: false,
                 outbound: VecDeque::new(),
-                steered: BTreeMap::new(),
                 resident_messages: BTreeMap::new(),
                 last_id: None,
-                ours: BTreeSet::new(),
+                ours: VecDeque::new(),
             }),
             history_identity,
             approvals: OnceLock::new(),
@@ -706,22 +832,11 @@ impl Session {
         self.with(|inner| inner.thread.clone())
     }
 
-    /// Read by this module's tests, which check the turn a steer would name
-    /// against the notifications that set it.
+    /// The turn a steer would name. Read by the approval path, which matches a
+    /// request's `turnId` against it, and by this module's tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_turn_id(&self) -> Option<String> {
-        self.with(|inner| inner.active_turn.as_ref().map(|(id, _)| id.clone()))
-    }
-
-    /// The recorded owner of `turn_id` when it is the active turn, else
-    /// `None`. Read by this module's tests, which check the owner against the
-    /// notifications that set or correct it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn turn_owner(&self, turn_id: &str) -> Option<TurnOwner> {
-        self.with(|inner| match &inner.active_turn {
-            Some((id, owner)) if id == turn_id => Some(*owner),
-            _ => None,
-        })
+        self.with(|inner| inner.active_turn.clone())
     }
 
     /// True once the thread id has been reported to the control plane, the
@@ -730,8 +845,6 @@ impl Session {
         self.with(|inner| inner.thread.is_some())
     }
 
-    /// Sends a request with its own deadline and returns the request id its
-    /// reply will carry.
     pub fn request_within(
         &self,
         method: &str,
@@ -802,30 +915,13 @@ impl Session {
         self.with(|inner| inner.outbound.pop_front())
     }
 
-    /// Sends the operator's text into the running turn, or into a new turn.
+    /// Sends the operator's text into the running turn, or into a new turn,
+    /// behind any operator text not yet answered.
     ///
     /// Both branches deliver the text to the model. Which branch runs depends
     /// on timing that the operator neither sees nor chooses.
     pub fn steer_or_start(&self, text: &str) -> anyhow::Result<()> {
-        self.steer_or_start_with_message(text, None)
-    }
-
-    fn steer_or_start_resident_message(
-        &self,
-        text: &str,
-        message_id: &str,
-        request_id: &str,
-    ) -> anyhow::Result<()> {
-        self.steer_or_start_with_message(text, Some((message_id.to_owned(), request_id.to_owned())))
-    }
-
-    fn steer_or_start_with_message(
-        &self,
-        text: &str,
-        resident_message: Option<(String, String)>,
-    ) -> anyhow::Result<()> {
-        let (thread, turn) = self.with(|inner| (inner.thread.clone(), inner.active_turn.clone()));
-        let Some(thread) = thread else {
+        if self.thread_id().is_none() {
             // Unreachable after the handshake. Traced rather than dropped, so
             // undelivered text always leaves a record.
             self.trace(json!({
@@ -834,105 +930,110 @@ impl Session {
                 "detail": "this resident has no thread yet, so there was nowhere to send what was typed",
             }));
             anyhow::bail!("the codex resident has no thread yet");
-        };
-        match turn {
-            // Never steer into a compaction: it is a summarization request,
-            // not the operator's conversation, and the effect of adding text
-            // to one is unmeasured and unwanted. A new turn is started
-            // instead, the same fallback a refused steer uses.
-            Some((_, TurnOwner::Compaction)) => self
-                .start_turn_with_message(&thread, text, resident_message)
-                .map(|_| ()),
-            Some((expected, TurnOwner::Operator)) => {
-                // The field `expectedTurnId` is a required precondition on
-                // `TurnSteerParams` in the installed build, and the request
-                // fails when it does not match the active turn. Measured: the
-                // steered text arrives as a `userMessage` item inside the
-                // running turn, and the turn answers it. The fallback for a
-                // refused steer covers a turn that ends between the operator
-                // typing and the steer arriving, a race that remains.
-                let client_id = self.mint_client_id();
-                let params = json!({
-                    "threadId": thread,
-                    "input": [text_input(text)],
-                    "expectedTurnId": expected,
-                    "clientUserMessageId": client_id,
-                });
-                if let Some(correlation) = resident_message {
-                    self.request_within_tagged(
-                        "turn/steer",
-                        params,
-                        TURN_DEADLINE,
-                        Some(correlation),
-                    )?;
-                } else {
-                    let id = self.request_within("turn/steer", params, TURN_DEADLINE)?;
-                    self.with(|inner| {
-                        inner
-                            .steered
-                            .insert(id, (text.to_string(), expected.clone()));
-                    });
-                }
-                Ok(())
-            }
-            None => self
-                .start_turn_with_message(&thread, text, resident_message)
-                .map(|_| ()),
         }
-    }
-
-    fn start_turn(&self, thread: &str, text: &str) -> anyhow::Result<u64> {
-        self.start_turn_with_message(thread, text, None)
-    }
-
-    fn start_turn_with_message(
-        &self,
-        thread: &str,
-        text: &str,
-        resident_message: Option<(String, String)>,
-    ) -> anyhow::Result<u64> {
-        let client_id = self.mint_client_id();
-        let chosen = self.with(|inner| inner.chosen_harness_model.clone());
-        let mut params = json!({
-            "threadId": thread,
-            "input": [text_input(text)],
-            "clientUserMessageId": client_id,
-        });
-        // The installed build documents `model` on `turn/start` as an override
-        // for this turn and every later turn, so one accepted turn completes
-        // the switch. In a running resident this is the only request that
-        // carries a chosen model. A mid-turn message is sent as `turn/steer`,
-        // whose params carry no model, so the switch can take effect later than
-        // the operator's next message.
-        if let Some(model) = &chosen {
-            params["model"] = json!(model);
-        }
-        let sent =
-            self.request_within_tagged("turn/start", params, TURN_DEADLINE, resident_message);
-        if let (Ok(id), Some(model)) = (&sent, chosen) {
-            // Recorded against the request id, and `chosen_harness_model` is
-            // left set until the server accepts the turn. A refused
-            // `turn/start` therefore leaves the choice in place for the next
-            // turn, instead of losing the operator's choice to a request that
-            // never ran.
-            self.with(|inner| inner.turn_harness_model.insert(*id, model));
-        }
-        sent
-    }
-
-    /// Creates an id for the operator's text and stores it in `ours`, so the
-    /// server's echo of that text is recognised and not traced.
-    fn mint_client_id(&self) -> String {
-        let id = format!("tunel-{}", uuid_like());
         self.with(|inner| {
-            if inner.ours.len() >= MAX_REMEMBERED_CLIENT_IDS {
-                if let Some(oldest) = inner.ours.iter().next().cloned() {
-                    inner.ours.remove(&oldest);
-                }
-            }
-            inner.ours.insert(id.clone());
+            inner.outgoing.push_back(Outgoing {
+                text: text.to_string(),
+                deadline: Instant::now() + UNSENT_TEXT_DEADLINE,
+                attempt: None,
+                after_completions: None,
+            })
         });
-        id
+        self.pump();
+        Ok(())
+    }
+
+    /// Sends a coordinator's message at once and never queues it: its sender
+    /// waits a bounded time for the outcome, so a refusal, the compaction one
+    /// included, is reported to it with Codex's own detail (`on_failure`).
+    fn steer_or_start_resident_message(
+        &self,
+        text: &str,
+        message_id: &str,
+        request_id: &str,
+    ) -> anyhow::Result<()> {
+        let correlation = (message_id.to_owned(), request_id.to_owned());
+        let sent = self.with(|inner| {
+            let steer_into = inner.active_turn.clone();
+            inner.submit_text(text, steer_into.as_deref(), Some(correlation))
+        });
+        if let Err(err) = &sent {
+            self.trace(json!({
+                "type": "tunel",
+                "subtype": "harness_request_not_sent",
+                "method": "turn/start",
+                "error": err.to_string(),
+            }));
+        }
+        sent.map(|_| ())
+    }
+
+    /// Submits the head operator message when nothing holds it: no request
+    /// is carrying it, and a compaction that refused it has ended. A message
+    /// that cannot be written is traced and the next one is tried.
+    fn pump(&self) {
+        loop {
+            let failed = self.with(|inner| {
+                let completions = inner.completions;
+                let steer_into = inner.active_turn.clone();
+                let head = inner.outgoing.front()?;
+                if head.attempt.is_some()
+                    || head.after_completions.is_some_and(|n| completions <= n)
+                {
+                    return None;
+                }
+                // Checked before every submission, so a completion or a
+                // refusal never sends text past its deadline.
+                if head.deadline <= Instant::now() {
+                    let expired = inner.outgoing.pop_front().expect("checked above");
+                    return Some(Dropped::Expired(expired.text));
+                }
+                let text = head.text.clone();
+                match inner.submit_text(&text, steer_into.as_deref(), None) {
+                    Ok(request) => {
+                        let head = inner.outgoing.front_mut().expect("checked above");
+                        head.after_completions = None;
+                        head.attempt = Some(Attempt {
+                            request,
+                            steered_into: steer_into,
+                            completions,
+                        });
+                        None
+                    }
+                    Err(err) => {
+                        inner.outgoing.pop_front();
+                        let method = if steer_into.is_some() {
+                            "turn/steer"
+                        } else {
+                            "turn/start"
+                        };
+                        Some(Dropped::NotSent(method, err))
+                    }
+                }
+            });
+            match failed {
+                None => return,
+                Some(Dropped::Expired(text)) => self.report_unsent(text),
+                // A trace record rather than a log line: it is the operator's
+                // only indication that a message did not reach the model.
+                Some(Dropped::NotSent(method, err)) => self.trace(json!({
+                    "type": "tunel",
+                    "subtype": "harness_request_not_sent",
+                    "method": method,
+                    "error": err.to_string(),
+                })),
+            }
+        }
+    }
+
+    /// Ends this side's belief in `turn_id` as the running turn, the one
+    /// place `active_turn` is cleared.
+    fn end_turn(&self, turn_id: &str) {
+        self.with(|inner| {
+            if inner.active_turn.as_deref() == Some(turn_id) {
+                inner.active_turn = None;
+            }
+        });
     }
 
     /// True when the item is the server's echo of the operator's text, which
@@ -947,33 +1048,7 @@ impl Session {
             // no sign that anything happened.
             return false;
         };
-        self.with(|inner| inner.ours.contains(client_id))
-    }
-
-    /// Marks a turn as a compaction when the item is of type
-    /// `contextCompaction`, the only positive evidence of one. Called from both
-    /// `item/started` and `item/completed`: whichever arrives first marks the
-    /// turn, and the second call inserts an id `compacting` already holds.
-    ///
-    /// Never inferred from a missing field or from "the next turn to start is
-    /// mine": an operator's turn can start between the
-    /// `compact` request and the compaction's `turn/started`. This is the only
-    /// place that changes a turn's owner from the default.
-    fn note_if_compaction_item(&self, params: &Value) {
-        if params["item"]["type"].as_str() != Some("contextCompaction") {
-            return;
-        }
-        let Some(turn_id) = params["turnId"].as_str().map(str::to_string) else {
-            return;
-        };
-        self.with(|inner| {
-            inner.compacting.insert(turn_id.clone());
-            if let Some((id, owner)) = &mut inner.active_turn {
-                if *id == turn_id {
-                    *owner = TurnOwner::Compaction;
-                }
-            }
-        });
+        self.with(|inner| inner.ours.iter().any(|ours| ours == client_id))
     }
 
     /// Reports to the control plane the model this resident runs and the
@@ -986,10 +1061,24 @@ impl Session {
     /// `available` is the control plane's "no list reported", so an unread list
     /// refuses every switch rather than showing an empty sheet.
     fn publish_harness_model_state(&self) {
-        let msg = self.with(|inner| ShimToCp::HarnessModelState {
-            model_id: inner.model_id.clone(),
-            harness_model: inner.harness_model.clone(),
-            available: inner.harness_models.clone().unwrap_or_default(),
+        let msg = self.with(|inner| {
+            let available = inner.harness_models.clone().unwrap_or_default();
+            // Codex's ids are what the phone has always shown, so each name is
+            // the id itself.
+            let entries = available
+                .iter()
+                .map(|id| proto::payload::HarnessModelEntry {
+                    id: id.clone(),
+                    label: id.clone(),
+                    resolved: Some(id.clone()),
+                })
+                .collect();
+            ShimToCp::HarnessModelState {
+                model_id: inner.model_id.clone(),
+                harness_model: inner.harness_model.clone(),
+                available,
+                entries,
+            }
         });
         self.emit(msg);
     }
@@ -1050,57 +1139,107 @@ impl Session {
     /// Asks the harness to summarise its conversation and continue from the
     /// summary.
     ///
-    /// Returns `Some` with an outcome known without asking the server: a turn
-    /// is running, there is no thread yet, or the request could not be sent.
-    /// A `None` result means `thread/compact/start` was sent. The outcome arrives later
-    /// from that turn's `turn/completed`, from an `error` notification inside
-    /// it (`on_notification`), or from a refusal of the request
-    /// (`on_failure`).
+    /// Returns `Some` with an outcome known without asking the server: busy,
+    /// no thread yet, or the request could not be sent. Busy covers a running
+    /// turn, a compaction already pending, operator text not yet answered and
+    /// a `turn/start` not yet answered, because the compaction's turn is
+    /// recognised as the first to start while it is pending. A `None` result
+    /// means `thread/compact/start` was sent; the outcome comes from that
+    /// turn's completion, or from the request's refusal, timeout or
+    /// acceptance with no turn following.
     pub fn compact(&self, nonce: &str) -> Option<ShimToCp> {
         let model_id = self.model_id();
-        let (thread, busy) = self.with(|inner| (inner.thread.clone(), inner.active_turn.is_some()));
-        if busy {
-            return Some(ShimToCp::CompactOutcome {
-                model_id,
+        let outcome = |busy: bool, detail: Option<String>| {
+            Some(ShimToCp::CompactOutcome {
+                model_id: model_id.clone(),
                 nonce: nonce.to_string(),
                 ok: false,
-                busy: true,
-                detail: None,
-            });
-        }
-        let Some(thread) = thread else {
-            return Some(ShimToCp::CompactOutcome {
-                model_id,
-                nonce: nonce.to_string(),
-                ok: false,
-                busy: false,
-                detail: Some("this resident has no thread yet".into()),
-            });
+                busy,
+                detail,
+            })
         };
-        match self.request_within(
-            "thread/compact/start",
-            json!({ "threadId": thread }),
-            TURN_DEADLINE,
-        ) {
-            Ok(_) => {
-                self.with(|inner| inner.compact_nonce = Some(nonce.to_string()));
-                None
+        // Admitted and sent under one lock, so nothing can start between the
+        // busy check and the request.
+        let sent = self.with(|inner| {
+            let busy = inner.active_turn.is_some()
+                || inner.compact.is_some()
+                || !inner.outgoing.is_empty()
+                || inner.rpc.has_pending("turn/start");
+            if busy {
+                return Err(None);
             }
-            Err(err) => Some(ShimToCp::CompactOutcome {
-                model_id,
+            let Some(thread) = inner.thread.clone() else {
+                return Err(Some("this resident has no thread yet".to_string()));
+            };
+            let request = inner
+                .rpc
+                .request_within(
+                    "thread/compact/start",
+                    json!({ "threadId": thread }),
+                    TURN_DEADLINE,
+                )
+                .map_err(|err| Some(err.to_string()))?;
+            inner.last_id = Some(request);
+            inner.compact = Some(CompactOp {
                 nonce: nonce.to_string(),
-                ok: false,
-                busy: false,
-                detail: Some(err.to_string()),
-            }),
+                error: None,
+                request: Some(request),
+                turn: None,
+                start_by: None,
+            });
+            Ok(())
+        });
+        match sent {
+            Ok(()) => None,
+            Err(None) => outcome(true, None),
+            Err(Some(detail)) => outcome(false, Some(detail)),
         }
     }
 
+    /// Ends the pending compaction when `ends` says so and reports its
+    /// outcome. A failure without a detail of its own takes the detail of a
+    /// final `error` notification for it.
+    fn finish_compact(
+        &self,
+        ends: impl FnOnce(&CompactOp) -> bool,
+        ok: bool,
+        detail: Option<String>,
+    ) -> bool {
+        let op = self.with(|inner| {
+            if !inner.compact.as_ref().is_some_and(ends) {
+                return None;
+            }
+            inner.compact.take()
+        });
+        let Some(op) = op else {
+            return false;
+        };
+        let detail = if ok { None } else { detail.or(op.error) };
+        let model_id = self.model_id();
+        self.emit(ShimToCp::CompactOutcome {
+            model_id,
+            nonce: op.nonce,
+            ok,
+            busy: false,
+            detail,
+        });
+        true
+    }
+
     /// Writes one timeout record for each request whose deadline has passed,
-    /// and drops the state stored against it.
+    /// and drops the state stored against it. Also gives up a compaction whose
+    /// accepted request started no turn, and reports operator text left unsent
+    /// past `UNSENT_TEXT_DEADLINE`.
     pub fn sweep(&self, now: Instant) {
         for (id, pending) in self.with(|inner| inner.rpc.expired(now)) {
-            self.with(|inner| inner.steered.remove(&id));
+            // A message whose request timed out may or may not have reached
+            // the model, so it is not sent again.
+            self.with(|inner| {
+                if inner.head_attempt(id).is_some() {
+                    inner.outgoing.pop_front();
+                }
+            });
+            self.finish_compact(|op| op.request == Some(id), false, None);
             self.with(|inner| inner.resident_messages.remove(&id));
             // An unanswered `turn/start` confirms no model, and no later reply
             // can match its entry, so the entry is removed.
@@ -1120,6 +1259,48 @@ impl Session {
                 self.fail_history("a page of the resumed thread's history timed out");
             }
         }
+        self.finish_compact(
+            |op| op.turn.is_none() && op.start_by.is_some_and(|by| by <= now),
+            false,
+            None,
+        );
+        let expired: Vec<String> = self.with(|inner| {
+            let (gone, kept) = std::mem::take(&mut inner.outgoing)
+                .into_iter()
+                .partition(|m| m.attempt.is_none() && m.deadline <= now);
+            inner.outgoing = kept;
+            gone.into_iter().map(|m: Outgoing| m.text).collect()
+        });
+        for text in expired {
+            self.report_unsent(text);
+        }
+        self.pump();
+    }
+
+    /// The harness closed its stdout, so nothing queued will be sent. Text
+    /// never sent is reported with its words. One already sent and
+    /// unanswered may have reached the model, so it is not.
+    pub fn output_closed(&self) {
+        let unsent: Vec<String> = self.with(|inner| {
+            let (unsent, kept) = std::mem::take(&mut inner.outgoing)
+                .into_iter()
+                .partition(|m: &Outgoing| m.attempt.is_none());
+            inner.outgoing = kept;
+            unsent.into_iter().map(|m| m.text).collect()
+        });
+        for text in unsent {
+            self.report_unsent(text);
+        }
+    }
+
+    /// The record for operator text that will never be sent. The operator's
+    /// own words are the reason, so nothing they typed is lost with it.
+    fn report_unsent(&self, text: String) {
+        self.trace(json!({
+            "type": "tunel",
+            "subtype": "message_undeliverable",
+            "detail": text,
+        }));
     }
 
     pub fn on_line(&self, line: &str) {
@@ -1129,7 +1310,12 @@ impl Session {
     pub fn on_incoming(&self, incoming: Incoming) {
         match incoming {
             Incoming::Reply { id, result } => self.on_reply(&id, result),
-            Incoming::Failure { id, code, message } => self.on_failure(&id, code, &message),
+            Incoming::Failure {
+                id,
+                code,
+                message,
+                data,
+            } => self.on_failure(&id, code, &message, &data),
             Incoming::Notification { method, params } => self.on_notification(&method, params),
             Incoming::ServerRequest { id, method, params } => {
                 self.on_server_request(id, &method, params)
@@ -1145,7 +1331,7 @@ impl Session {
     }
 
     fn on_reply(&self, id: &Value, result: Value) {
-        let Some(pending) = self.with(|inner| inner.rpc.resolve(id)) else {
+        let Some(pending) = self.with(|inner| inner.resolve_reply(id, &result)) else {
             // No request is outstanding for this id: the reply arrived after
             // `sweep` timed the request out, or answers a request this client
             // never sent. Either is worth a record, and only `sweep` makes the
@@ -1185,11 +1371,20 @@ impl Session {
             }
             "thread/turns/list" => self.on_turns_page(&result),
             "thread/items/list" => self.on_items_page(&result),
-            "turn/steer" => {
-                // The steer was accepted, so the text is in the running turn
-                // and does not need resending.
+            // Accepted: the compaction's turn should follow. If none starts
+            // within the turn deadline, `sweep` gives the operation up.
+            "thread/compact/start" => {
                 if let Some(key) = our_id(id) {
-                    self.with(|inner| inner.steered.remove(&key));
+                    self.with(|inner| {
+                        if let Some(op) =
+                            inner.compact.as_mut().filter(|op| op.request == Some(key))
+                        {
+                            op.request = None;
+                            if op.turn.is_none() {
+                                op.start_by = Some(Instant::now() + TURN_DEADLINE);
+                            }
+                        }
+                    });
                 }
             }
             // An accepted turn carrying the chosen model is the only
@@ -1199,6 +1394,7 @@ impl Session {
             // a turn with that parameter, not that the operator's choice took
             // effect, which this client cannot verify.
             "turn/start" => {
+                // `resolve_reply` has already installed the turn it names.
                 let carried = our_id(id)
                     .and_then(|key| self.with(|inner| inner.turn_harness_model.remove(&key)));
                 if let Some(model) = carried {
@@ -1223,6 +1419,15 @@ impl Session {
                     request_id,
                     outcome: tunel_cp::adapter::ResidentMessageOutcome::HarnessAccepted,
                 });
+            }
+            // The head message was taken, so the next one may go.
+            if let Some(key) = our_id(id) {
+                self.with(|inner| {
+                    if inner.head_attempt(key).is_some() {
+                        inner.outgoing.pop_front();
+                    }
+                });
+                self.pump();
             }
         }
     }
@@ -1320,7 +1525,6 @@ impl Session {
         let model_id = self.model_id();
         match result["thread"]["turns"].as_array() {
             Some(turns) => {
-                // Starts at zero and carries across turns (see `turn_at`).
                 let mut previous_at = 0;
                 for (nth, turn) in turns.iter().enumerate() {
                     let at = turn_at(turn, previous_at);
@@ -1634,7 +1838,7 @@ impl Session {
         self.emit(ShimToCp::HeldDone { model_id });
     }
 
-    fn on_failure(&self, id: &Value, code: i64, message: &str) {
+    fn on_failure(&self, id: &Value, code: i64, message: &str, data: &Value) {
         let pending = self.with(|inner| inner.rpc.resolve(id));
         if pending.as_ref().is_some_and(|pending| {
             matches!(
@@ -1684,20 +1888,17 @@ impl Session {
             self.with(|inner| inner.turn_harness_model.remove(&key));
         }
         // A refused `thread/compact/start` started no turn, so no
-        // `turn/completed` will report an outcome. Without this branch the
-        // nonce would stay in `compact_nonce` forever, and the operator's
-        // request would end only when the phone's deadline expired, which
-        // reads as an unresponsive resident rather than a refusal.
+        // `turn/completed` will report an outcome, and the operator's request
+        // would otherwise end only at the phone's deadline, which reads as an
+        // unresponsive resident rather than a refusal. Only the operation this
+        // request began is ended, never a newer one.
         if pending.as_ref().map(|p| p.method.as_str()) == Some("thread/compact/start") {
-            if let Some(nonce) = self.with(|inner| inner.compact_nonce.take()) {
-                let model_id = self.model_id();
-                self.emit(ShimToCp::CompactOutcome {
-                    model_id,
-                    nonce,
-                    ok: false,
-                    busy: false,
-                    detail: Some(message.to_string()),
-                });
+            if let Some(key) = our_id(id) {
+                self.finish_compact(
+                    |op| op.request == Some(key),
+                    false,
+                    Some(message.to_string()),
+                );
             }
             self.trace(json!({
                 "type": "tunel",
@@ -1708,8 +1909,14 @@ impl Session {
             }));
             return;
         }
-        let steered = our_id(id).and_then(|key| self.with(|inner| inner.steered.remove(&key)));
-        let Some((text, expected)) = steered else {
+        let head = our_id(id).and_then(|key| {
+            self.with(|inner| {
+                inner
+                    .head_attempt(key)
+                    .map(|a| (a.steered_into.clone(), a.completions))
+            })
+        });
+        let Some((steered_into, sent_at)) = head else {
             self.trace(json!({
                 "type": "tunel",
                 "subtype": "harness_request_failed",
@@ -1719,26 +1926,53 @@ impl Session {
             }));
             return;
         };
+        // A compaction refused the head. Nothing of it was kept, and the turn
+        // it named, if any, has not ended. It is sent again once a turn has
+        // completed since this attempt went out: at once when one already
+        // has, otherwise at the next completion.
+        if compaction_refused(code, message, data) {
+            self.with(|inner| {
+                let completions = inner.completions;
+                if let Some(head) = inner.outgoing.front_mut() {
+                    head.attempt = None;
+                    head.after_completions = (completions <= sent_at).then_some(sent_at);
+                }
+            });
+            self.pump();
+            return;
+        }
+        let Some(expected) = steered_into else {
+            // A refused `turn/start` keeps today's handling: the refusal is
+            // the record, and the next message may go.
+            self.with(|inner| inner.outgoing.pop_front());
+            self.trace(json!({
+                "type": "tunel",
+                "subtype": "harness_request_failed",
+                "method": pending.map(|p| p.method),
+                "code": code,
+                "error": message,
+            }));
+            self.pump();
+            return;
+        };
         // The turn ended between the operator typing and the steer arriving.
         // The refusal shows the expected turn is no longer active, so the
-        // recorded active turn is cleared if it is still that turn.
-        let thread = self.with(|inner| {
-            if inner.active_turn.as_ref().map(|(id, _)| id.as_str()) == Some(expected.as_str()) {
-                inner.active_turn = None;
+        // recorded active turn is ended if it is still that turn, and the
+        // same head goes out again as a turn of its own, still ahead of
+        // anything typed after it.
+        self.end_turn(&expected);
+        self.with(|inner| {
+            if let Some(head) = inner.outgoing.front_mut() {
+                head.attempt = None;
             }
-            inner.thread.clone()
         });
-        let sent = match &thread {
-            Some(thread) => self.start_turn(thread, &text).map(|_| ()),
-            None => Err(anyhow::anyhow!("this resident has no thread")),
-        };
+        self.pump();
         self.trace(json!({
             "type": "tunel",
             "subtype": "steer_fell_back_to_turn_start",
             "expected_turn_id": expected,
             "code": code,
             "error": message,
-            "delivered": sent.is_ok(),
             "detail": "the turn this message was meant to join had already ended, so it was sent \
                        as a turn of its own",
         }));
@@ -1784,16 +2018,6 @@ impl Session {
         let routed = self.with(|inner| {
             let owner = inner.thread.clone()?;
             let model_id = inner.model_id.clone();
-            // An inter-agent message carries the owner's thread id but was not
-            // written by the owner. Its typed author and recipient fields
-            // identify the agents involved.
-            if !request
-                && method == "rawResponseItem/completed"
-                && params["item"]["type"] == "agent_message"
-                && params["threadId"].as_str() == Some(owner.as_str())
-            {
-                return Some(Some(inner.children.inter_agent(&model_id, &owner, params)));
-            }
             let thread = super::children::foreign_thread(Some(&owner), method, params)?;
             let thread = (thread != "unattributed").then_some(thread);
             Some(
@@ -1834,6 +2058,13 @@ impl Session {
     }
 
     pub fn on_notification(&self, method: &str, params: Value) {
+        // Codex sends `rawResponseItem/completed` only to a client that opted
+        // into raw events, and tunel never does (measured on 0.163.0 and
+        // 0.172.0: no such line without the opt-in). Should one arrive, it
+        // reaches neither the owner's conversation nor any child's channel.
+        if method == "rawResponseItem/completed" {
+            return;
+        }
         // A child is keyed on the first activity event, `item/started`
         // included: the child's own events start arriving between its activity
         // item's start and its completion (measured on 0.162.1 and 0.163.0).
@@ -1873,17 +2104,19 @@ impl Session {
             }
         }
         match method {
-            // Records the active turn id, which `turn/steer` requires.
-            //
-            // **The owner defaults to `Operator`, never `Compaction`.** A
-            // compaction's `turn/started` is identical to an operator turn's,
-            // so this notification carries nothing to decide the owner by.
-            // The default is right on the common path and is corrected when
-            // `note_if_compaction_item` receives that turn's own item (see the
-            // doc comment on `Inner::active_turn`).
+            // Records the active turn id, which `turn/steer` requires. The
+            // first turn to start while a requested compaction is pending is
+            // that compaction's turn: `compact` refuses while anything else
+            // could start one.
             "turn/started" => {
                 let turn = params["turn"]["id"].as_str().map(str::to_string);
-                self.with(|inner| inner.active_turn = turn.map(|id| (id, TurnOwner::Operator)));
+                self.with(|inner| {
+                    if let Some(op) = inner.compact.as_mut().filter(|op| op.turn.is_none()) {
+                        op.turn = turn.clone();
+                        op.start_by = None;
+                    }
+                    inner.active_turn = turn;
+                });
             }
             // The active turn is cleared only when the completion names it. A
             // completion for another turn gives no information about the active turn,
@@ -1891,11 +2124,7 @@ impl Session {
             // while a turn is still running.
             "turn/completed" => {
                 let ended = params["turn"]["id"].as_str().map(str::to_string);
-                self.with(|inner| {
-                    if inner.active_turn.as_ref().map(|(id, _)| id.as_str()) == ended.as_deref() {
-                        inner.active_turn = None;
-                    }
-                });
+                self.with(|inner| inner.completions += 1);
                 // Every completed turn is reported to the control plane, not
                 // only the active one. The reported turns are the bound the
                 // next pick-up imports from, and an omitted turn would be
@@ -1908,92 +2137,74 @@ impl Session {
                 // one whose prompt they will look for. The notification's copy
                 // of the turn carries no items, so only the id is used.
                 //
-                // **A turn identified as a compaction is not reported.** The
+                // **The requested compaction's own turn is not reported.** The
                 // bound must never be a turn id missing from resumed history,
                 // and whether a compaction's id appears there is unmeasured.
-                // Not reporting it risks a visible duplicate on pick-up, which
-                // is preferred to dropping a whole conversation without a
-                // record. If `compact_nonce` is still set, the completion
-                // becomes the outcome of the compact request. If it was
-                // already taken (an `error` notification arrived first) or
-                // never set (this client did not request the compaction), the
-                // completion emits no message.
+                // Its completion is the request's outcome instead, with or
+                // without a `contextCompaction` item: a turn that ended
+                // `failed` or `interrupted` did not compact, and its own error
+                // is the detail. An ordinary turn that compacted
+                // automatically is reported like any other.
                 if let Some(turn_id) = ended {
-                    if self.with(|inner| inner.compacting.remove(&turn_id)) {
-                        if let Some(nonce) = self.with(|inner| inner.compact_nonce.take()) {
-                            // A turn that ended `failed` or `interrupted` is a
-                            // compaction that did not complete, which is how a
-                            // retried harness error ends when the retries run
-                            // out. The turn's own error is the detail. An
-                            // absent status counts as success.
-                            let status = params["turn"]["status"].as_str();
-                            let ok = !matches!(status, Some("failed" | "interrupted"));
-                            let detail = if ok {
-                                None
-                            } else {
-                                params["turn"]["error"]["message"]
-                                    .as_str()
-                                    .map(str::to_string)
-                            };
-                            let model_id = self.model_id();
-                            self.emit(ShimToCp::CompactOutcome {
-                                model_id,
-                                nonce,
-                                ok,
-                                busy: false,
-                                detail,
-                            });
-                        }
+                    let status = params["turn"]["status"].as_str();
+                    let ok = !matches!(status, Some("failed" | "interrupted"));
+                    let detail = if ok {
+                        None
                     } else {
+                        params["turn"]["error"]["message"]
+                            .as_str()
+                            .map(str::to_string)
+                    };
+                    let compaction = self.finish_compact(
+                        |op| op.turn.as_deref() == Some(turn_id.as_str()),
+                        ok,
+                        detail,
+                    );
+                    if !compaction {
                         let model_id = self.model_id();
-                        self.emit(ShimToCp::TurnCompleted { model_id, turn_id });
+                        self.emit(ShimToCp::TurnCompleted {
+                            model_id,
+                            turn_id: turn_id.clone(),
+                        });
                     }
+                    self.end_turn(&turn_id);
                 }
+                // A message a compaction refused may go now.
+                self.pump();
             }
             "item/started" => {
-                self.note_if_compaction_item(&params);
                 let kind = params["item"]["type"].as_str().unwrap_or_default();
                 if TRACED_WHILE_RUNNING.contains(&kind) && !self.is_our_own_echo(&params["item"]) {
                     self.trace(params);
                 }
             }
             "item/completed" => {
-                self.note_if_compaction_item(&params);
                 if !self.is_our_own_echo(&params["item"]) {
                     self.trace(params);
                 }
             }
-            // The app-server reports a compaction's failure as an `error`
-            // notification during the turn `thread/compact/start` started,
-            // not as a status on the turn. The arm matches while a compact is
-            // outstanding, not by turn id, because measured `error`
-            // notifications carry none. An unrelated `error` while no compact
-            // is outstanding falls through to the ordinary trace arm.
-            //
-            // An error with `willRetry: true` is not the compaction's outcome:
-            // the attempt continues and ends with the turn's own completion or
-            // a later final error. It is traced like any other error. The text
-            // is `error.message` from the 0.163.0 schema onwards, and
-            // `message` in the older shape.
-            "error"
-                if params["willRetry"] != Value::Bool(true)
-                    && self.with(|inner| inner.compact_nonce.is_some()) =>
-            {
-                let nonce = self
-                    .with(|inner| inner.compact_nonce.take())
-                    .expect("checked above");
-                let detail = params["error"]["message"]
-                    .as_str()
-                    .or_else(|| params["message"].as_str())
-                    .map(str::to_string);
-                let model_id = self.model_id();
-                self.emit(ShimToCp::CompactOutcome {
-                    model_id,
-                    nonce,
-                    ok: false,
-                    busy: false,
-                    detail,
-                });
+            // An `error` notification is a diagnostic, never an outcome: the
+            // compaction's turn completing is its outcome. A final one (no
+            // `willRetry: true`) for the pending compaction is kept as the
+            // detail of a failed completion. One naming another turn is not
+            // the compaction's. The text is `error.message` from the 0.163.0
+            // schema onwards, and `message` in the older shape, which names
+            // no turn.
+            "error" => {
+                if params["willRetry"] != Value::Bool(true) {
+                    let detail = params["error"]["message"]
+                        .as_str()
+                        .or_else(|| params["message"].as_str())
+                        .map(str::to_string);
+                    let turn = params["turnId"].as_str();
+                    self.with(|inner| {
+                        if let Some(op) = inner.compact.as_mut() {
+                            if turn.is_none() || turn == op.turn.as_deref() {
+                                op.error = detail;
+                            }
+                        }
+                    });
+                }
                 self.trace(json!({ "method": method, "params": params }));
             }
             "thread/tokenUsage/updated" => {
@@ -2174,6 +2385,17 @@ impl HarnessSink for Session {
     }
 }
 
+/// Runs `sweep` when `next` has come, and returns how long to wait for a
+/// line. The cadence is the clock's, not the stream's: a harness that never
+/// pauses still has its requests timed out and its unsent text expired.
+fn sweep_when_due(session: &Session, next: &mut Instant, now: Instant) -> Duration {
+    if now >= *next {
+        session.sweep(now);
+        *next = now + SWEEP_INTERVAL;
+    }
+    next.saturating_duration_since(now)
+}
+
 /// One app-server's stdout, as a stream of messages for the control plane.
 pub struct Source {
     session: Arc<Session>,
@@ -2183,6 +2405,10 @@ pub struct Source {
     lines: Lines,
     child: Child,
     line_failed: bool,
+    /// When `sweep` is next due (`sweep_when_due`).
+    next_sweep: Instant,
+    /// Set once stdout has closed and `output_closed` has run.
+    closed: bool,
 }
 
 impl HarnessSource for Source {
@@ -2191,12 +2417,22 @@ impl HarnessSource for Source {
             if let Some(msg) = self.session.take_outbound() {
                 return Some(msg);
             }
-            match self.lines.recv_timeout(SWEEP_INTERVAL) {
+            if self.closed {
+                return None;
+            }
+            let wait = sweep_when_due(&self.session, &mut self.next_sweep, Instant::now());
+            if let Some(msg) = self.session.take_outbound() {
+                return Some(msg);
+            }
+            match self.lines.recv_timeout(wait) {
                 Ok(line) => self.on_line(line),
-                Err(RecvTimeoutError::Timeout) => self.session.sweep(Instant::now()),
-                // The harness closed its stdout. Messages produced before that
-                // were already returned by `take_outbound` above.
-                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+                // The harness closed its stdout. What that leaves unsent is
+                // reported before the stream ends.
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.session.output_closed();
+                    self.closed = true;
+                }
             }
         }
     }
@@ -2315,10 +2551,11 @@ fn start_within(
         tunel_cp::ollama::LIMITS,
         tunel_cp::ollama::OLLAMA_CATALOG_TIMEOUT,
         &catalog_dir(),
+        tunel_cp::ollama::service_context_length(ollama_base),
     )
 }
 
-/// Runs `start_within` with Ollama's endpoints, limits and deadlines as parameters.
+#[allow(clippy::too_many_arguments)]
 fn start_with_ollama(
     args: &StartArgs,
     deadline: Duration,
@@ -2327,6 +2564,7 @@ fn start_with_ollama(
     ollama_limits: tunel_cp::ollama::Limits,
     catalog_timeout: Duration,
     catalog_dir: &std::path::Path,
+    service_length: Option<u64>,
 ) -> Result<Started, StartFailure> {
     // No catch-all arm, so a second provider fails to compile until its
     // launch preparation is written here.
@@ -2339,6 +2577,7 @@ fn start_with_ollama(
             args.harness_model.as_deref(),
             catalog_dir,
             &args.model_id,
+            service_length,
         ),
     });
     let mut child = match spawn_app_server(args, ollama.as_ref().map(|o| &o.launch)) {
@@ -2379,6 +2618,8 @@ fn start_with_ollama(
         },
         child,
         line_failed: false,
+        next_sweep: Instant::now() + SWEEP_INTERVAL,
+        closed: false,
     };
 
     let offer = ollama.map(|o| o.offer);
@@ -2468,7 +2709,6 @@ fn handshake(
     Ok(())
 }
 
-/// Reads app-server output until `done`, or until the deadline passes.
 fn pump_until(
     session: &Session,
     source: &mut Source,

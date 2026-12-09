@@ -125,7 +125,8 @@ server identity and installer. To remove those too, run:
 sudo /usr/local/share/tunel/scripts/uninstall.sh --purge
 ```
 
-The account, `tunel-link` group and linger setting remain.
+The `tunneld` service account, the `tunel-link` group and the operator
+account's linger setting remain.
 
 ## On a Mac
 

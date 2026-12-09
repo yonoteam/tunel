@@ -206,7 +206,6 @@ struct Fixture {
     cp: TestCp,
     units: UnitTable,
     projects: PathBuf,
-    /// The fake `/proc`, for the tests that use one.
     proc_root: PathBuf,
     /// Canonicalize the work directory to match /proc/<pid>/cwd.
     work: PathBuf,

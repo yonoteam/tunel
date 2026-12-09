@@ -11,17 +11,19 @@ import {
 import { PREVIEW_MAX_BYTES } from '../views/reader-limits.js';
 import type {
   AppScreenState, Draft, EditorDoc, Effect, FileSpanState, FilesState, LeaveTarget, NavigationState, OpenedFrom,
-  PdfAsk, PreviewState, Transition,
+  Origin, PdfAsk, PreviewState, Transition,
 } from './types.js';
+import { fileView } from './file-view.js';
 import type { PreparedSave } from './editor-save.js';
 import { EDIT_MAX_BYTES } from './editor-limits.js';
 import {
-  TOO_LARGE_TO_EDIT_SHA256, draftFitsWhole, draftKey, emptyDoc, hasRenderedView, partialFit, pdfSiblingOf,
+  TOO_LARGE_TO_EDIT_SHA256, draftFitsWhole, draftKey, emptyDoc, partialFit, pdfSiblingOf,
   texPdfSibling, utf8Bytes,
 } from './editor-doc.js';
 import type { ActivityRow } from './types.js';
 import { conversationChannel, directChildren, unidentifiedOwnerOf } from './workspaces.js';
 import { readRefusalSentence } from './refusals.js';
+import { browseError as browseWords, listingError } from './server-words.js';
 
 /** The model reuses connection event types to prevent model and transport shape drift. */
 export type ListingEvent = Extract<ConnEvent, { kind: 'listing' }>;
@@ -82,6 +84,10 @@ function withoutEditor(s: NavigationState): NavigationState {
   };
 }
 
+function closedEditor(s: NavigationState): NavigationState {
+  return { ...withoutEditor(s), fileStack: s.fileStack };
+}
+
 /** The transition clears `browsing` because `app.ts` renders the browser ahead of sessions.
  * Subscribe `from-zero` to include frames emitted before subscription and
  * the history of stopped sessions, which a live-only subscription would omit. */
@@ -97,11 +103,8 @@ export function openSession(s: NavigationState, id: string): Transition<Navigati
   };
 }
 
-/** With a file open in the editor, Back is a leave and needs the editor's
- * report (see `leaveEditor`). Without one, Back from a shown editor does
- * nothing rather than leave unsaved edits behind. */
-export function back(s: NavigationState, edited?: EditedReport): Transition<NavigationState> {
-  if (s.editor !== undefined) return leaveEditor(s, { kind: 'back' }, edited);
+/** Back within the conversation tree, or from it to the session list. */
+export function back(s: NavigationState): Transition<NavigationState> {
   // Closing a found conversation restores its owner's Spawned pane.
   if (s.found !== null) return { state: { ...s, found: null }, effects: [] };
   if (s.openModel !== null && s.conversationPane === 'spawned') {
@@ -118,14 +121,36 @@ export function back(s: NavigationState, edited?: EditedReport): Transition<Navi
       effects: [{ kind: 'subscribe', channel: `native-unattributed/${parentId}`, mode: 'from-zero' }],
     };
   }
+  return { state: closeConversation(s), effects: [] };
+}
+
+/** Close the whole conversation tree regardless of its foremost pane. */
+export function closeConversation(s: NavigationState): NavigationState {
   return {
-    state: {
-      ...s, openModel: null,
-      conversationPane: 'conversation', spawnedStack: [],
-      files: null, found: null, preview: null,
-      compactFor: null, modelPickerFor: null, settings: false,
-    },
-    effects: [],
+    ...s, openModel: null,
+    conversationPane: 'conversation', spawnedStack: [],
+    files: null, found: null, preview: null,
+    compactFor: null, modelPickerFor: null, settings: false,
+  };
+}
+
+/** Removal replaces every route over the conversation. Keep unsaved text
+ * locally: this resident can no longer accept a save. */
+export function closeRemovedConversation(s: NavigationState, edited?: EditedReport): Transition<NavigationState> {
+  const ed = s.editor;
+  let kept = s;
+  if (ed && !ed.saving && !ed.conflict && edited?.dirty) {
+    const base = ed.writeBase ?? ed.baseSha256;
+    const draft: Draft = !ed.complete || ed.stuck !== undefined || base === undefined
+      ? { kind: 'partial', text: edited.text, loadedText: ed.loaded }
+      : { kind: 'whole', text: edited.text, baseSha256: base, textSha256: edited.save?.textSha256 ?? '' };
+    kept = withDrafts(s, draftKey(ed.modelId, ed.path), draft);
+  }
+  const app = kept.app;
+  const { app: _app, ...closed } = withoutEditor(app ? orphaning(kept, app) : kept);
+  return {
+    state: closeConversation({ ...closed, browsing: null }),
+    effects: app ? [{ kind: 'send-close-app', modelId: app.modelId, path: app.path, screen: app.screen }] : [],
   };
 }
 
@@ -257,7 +282,8 @@ export function listing(s: NavigationState, e: ListingEvent): Transition<Navigat
   if (!s.browsing) return { state: s, effects: [] };
   const prev: BrowseView = s.browsing;
   if (e.error !== undefined) {
-    return { state: { ...s, browsing: { ...prev, error: e.error, notice: undefined } }, effects: [] };
+    const { line, detail } = browseWords(e.reason, e.error);
+    return { state: { ...s, browsing: { ...prev, error: line, errorDetail: detail, notice: undefined, noticeDetail: undefined } }, effects: [] };
   }
   return {
     state: {
@@ -270,6 +296,7 @@ export function listing(s: NavigationState, e: ListingEvent): Transition<Navigat
         here_sessions: e.here_sessions,
         error: e.error,
         notice: undefined,
+        noticeDetail: undefined,
       },
     },
     effects: [],
@@ -278,16 +305,18 @@ export function listing(s: NavigationState, e: ListingEvent): Transition<Navigat
 
 /** Annotate the open browse view without replacing its established listing.
  * The shell need not reconstruct `BrowseView` to report a launch outcome. */
-export function browseNotice(s: NavigationState, notice: string): Transition<NavigationState> {
+export function browseNotice(
+  s: NavigationState, notice: string, noticeDetail?: string, noticeTone?: 'progress' | 'refusal',
+): Transition<NavigationState> {
   if (!s.browsing) return { state: s, effects: [] };
-  return { state: { ...s, browsing: { ...s.browsing, notice } }, effects: [] };
+  return { state: { ...s, browsing: { ...s.browsing, notice, noticeDetail, noticeTone } }, effects: [] };
 }
 
 /** The transition clears the previous launch error before another attempt so it cannot
  * appear to answer the new request. Preserve the established listing. */
 export function clearBrowseError(s: NavigationState): Transition<NavigationState> {
   if (!s.browsing) return { state: s, effects: [] };
-  return { state: { ...s, browsing: { ...s.browsing, error: undefined } }, effects: [] };
+  return { state: { ...s, browsing: { ...s.browsing, error: undefined, errorDetail: undefined } }, effects: [] };
 }
 
 /** Attribute only listing errors to the open directory. Other transport
@@ -295,7 +324,7 @@ export function clearBrowseError(s: NavigationState): Transition<NavigationState
 export function browseError(s: NavigationState): Transition<NavigationState> {
   if (!s.browsing) return { state: s, effects: [] };
   return {
-    state: { ...s, browsing: { ...s.browsing, error: 'This folder could not be read.', notice: undefined } },
+    state: { ...s, browsing: { ...s.browsing, error: 'This folder could not be read.', errorDetail: undefined, notice: undefined, noticeDetail: undefined } },
     effects: [],
   };
 }
@@ -307,9 +336,9 @@ export function browseError(s: NavigationState): Transition<NavigationState> {
  * refusals always refer to the latest request. */
 
 /** Distinguish a deadline without a response from an explicit read refusal. */
-const NO_ANSWER = 'Nothing came back from that read. Ask for it again.';
+const NO_ANSWER = 'Couldn’t open. Try again.';
 
-const UNREADABLE_ANSWER = 'That answer could not be read.';
+const UNREADABLE_ANSWER = 'Couldn’t read that. Try again.';
 
 /** The caller supplies the persisted path because the pure model cannot
  * access storage. Use `''` for the session root when no path was saved.
@@ -321,25 +350,18 @@ export function openFiles(s: NavigationState, modelId: string, path: string): Tr
   };
 }
 
-/** Recheck resolved links with a read. On refusal, read successive parents
- * until a folder can be displayed. */
-export function openPathLink(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
-  return {
-    state: { ...withoutOrphan(s), files: { modelId, path: '', entries: [], loading: true, pathLink: { path } }, preview: null },
-    effects: [{ kind: 'send-read', modelId, path }],
-  };
-}
-
-function pathLinkRefused(s: NavigationState, path: string, error: string): Transition<NavigationState> | null {
+function pathLinkRefused(s: NavigationState, path: string, error: string, errorDetail?: string): Transition<NavigationState> | null {
   const files = s.files;
   if (!files?.pathLink || files.pathLink.path !== path) return null;
   const original = files.pathLink.error ?? error;
+  const originalDetail = files.pathLink.error !== undefined ? files.pathLink.errorDetail : errorDetail;
   if (path === '') {
-    return { state: { ...s, files: { ...files, pathLink: undefined, error: original, loading: false } }, effects: [] };
+    return { state: { ...s, files: { ...files, pathLink: undefined, error: original, errorDetail: originalDetail, loading: false } }, effects: [] };
   }
   const parent = path.slice(0, Math.max(0, path.lastIndexOf('/')));
   return {
-    state: { ...s, files: { ...files, error: original, loading: true, pathLink: { path: parent, error: original } } },
+    state: { ...s, files: { ...files, error: original, errorDetail: originalDetail, loading: true,
+      pathLink: { path: parent, error: original, errorDetail: originalDetail } } },
     effects: [{ kind: 'send-read', modelId: files.modelId, path: parent }],
   };
 }
@@ -362,7 +384,7 @@ export function listDir(s: NavigationState, modelId: string, path: string): Tran
   if (ret && shown && s.files.modelId === modelId && path === parentOf(shown.path)) return readerBack(s, ret);
   const { file: _leaving, pathLink: _link, readerReturn: _r, typed: _t, ...rest } = s.files;
   return {
-    state: { ...withoutOrphan(s), files: { ...rest, loading: true, error: undefined } },
+    state: { ...withoutOrphan(s), files: { ...rest, loading: true, error: undefined, errorDetail: undefined } },
     effects: [{ kind: 'send-read', modelId, path }],
   };
 }
@@ -373,6 +395,7 @@ interface ReaderHost {
   readonly file?: FileSpanState;
   readonly loading?: boolean;
   readonly error?: string;
+  readonly errorDetail?: string;
 }
 
 /** Route app-file events to Source only while it is open. After Source
@@ -414,8 +437,8 @@ function inReader(
 function arming<T extends ReaderHost>(host: T, path: string): T {
   const here = host.file;
   return here && here.path === path
-    ? { ...host, file: { ...here, loading: true }, error: undefined }
-    : { ...host, loading: true, error: undefined };
+    ? { ...host, file: { ...here, loading: true }, error: undefined, errorDetail: undefined }
+    : { ...host, loading: true, error: undefined, errorDetail: undefined };
 }
 
 /** The transition preserves the displayed span until `fileWindow` interprets the answer. */
@@ -513,12 +536,13 @@ export function readerIdle(s: NavigationState, e: ReaderIdleAsk): Transition<Nav
  * to a directory or file. A browse-then-retry approach costs two round trips
  * and briefly displays a refusal for valid file paths. Preserve `file` until
  * the answer to avoid flashing the folder when opening a sibling file. */
-export function openPath(s: NavigationState, modelId: string, path: string): Transition<NavigationState> {
+export function openPath(s: NavigationState, modelId: string, path: string, screen: string): Transition<NavigationState> {
   if (!s.files) return { state: s, effects: [] };
   return {
     state: {
       ...withoutOrphan(s),
-      files: { ...s.files, pathLink: undefined, readerReturn: undefined, loading: true, error: undefined, typed: path },
+      files: { ...s.files, pathLink: undefined, readerReturn: undefined, loading: true, error: undefined, errorDetail: undefined,
+        typed: { path, screen } },
     },
     effects: [{ kind: 'send-read', modelId, path }],
   };
@@ -539,10 +563,11 @@ export function fileListing(s: NavigationState, e: FileListingEvent): Transition
   const prev = mine(s, e.modelId);
   if (!prev) return { state: s, effects: [] };
   if (e.error !== undefined) {
-    const fallback = pathLinkRefused(s, e.path, e.error);
+    const { line, detail } = listingError(e.error);
+    const fallback = pathLinkRefused(s, e.path, line, detail);
     if (fallback) return fallback;
     const { typed: _t, ...kept } = prev;
-    return { state: { ...s, files: { ...kept, error: e.error, loading: false } }, effects: [] };
+    return { state: { ...s, files: { ...kept, error: line, errorDetail: detail, loading: false } }, effects: [] };
   }
   return {
     state: {
@@ -553,6 +578,7 @@ export function fileListing(s: NavigationState, e: FileListingEvent): Transition
         entries: e.entries,
         truncated: e.truncated,
         error: prev.pathLink?.error,
+        errorDetail: prev.pathLink?.errorDetail,
         loading: false,
       },
     },
@@ -579,7 +605,7 @@ export function fileWindow(s: NavigationState, e: FileWindowEvent): Transition<N
     const fallback = pathLinkRefused(s, e.path, readRefusalSentence(e.refused));
     if (fallback) return fallback;
   }
-  if (route === 'files' && s.files?.typed === askedPath(e) && e.offset === 0) return typedFileLanded(s, e);
+  if (route === 'files' && s.files?.typed?.path === askedPath(e) && e.offset === 0) return typedFileLanded(s, e);
   return {
     state: inReader(s, route, (host) => ({ ...landed(host, e), ...(route === 'files' ? { pathLink: undefined } : {}) })),
     // Persist explorer locations only. Source displays the app's own file,
@@ -590,27 +616,22 @@ export function fileWindow(s: NavigationState, e: FileWindowEvent): Transition<N
   };
 }
 
-/** The first answer to a typed path that names a file. Every text file
- * opens in the editor, from its own folder. One the editor would not take
- * (too large, or refused) stays in today's reader. */
+/** The first answer to a typed path selects its file screen. Preserve the
+ * file that was left, or return to the typed path's own folder. */
 function typedFileLanded(s: NavigationState, e: FileWindowEvent): Transition<NavigationState> {
-  const { typed: _t, file: _f, pathLink: _p, readerReturn: _r, ...listingOnly } = s.files!;
-  if (e.refused !== undefined || e.total > EDIT_MAX_BYTES) {
-    const files: FilesState = landed<FilesState>({ ...listingOnly }, e);
-    const marked = e.refused === undefined && files.file ? { ...files, file: { ...files.file, tooLargeToEdit: true as const } } : files;
-    return {
-      state: { ...s, files: marked },
-      effects: e.refused === undefined ? [{ kind: 'save-explorer-location', modelId: e.modelId, path: e.path }] : [],
-    };
-  }
-  const base: NavigationState = { ...s, files: { ...listingOnly, loading: false } };
-  // The editor keeps the typed name, a link's included, and Back returns to
-  // that name's folder.
+  const { typed, file: _f, pathLink: _p, readerReturn: _r, ...listingOnly } = s.files!;
+  const { screen, left } = typed!;
   const path = askedPath(e);
-  const opened = openFileInEditor(base, e.modelId, path, { kind: 'listing', folder: parentOf(path) },
-    { rendered: hasRenderedView(path) });
-  // This window is the editor's first, so the read the open asks for is not sent.
-  return editorWindow(opened.state, e);
+  const view = fileView(path);
+  if (e.refused === undefined || (view.kind === 'pdf' && e.refused === 'not_text')) {
+    const from: Origin = left ? { kind: 'file', path: left.path } : { kind: 'listing', folder: parentOf(path) };
+    const base = { ...s, files: { ...listingOnly, loading: false }, fileStack: left?.stack ?? [] };
+    if (view.kind === 'app') return openFile(base, e.modelId, path, from, { screen });
+    if (view.kind === 'pdf') return openFile(base, e.modelId, path, from, { screen, size: e.total });
+    const opened = openFile(base, e.modelId, path, from, { screen });
+    return editorWindow(opened.state, e);
+  }
+  return { state: { ...s, files: landed<FilesState>(listingOnly, e) }, effects: [] };
 }
 
 function landed<T extends ReaderHost>(host: T, e: FileWindowEvent): T {
@@ -642,6 +663,7 @@ function landed<T extends ReaderHost>(host: T, e: FileWindowEvent): T {
       loading: false,
     },
     error: undefined,
+    errorDetail: undefined,
     loading: false,
   };
 }
@@ -658,9 +680,12 @@ export function readUnanswered(s: NavigationState, e: ReadUnansweredEvent): Tran
   return { state: inReader(base, route, (host) => settled(host, NO_ANSWER)), effects: [] };
 }
 
-/** Distinguish unreadable responses from no response: only the latter
- * message advises another attempt. */
+/** Distinguish unreadable responses from no response. */
 export function filesError(s: NavigationState): Transition<NavigationState> {
+  if (s.preview?.checking) {
+    const { checking: _checking, ...preview } = s.preview;
+    return { state: { ...s, preview: { ...preview, unanswered: true } }, effects: [] };
+  }
   // This event names no file. Open Source owns the connection's one read
   // and supersedes explorer reads. A read from closed Source remains orphaned
   // until another request supersedes it, so its parse error has no screen target.
@@ -674,50 +699,49 @@ function settled<T extends ReaderHost>(host: T, error: string): T {
   return {
     ...host,
     error,
+    errorDetail: undefined,
     loading: false,
     ...(host.file ? { file: { ...host.file, loading: false } } : {}),
   };
 }
 
-/* The explorer routes PDF rows to a preview and retains the listing for
- * Back. Preview-specific replies contain a fetch capability, with no refusal
- * detail. Failures therefore produce deadline feedback. Known oversized files
- * can instead be refused locally before sending. */
+/* A PDF opens in a preview, retaining its origin for Back.
+ * The server answers a refused preview at once with its cause
+ * (`preview_refused`). Known oversized files are also refused locally before
+ * sending, which only saves a round trip. */
 
 /** The transition rejects files exceeding the mirrored `PREVIEW_MAX_BYTES` locally. The
- * server cannot return preview-specific size feedback, so sending would
- * consume a round trip and end in a deadline message without the size.
+ * server would refuse them too, with its cause, so the local check only saves
+ * a round trip.
  * Retain the listing's `total` for immediate size and refusal display. */
-export function openPreview(
-  s: NavigationState, modelId: string, path: string, total: number,
+function openPreview(
+  s: NavigationState, modelId: string, path: string, total: number, from: Origin,
 ): Transition<NavigationState> {
   if (total > PREVIEW_MAX_BYTES) {
     return {
-      state: { ...s, preview: { modelId, path, total, refused: 'too_large' } },
+      state: { ...s, preview: { modelId, path, total, from, refused: 'too_large' } },
       effects: [],
     };
   }
   return {
-    state: { ...s, preview: { modelId, path, total } },
+    state: { ...s, preview: { modelId, path, total, from } },
     effects: [{ kind: 'send-preview', modelId, path }],
   };
 }
 
-/** Return to the retained listing without fetching it again. */
-export function closePreview(s: NavigationState): Transition<NavigationState> {
-  return { state: { ...s, preview: null }, effects: [] };
-}
-
 /** The function ignores late replies after closing or replacing a preview. Match the
  * session only: `Conn` supersedes its single outstanding preview and emits
- * the request's model id rather than trusting the response's model id. */
+ * the request's model id rather than trusting the response's model id.
+ * A read-first open sends no preview until its size is known and accepted;
+ * its read failure must not take an earlier preview's still-pending answer. */
 function minePreview(s: NavigationState, modelId: string): PreviewState | null {
-  return s.preview && s.preview.modelId === modelId ? s.preview : null;
+  const p = s.preview;
+  return p && p.total !== undefined && p.refused === undefined && p.modelId === modelId ? p : null;
 }
 
 /** The extension selects the preview screen, but the server identifies PDF
  * content from its first bytes. Store that server-supplied kind and token.
- * Non-PDF content yields no ready answer and ends in deadline feedback. */
+ * Non-PDF content receives a cause-specific refusal. */
 export function previewReady(
   s: NavigationState, e: Extract<ConnEvent, { kind: 'preview-ready' }>,
 ): Transition<NavigationState> {
@@ -734,9 +758,18 @@ export function previewReady(
   };
 }
 
-/** An unavailable preview socket, busy control-plane worker, rejected path,
- * or failed descriptor handoff supplies no preview-specific failure detail.
- * Record deadline feedback so the screen does not remain opening forever. */
+/** A correlated refusal ends the opening state with the server's cause. */
+export function previewRefused(
+  s: NavigationState, e: Extract<ConnEvent, {kind: 'preview-refused'}>,
+): Transition<NavigationState> {
+  const prev = minePreview(s, e.modelId);
+  if (!prev) return withPdfAsk(s, e.modelId, {refused: e.reason});
+  if (prev.path !== e.path) return {state: s, effects: []};
+  return {state: {...s, preview: {...prev, refused: e.reason,
+    token: undefined, kind: undefined, unanswered: undefined}}, effects: []};
+}
+
+/** Lost answers and generic refusals from older servers use deadline feedback. */
 export function previewUnanswered(
   s: NavigationState, e: Extract<ConnEvent, { kind: 'preview-unanswered' }>,
 ): Transition<NavigationState> {
@@ -752,7 +785,7 @@ export function previewUnanswered(
 function withPdfAsk(s: NavigationState, modelId: string, answer: PdfAsk): Transition<NavigationState> {
   const ed = s.editor;
   if (!ed || ed.modelId !== modelId || !s.rendered || !ed.pdf
-    || ed.pdf.token !== undefined || ed.pdf.unanswered) return { state: s, effects: [] };
+    || ed.pdf.token !== undefined || ed.pdf.unanswered || ed.pdf.refused !== undefined) return { state: s, effects: [] };
   return { state: { ...s, editor: { ...ed, pdf: answer } }, effects: [] };
 }
 
@@ -784,12 +817,17 @@ function askPdf(s: NavigationState): Transition<NavigationState> {
 }
 
 
-/* Frame an explorer folder containing `tunel-app.toml`, or a page, on its
- * own origin. Keep the originating screen loaded for Back. Every send,
+/* Frame a folder containing `tunel-app.toml`, or a page, on its own origin.
+ * Remember where the file was opened for Back. Every send,
  * including automatic reopens on page return or reconnect, records a nonce.
  * Match answers only against the newest nonce. */
 
 export type AppReadyEvent = Extract<ConnEvent, { kind: 'app-ready' }>;
+export function pageZoomAllowed(s: NavigationState): boolean {
+  const a = s.app;
+  return a !== undefined && a.manifest === false && a.origin !== undefined
+    && !a.refused && !a.boundary && !a.unanswered && !a.source && s.editor === undefined;
+}
 export type AppRefusedEvent = Extract<ConnEvent, { kind: 'app-refused' }>;
 export type AppBoundaryEvent = Extract<ConnEvent, { kind: 'app-refused-boundary' }>;
 export type AppUnansweredEvent = Extract<ConnEvent, { kind: 'app-unanswered' }>;
@@ -797,14 +835,13 @@ export type AppUnansweredEvent = Extract<ConnEvent, { kind: 'app-unanswered' }>;
 /** The caller generates a fresh 128-bit hex `screen` id because the pure
  * model cannot use `crypto`. A late `close_app` from an older screen must not
  * stop this app. Keep `openNonce` empty until `appOpenSent` records the send. */
-export function openApp(
-  s: NavigationState, modelId: string, path: string, screen: string,
+function openApp(
+  s: NavigationState, modelId: string, path: string, screen: string, from: Origin,
 ): Transition<NavigationState> {
   const app: AppScreenState = {
-    modelId, path, screen, openNonce: '', generation: 0,
-    returnTo: s.preview ? 'preview' : 'files',
+    modelId, path, screen, openNonce: '', generation: 0, from,
   };
-  return { state: { ...s, app }, effects: [{ kind: 'send-open-app', modelId, path, screen }] };
+  return { state: { ...s, preview: null, app }, effects: [{ kind: 'send-open-app', modelId, path, screen }] };
 }
 
 /** The transition reuses the screen id on page return or reconnect. Preserve the displayed
@@ -835,12 +872,12 @@ function mineApp(s: NavigationState, nonce: string): AppScreenState | null {
 export function appReady(s: NavigationState, e: AppReadyEvent): Transition<NavigationState> {
   const a = mineApp(s, e.nonce);
   if (!a) return { state: s, effects: [] };
-  const { refused: _r, boundary: _b, unanswered: _u, ...rest } = a;
+  const { refused: _r, boundary: _b, unanswered: _u, manifest: _m, ...rest } = a;
   return {
     state: {
       ...s,
       app: {
-        ...rest, name: e.name, origin: e.origin,
+        ...rest, name: e.name, origin: e.origin, ...(e.manifest !== undefined ? { manifest: e.manifest } : {}),
         generation: e.started ? a.generation + 1 : a.generation,
       },
     },
@@ -886,15 +923,14 @@ function orphaning(s: NavigationState, a: AppScreenState): NavigationState {
 
 /** Notify `tunel-cp` on leaving the app screen so it cancels a pending open
  * and stops the app. Restore the retained originating screen. */
-export function closeApp(s: NavigationState): Transition<NavigationState> {
+function closeApp(s: NavigationState): Transition<NavigationState> {
   const a = s.app;
   if (!a) return { state: s, effects: [] };
   const under = s.editor?.from.kind === 'app' ? fromAppSource(s) : { state: s, effects: [] };
   const { app: _app, ...rest } = orphaning(under.state, a);
-  return {
-    state: rest,
-    effects: [...under.effects, { kind: 'send-close-app', modelId: a.modelId, path: a.path, screen: a.screen }],
-  };
+  const back = backTo(rest, a.modelId, a.from);
+  return { state: back.state, effects: [...under.effects,
+    { kind: 'send-close-app', modelId: a.modelId, path: a.path, screen: a.screen }, ...back.effects] };
 }
 
 /** The `back` and `openSession` transitions clear `compactFor` when leaving
@@ -998,20 +1034,89 @@ function parentOf(path: string): string {
   return path.slice(0, Math.max(0, path.lastIndexOf('/')));
 }
 
-/** Open a file in the editor. The file already open, if any, goes on the
- * stack so Back can return to it. `rendered` is the App switch's starting
- * side, which the caller knows from the file's type. A file opened from an
- * app's view always starts in the editor. */
-export function openFileInEditor(
-  s: NavigationState, modelId: string, path: string, from: OpenedFrom, opts: { rendered?: boolean } = {},
+/** The shell supplies a fresh app screen id and, for a row, its known size. */
+export interface OpenOpts { readonly screen: string; readonly size?: number }
+
+/** Open a file on its appropriate screen, saving the current editor first. */
+export function openFile(
+  s: NavigationState, modelId: string, path: string, from: Origin, opts: OpenOpts, edited?: EditedReport,
 ): Transition<NavigationState> {
-  const ed = s.editor;
-  const fileStack = ed ? [...s.fileStack, { modelId: ed.modelId, path: ed.path, from: ed.from }] : s.fileStack;
+  if (s.editor) return leaveEditor(s, { kind: 'open', path, from, screen: opts.screen }, edited);
+  const base = { ...s, lastFile: { ...s.lastFile, [modelId]: path } };
+  const view = fileView(path);
+  if (view.kind === 'text') return openFileInEditor(base, modelId, path, from, view.rendered);
+  if (view.kind === 'app') return openApp(base, modelId, path, opts.screen, from);
+  if (opts.size !== undefined) return openPreview(base, modelId, path, opts.size, from);
+  return { state: { ...withoutOrphan(base), preview: { modelId, path, from, checking: true } },
+    effects: [{ kind: 'send-read', modelId, path }] };
+}
+
+/** A checking PDF owns only the answer to its own pending read. */
+export function previewOwnsRead(s: NavigationState, modelId: string, path: string): boolean {
+  return s.preview?.checking === true && s.preview.modelId === modelId && s.preview.path === path;
+}
+
+/** Settle a checking PDF, or show the read refusal over its nearest folder. */
+export function previewRead(s: NavigationState, e: FileWindowEvent | FileListingEvent | ReadUnansweredEvent): Transition<NavigationState> {
+  const p = s.preview;
+  const path = e.kind === 'file-window' ? askedPath(e) : e.path;
+  if (!p || !previewOwnsRead(s, e.modelId, path)) return unchanged(s);
+  if (e.kind === 'read-unanswered') {
+    const { checking: _checking, ...preview } = p;
+    return { state: { ...s, preview: { ...preview, unanswered: true } }, effects: [] };
+  }
+  if (e.kind === 'file-window' && (e.refused === undefined || e.refused === 'not_text')) {
+    return openPreview(s, e.modelId, path, e.total, p.from);
+  }
+  const base: NavigationState = { ...s, preview: null, fileStack: [],
+    files: { modelId: e.modelId, path: '', entries: [], loading: true, pathLink: { path } } };
+  return e.kind === 'file-window' ? fileWindow(base, { ...e, path }) : fileListing(base, e);
+}
+
+function reopenTop(s: NavigationState, modelId: string): Transition<NavigationState> {
+  const top = s.fileStack[s.fileStack.length - 1];
+  if (!top) return toChat(s, modelId);
+  const view = fileView(top.path);
+  return { state: { ...withoutOrphan(s), ...freshDoc(s, top.modelId, top.path, top.from),
+    rendered: view.kind === 'text' && view.rendered, fileStack: s.fileStack.slice(0, -1),
+    lastFile: { ...s.lastFile, [top.modelId]: top.path } }, effects: [readAt(top.modelId, top.path, 0)] };
+}
+
+function backTo(s: NavigationState, modelId: string, from: Origin): Transition<NavigationState> {
+  if (from.kind === 'chat') return toChat(s, modelId);
+  if (from.kind === 'file') return reopenTop(s, modelId);
+  if (s.files?.modelId === modelId) {
+    if (s.files.path === from.folder && !s.files.file) return unchanged(s);
+    return listDir(s, modelId, from.folder);
+  }
+  return openFiles(s, modelId, from.folder);
+}
+
+/** Leave the foremost file screen, saving an editor before navigating. */
+export function fileBack(s: NavigationState, edited?: EditedReport): Transition<NavigationState> {
+  if (s.editor) return leaveEditor(s, { kind: s.editor.from.kind === 'app' ? 'close-app' : 'back' }, edited);
+  if (s.app) return closeApp(s);
+  if (s.preview) {
+    const p = s.preview;
+    const t = backTo({ ...s, preview: null }, p.modelId, p.from);
+    // Reopening a stacked file clears old orphans; mark this read afterward.
+    return p.checking ? { ...t, state: { ...t.state, orphanRead: { modelId: p.modelId, path: p.path } } } : t;
+  }
+  const files = s.files;
+  if (!files?.file) return unchanged(s);
+  if (files.readerReturn) return readerBack(s, files.readerReturn);
+  return listDir(s, files.modelId, parentOf(files.file.path));
+}
+
+/** Start the text document on the side chosen by its file type. The unified
+ * open has already saved and stacked the file being left. */
+function openFileInEditor(
+  s: NavigationState, modelId: string, path: string, from: Origin, rendered: boolean,
+): Transition<NavigationState> {
   return {
     state: {
       ...withoutOrphan(s), ...freshDoc(s, modelId, path, from), preview: null,
-      rendered: from.kind === 'app' ? false : (opts.rendered ?? false),
-      fileStack, lastFile: { ...s.lastFile, [modelId]: path },
+      rendered, lastFile: { ...s.lastFile, [modelId]: path },
     },
     effects: [readAt(modelId, path, 0)],
   };
@@ -1021,11 +1126,12 @@ export function openFileInEditor(
  * over the explorer's listing for that resident. */
 function toReader(s: NavigationState, ed: EditorDoc, e: FileWindowEvent, tooLarge: boolean): Transition<NavigationState> {
   // The reader takes this file's windows from here on.
-  const closed = withoutOrphan(withoutEditor(s));
+  const closed = withoutOrphan(ed.from.kind === 'app' ? closedEditor(s) : withoutEditor(s));
   const mark = <T extends { readonly file?: FileSpanState }>(host: T): T =>
     tooLarge && host.file ? { ...host, file: { ...host.file, tooLargeToEdit: true } } : host;
   // An app's own file is read over the app, where Back already returns.
-  if (ed.from.kind === 'app' && s.app && s.app.modelId === ed.modelId && s.app.path === ed.path) {
+  if (ed.from.kind === 'app') {
+    if (!s.app || s.app.modelId !== ed.modelId || s.app.path !== ed.path) return unchanged(s);
     return { state: { ...closed, app: { ...s.app, source: mark(landed({}, e)) } }, effects: [] };
   }
   const created = !(s.files && s.files.modelId === ed.modelId);
@@ -1072,28 +1178,11 @@ function readerBack(s: NavigationState, ret: NonNullable<FilesState['readerRetur
     case 'file': {
       const top = ret.stack[ret.stack.length - 1];
       if (!top) return toChat({ ...s, files: kept }, files.modelId);
-      return {
-        state: {
-          ...withoutOrphan(s), files: kept, ...freshDoc(s, top.modelId, top.path, top.from), rendered: true,
-          fileStack: ret.stack.slice(0, -1), lastFile: { ...s.lastFile, [top.modelId]: top.path },
-        },
-        effects: [readAt(top.modelId, top.path, 0)],
-      };
+      return reopenTop({ ...s, files: kept, fileStack: ret.stack }, files.modelId);
     }
-    case 'app':
-      return { state: { ...s, files: kept, rendered: true }, effects: [] };
     case 'chat':
       return toChat({ ...s, files: null }, files.modelId);
   }
-}
-
-/** The reader's Back. For a file the editor would not take, it returns
- * where that file was opened from. Otherwise it lists the file's folder. */
-export function closeReader(s: NavigationState): Transition<NavigationState> {
-  const files = s.files;
-  if (!files?.file) return unchanged(s);
-  if (files.readerReturn) return readerBack(s, files.readerReturn);
-  return listDir(s, files.modelId, parentOf(files.file.path));
 }
 
 /** Append a window and ask for the next until the file is complete. The
@@ -1309,28 +1398,57 @@ function performLeave(s: NavigationState, to: LeaveTarget): Transition<Navigatio
       // file's own rendered view draws the loaded text, so it stays.
       if (ed.from.kind === 'app') return fromAppSource(s);
       return askPdf({ ...s, rendered: true });
-    case 'file':
-      return openFileInEditor({ ...s, rendered: false }, ed.modelId, to.path, { kind: 'file', path: ed.path },
-        to.rendered !== undefined ? { rendered: to.rendered } : {});
+    case 'open': {
+      const fileStack = to.from.kind === 'file'
+        ? [...s.fileStack, { modelId: ed.modelId, path: ed.path, from: ed.from }] : [];
+      return openFile({ ...closedEditor(s), fileStack }, ed.modelId, to.path, to.from, { screen: to.screen });
+    }
     case 'back':
       return backFromFile(s, ed);
     case 'chat':
       return toChat(closed, ed.modelId);
     case 'resident':
       return openSession(closed, to.modelId);
-    case 'forward':
-      return forward(closed, ed.modelId);
     case 'close-app':
       return closeApp(s);
     case 'stay':
       return { state: s, effects: [] };
     case 'path': {
       const files = closed.files;
-      if (files && files.modelId === ed.modelId) return openPath(closed, ed.modelId, to.path);
-      const t = openFiles(closed, ed.modelId, to.path);
-      return { state: { ...t.state, files: { ...t.state.files!, typed: to.path } }, effects: t.effects };
+      const hasListing = files && files.modelId === ed.modelId;
+      const t = hasListing ? openPath(closed, ed.modelId, to.path, to.screen)
+        : openFiles(closed, ed.modelId, to.path);
+      return { state: { ...t.state, files: { ...t.state.files!, typed: { path: to.path, screen: to.screen,
+        left: { path: ed.path, stack: [...s.fileStack, { modelId: ed.modelId, path: ed.path, from: ed.from }] } } } },
+        effects: t.effects };
     }
   }
+}
+
+/** The resident whose conversation is the screen, or null when anything is
+ * drawn over it or instead of it. Mirrors the order in which the shell picks
+ * a screen: an app, a file, a preview, the explorer, a found conversation,
+ * Settings and the folder browser all come before the conversation. The
+ * sheets (context, model) are drawn over the conversation and do not leave it. */
+export function chatOnScreen(s: NavigationState): string | null {
+  if (s.openModel === null || s.conversationPane !== 'conversation') return null;
+  if (s.app !== undefined || s.editor !== undefined || s.preview !== null || s.files !== null
+    || s.found !== null || s.settings || s.browsing !== null) return null;
+  return s.openModel;
+}
+
+/** Arriving at a conversation from anywhere else (Back from a file, the
+ * explorer or a sub-agent's pane, the file the forward bracket opened, or
+ * opening the resident from the list) asks again for each record the phone
+ * could not join. `drawn` is the conversation on screen at the previous
+ * draw: a redraw of the same conversation asks nothing, so each arrival
+ * asks once. The shell compares drawn screens rather than transitions
+ * because some routes back (closing the explorer) change navigation
+ * outside `apply`. */
+export function arrivedAtChat(drawn: string | null, now: NavigationState): Effect[] {
+  const chat = chatOnScreen(now);
+  if (chat === null || chat === drawn) return [];
+  return [{ kind: 'refetch-unjoined', modelId: chat }];
 }
 
 function toChat(s: NavigationState, modelId: string): Transition<NavigationState> {
@@ -1345,15 +1463,7 @@ function backFromFile(s: NavigationState, ed: EditorDoc): Transition<NavigationS
   const closed = withoutEditor(s);
   switch (ed.from.kind) {
     case 'file': {
-      const top = s.fileStack[s.fileStack.length - 1];
-      if (!top) return toChat(closed, ed.modelId);
-      return {
-        state: {
-          ...withoutOrphan(s), ...freshDoc(s, top.modelId, top.path, top.from), rendered: true,
-          fileStack: s.fileStack.slice(0, -1), lastFile: { ...s.lastFile, [top.modelId]: top.path },
-        },
-        effects: [readAt(top.modelId, top.path, 0)],
-      };
+      return reopenTop(closedEditor(s), ed.modelId);
     }
     case 'app':
       return fromAppSource(s);
@@ -1371,30 +1481,9 @@ function backFromFile(s: NavigationState, ed: EditorDoc): Transition<NavigationS
   }
 }
 
-/** Close the app's source and show the app. A file the app was opened
- * over (a page linked from rendered Markdown) is under it again, on its
- * rendered view, read afresh. */
+/** Close Source and show the app without consuming its originating file. */
 function fromAppSource(s: NavigationState): Transition<NavigationState> {
-  const closed = withoutEditor(s);
-  const top = s.fileStack[s.fileStack.length - 1];
-  // Nothing under the app: no file, so no rendered view either.
-  if (!top) return { state: closed, effects: [] };
-  return {
-    state: {
-      ...withoutOrphan(closed), ...freshDoc(s, top.modelId, top.path, top.from), rendered: true,
-      fileStack: s.fileStack.slice(0, -1),
-    },
-    effects: [readAt(top.modelId, top.path, 0)],
-  };
-}
-
-/** The forward bracket reopens the resident's last file, as from its chat. */
-export function forward(
-  s: NavigationState, modelId: string, opts: { rendered?: boolean } = {},
-): Transition<NavigationState> {
-  const path = s.lastFile[modelId];
-  if (s.editor !== undefined || path === undefined) return unchanged(s);
-  return openFileInEditor(s, modelId, path, { kind: 'chat' }, opts);
+  return { state: closedEditor(s), effects: [] };
 }
 
 /** The App switch. On is a leave to the rendered view, saving first like
@@ -1412,12 +1501,13 @@ export function showRendered(s: NavigationState, on: boolean, edited?: EditedRep
     if (!s.editor || s.rendered) return unchanged(s);
     return leaveEditor(s, { kind: 'rendered' }, edited);
   }
-  // The app's own file, even when the app was opened over another file in
-  // the editor (a page linked from rendered Markdown). That file goes on
-  // the stack, and the app's Back returns to it.
+  // Source belongs to the app. Its originating file stays on the stack
+  // until the app closes.
   const ed = s.editor;
   if (s.app && !(ed && ed.from.kind === 'app')) {
-    return openFileInEditor(s, s.app.modelId, s.app.path, { kind: 'app' });
+    const a = s.app;
+    return { state: { ...withoutOrphan(s), ...freshDoc(s, a.modelId, a.path, { kind: 'app' }), rendered: false },
+      effects: [readAt(a.modelId, a.path, 0)] };
   }
   if (ed) {
     if (!s.rendered) return unchanged(s);

@@ -15,7 +15,7 @@ const textEnc = new TextEncoder();
 
 export function fakeTransport() {
   let onBin: (b: Uint8Array) => void = () => {};
-  let onClose: () => void = () => {};
+  let onClose: (code?: number) => void = () => {};
   const sent: (Uint8Array | string)[] = [];
   const t: Transport = {
     send: (x) => sent.push(x),
@@ -24,12 +24,12 @@ export function fakeTransport() {
     onClose: (cb) => { onClose = cb; },
     close: () => {},
   };
-  return { t, sent, feed: (b: Uint8Array) => onBin(b), drop: () => onClose() };
+  return { t, sent, feed: (b: Uint8Array) => onBin(b), drop: (code?: number) => onClose(code) };
 }
 
 export function pairedConn(opts: { readAnswerTimeoutMs?: number; writeAnswerTimeoutMs?: number; resolveAnswerTimeoutMs?: number;
   finishedAnswerTimeoutMs?: number; previewAnswerTimeoutMs?: number;
-  approvalAckTimeoutMs?: number; cacheSize?: number } = {}): {
+  approvalAckTimeoutMs?: number; rangeAnswerTimeoutMs?: number; cacheSize?: number } = {}): {
   conn: Conn; events: ConnEvent[]; cache: TraceCache;
   sent: (Uint8Array | string)[]; feed: (b: Uint8Array) => void;
   serverSession: ReturnType<XXResponder['intoSession']>;
@@ -63,7 +63,7 @@ export function serverSend(feed: (b: Uint8Array) => void, session: { encrypt(p: 
 // order, and retain decoded messages across calls.
 export interface SentMsg {
   op: string; channel?: string; from_seq?: number; to_seq?: number; from_part?: number;
-  after_seq?: number; tail?: number;
+  after_seq?: number; tail?: number; rid?: number;
 }
 export function clientReader(sent: (Uint8Array | string)[], session: { decrypt(b: Uint8Array): Uint8Array }) {
   const seen: SentMsg[] = [];
@@ -102,8 +102,7 @@ export function lastSentFrame(
   return decoded.frame;
 }
 
-/** Return cumulative frames in send order, filtered by type (`null` keeps
- *  all types). The cursor decrypts each message once. Re-reading from the
+/** The cursor decrypts each message once. Re-reading from the
  *  start after another send, as reader scrubbing does, would fail with
  *  `invalid tag` because the cipher state has advanced. Unlike
  *  `lastSentFrame`, this supports tests with multiple sends. */
@@ -142,8 +141,7 @@ const readerLinks = new WeakMap<
   { feed: (b: Uint8Array) => void; session: ReturnType<XXResponder['intoSession']>; reader: () => Frame[] }
 >();
 
-/** Read-queueing and preview tests share this connection's decrypt cursor.
- *  Constructor options allow tests to exercise request deadlines. */
+/** Read-queueing and preview tests share this connection's decrypt cursor. */
 export async function connected(
   opts: { readAnswerTimeoutMs?: number; previewAnswerTimeoutMs?: number } = {},
 ): Promise<{

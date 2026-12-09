@@ -1,4 +1,4 @@
-import type { Harness } from './views/types.js';
+import type { Harness, HarnessModelEntry } from './views/types.js';
 import type {
   ActivityCapabilities, ActivityRow, DiskWarning, FoundTranscript, NativeCapabilities,
 } from './model/types.js';
@@ -301,8 +301,6 @@ export type ResolvePathsAnswer =
   | { nonce: string; busy: true }
   | { nonce: string; results: ({ path: string } | null)[] };
 
-/** A read path must stay root-relative. Reject `..` components, while
- * allowing dots embedded in a name. */
 const isRootRelative = (path: string): boolean =>
   path !== '' && !path.startsWith('/') && !path.split('/').includes('..');
 
@@ -462,10 +460,10 @@ function parseEntry(v: unknown): Entry | null {
 
 export function parseListing(body: unknown): Parsed<{
   path: string; parent: string | null; root?: string; here_sessions?: number;
-  entries: Entry[]; error?: string;
+  entries: Entry[]; error?: string; reason?: string;
 }> {
   if (!isObj(body)) return bad('a listing body must be an object');
-  const { path, parent, root, here_sessions, entries, error, nonce } = body;
+  const { path, parent, root, here_sessions, entries, error, reason, nonce } = body;
   if (path !== undefined && !isStr(path)) return bad('path must be a string');
   // Older servers may omit the browse nonce. Validate its type here but
   // leave it out of the result: `ConnFiles.noteListing` correlates before parsing
@@ -476,6 +474,7 @@ export function parseListing(body: unknown): Parsed<{
   if (root !== undefined && !isStr(root)) return bad('root must be a string');
   if (here_sessions !== undefined && !isNum(here_sessions)) return bad('here_sessions must be a number');
   if (error !== undefined && !isStr(error)) return bad('error must be a string');
+  if (reason !== undefined && !isStr(reason)) return bad('reason must be a string');
   // An array default cannot reject strings. Validate before iteration.
   if (entries !== undefined && !Array.isArray(entries)) return bad('entries must be an array');
   const parsedEntries: Entry[] = [];
@@ -495,6 +494,7 @@ export function parseListing(body: unknown): Parsed<{
       ...(root !== undefined ? { root } : {}),
       ...(here_sessions !== undefined ? { here_sessions } : {}),
       ...(error !== undefined ? { error } : {}),
+      ...(reason !== undefined ? { reason } : {}),
     },
   };
 }
@@ -540,6 +540,13 @@ function parseNativeCapabilities(v: unknown): NativeCapabilities | null {
   return Object.fromEntries(names.map((name) => [name, v[name] === true])) as unknown as NativeCapabilities;
 }
 
+/** Each becomes a button that signs a
+ * switch, so every field present is checked as text. */
+function isHarnessModelEntry(v: unknown): v is HarnessModelEntry {
+  return isObj(v) && isStr(v.id) && isStr(v.label)
+    && (v.resolved === undefined || isStr(v.resolved));
+}
+
 function parseModelRow(v: unknown): ActivityRow | null {
   if (!isObj(v)) return null;
   if (!isStr(v.id) || !isStr(v.state) || !isNum(v.last_activity)) return null;
@@ -554,7 +561,6 @@ function parseModelRow(v: unknown): ActivityRow | null {
   }
   if (v.finished_generation !== undefined && !isStr(v.finished_generation)) return null;
   // Unknown non-empty harness/provider words use compatibility defaults.
-  // An empty or non-string value is invalid.
   if (v.harness !== undefined && (!isStr(v.harness) || v.harness === '')) return null;
   if (v.provider !== undefined && (!isStr(v.provider) || v.provider === '')) return null;
   // Validate context fields independently. A reported `context_used`
@@ -571,6 +577,9 @@ function parseModelRow(v: unknown): ActivityRow | null {
   if (v.harness_model !== undefined && !isStr(v.harness_model)) return null;
   if (v.harness_models !== undefined
     && !(Array.isArray(v.harness_models) && v.harness_models.every(isStr))) return null;
+  if (v.harness_model_entries !== undefined
+    && !(Array.isArray(v.harness_model_entries)
+      && v.harness_model_entries.every(isHarnessModelEntry))) return null;
   // A stop may be in progress without a note. Check each field
   // independently and reject incorrect types: coercing a truthy string
   // could display `Stopping…` against the server’s actual state.
@@ -642,6 +651,10 @@ function parseModelRow(v: unknown): ActivityRow | null {
     ...(v.harness_model !== undefined ? { harness_model: v.harness_model as string } : {}),
     ...(v.harness_models !== undefined
       ? { harness_models: v.harness_models as string[] } : {}),
+    ...(v.harness_model_entries !== undefined
+      ? { harness_model_entries: (v.harness_model_entries as HarnessModelEntry[]).map((e) => ({
+        id: e.id, label: e.label, ...(e.resolved !== undefined ? { resolved: e.resolved } : {}),
+      })) } : {}),
     ...(v.stopping !== undefined ? { stopping: v.stopping as boolean } : {}),
     ...(v.stopping_note !== undefined ? { stopping_note: v.stopping_note as string } : {}),
   };
@@ -884,24 +897,35 @@ export function parsePreviewReady(body: unknown): Parsed<{
   };
 }
 
+/** A nonce is required to identify the pending file. Reason words stay open
+ * so a newer server can use the existing generic fallback sentence. */
+export function parsePreviewRefused(body: unknown): Parsed<{nonce: string; reason: string}> {
+  if (!isObj(body)) return bad('a preview_refused body must be an object');
+  const {nonce, reason} = body;
+  if (!isStr(nonce) || nonce === '') return bad('a preview refusal must name its request');
+  if (!isStr(reason)) return bad('a preview refusal reason must be a string');
+  return {ok: true, value: {nonce, reason}};
+}
+
 /** The ready-app type matches `proto::payload::AppReady`. Require a non-empty origin for the
  * frame’s `src` and `started` to decide whether to reload the frame. */
 export interface AppReady {
-  model_id: string; path: string; name: string; origin: string; started: boolean; nonce?: string;
+  model_id: string; path: string; name: string; origin: string; started: boolean; nonce?: string; manifest?: boolean;
 }
 
 export function parseAppReady(body: unknown): Parsed<AppReady> {
   if (!isObj(body)) return bad('an app_ready body must be an object');
-  const { model_id, path, name, origin, started, nonce } = body;
+  const { model_id, path, name, origin, started, nonce, manifest } = body;
   if (!isStr(model_id)) return bad('an open app must name its session');
   if (!isStr(path)) return bad('an open app must name its folder');
   if (!isStr(name)) return bad('an open app must have a name');
   if (!isStr(origin) || origin === '') return bad('an app with no origin cannot be framed');
   if (typeof started !== 'boolean') return bad('started must be a boolean');
+  if (manifest !== undefined && typeof manifest !== 'boolean') return bad('manifest must be a boolean');
   if (nonce !== undefined && !isStr(nonce)) return bad('nonce must be a string');
   return {
     ok: true,
-    value: { model_id, path, name, origin, started, ...(nonce !== undefined ? { nonce } : {}) },
+    value: { model_id, path, name, origin, started, ...(nonce !== undefined ? { nonce } : {}), ...(manifest !== undefined ? { manifest } : {}) },
   };
 }
 
@@ -1186,6 +1210,7 @@ const PARSERS: Record<string, (body: unknown) => Parsed<unknown>> = {
   file_window: parseFileWindow,
   found_transcript: parseFoundTranscript,
   preview_ready: parsePreviewReady,
+  preview_refused: parsePreviewRefused,
   app_ready: parseAppReady,
   app_refused: parseAppRefused,
   deploy_card: parseDeployCard,

@@ -60,7 +60,8 @@ use tunel_cp::lifecycle::{
     self, Event, MarkDetail, MarkKind, MarkerBody, RecordKind, ResidentState,
 };
 use tunel_cp::testing::{
-    Boundary, ImportedBoundary, ImportedKind, ImportedRecord, Origin, Role, Source,
+    Boundary, ImportedBoundary, ImportedItem, ImportedKind, ImportedRecord, Origin, Role, Source,
+    UnreadableCause,
 };
 
 /// Change the shared format version when vector readers must change.
@@ -167,7 +168,6 @@ impl Input {
 const ACCEPT: &str = "accept";
 const REJECT: &str = "reject";
 
-/// A probe that reports whether the shape's reader accepts this JSON value.
 type Probe = Box<dyn Fn(&Value) -> bool>;
 
 /// The probe uses the type's `Deserialize` implementation. Production reloads
@@ -406,7 +406,6 @@ fn marker_shapes() -> Vec<ShapeSpec> {
                 json!({ "type": "tunel", "subtype": "toString", "state_since": WHEN }),
             ),
             (
-                // Check prototype-chain rejection in record-type dispatch too.
                 "a_record_type_from_the_prototype_chain",
                 json!({ "type": "toString", "subtype": "stopped", "state_since": WHEN }),
             ),
@@ -444,6 +443,20 @@ fn imported(role: Role, typed: bool, unanswered: bool) -> Value {
         unanswered,
     })
     .expect("an imported record is plain JSON data")
+}
+
+/// A resumed Codex thread's item, carried whole where a transcript record
+/// carries a `message`.
+fn imported_item(item: Value, typed: bool, unanswered: bool) -> Value {
+    serde_json::to_value(ImportedItem {
+        kind: ImportedKind::Imported,
+        source: Source::Terminal,
+        at: WHEN,
+        item,
+        tunel_origin: typed.then_some(Origin::Operator),
+        unanswered,
+    })
+    .expect("an imported item is plain JSON data")
 }
 
 fn boundary(boundary: Boundary) -> Value {
@@ -493,6 +506,35 @@ fn imported_shapes() -> Vec<ShapeSpec> {
             ],
         },
         ShapeSpec {
+            name: "imported_item",
+            note: "what was done at a keyboard in a Codex thread the tunnel picked up again; \
+                   the harness's own item is carried whole in place of a message, because a \
+                   command or a file change has no role",
+            exemplars: vec![
+                (
+                    "said",
+                    imported_item(
+                        json!({ "type": "agentMessage", "id": "i1", "text": "said" }),
+                        false,
+                        false,
+                    ),
+                ),
+                (
+                    "typed",
+                    imported_item(
+                        json!({
+                            "type": "userMessage", "id": "u1",
+                            "content": [{ "type": "text", "text": "typed" }]
+                        }),
+                        true,
+                        true,
+                    ),
+                ),
+            ],
+            probe: reads::<ImportedItem>(),
+            structural: vec![],
+        },
+        ShapeSpec {
             name: "imported_boundary",
             note: "the edge of a held period: the sentence that explains everything under it, or \
                    the note that stands where the words would have been — and neither can carry \
@@ -507,17 +549,35 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                     }),
                 ),
                 (
-                    // The line count identifies a partially parsed transcript.
                     "keyboard_resume_partly_read",
                     boundary(Boundary::KeyboardResume {
                         unreadable_lines: 3,
                     }),
                 ),
                 (
-                    // Mark failed transcript reads so missing conversation text is visible.
-                    "unreadable",
+                    // A transcript past the read bound names its size as the
+                    // cause, and keeps the prose for an older app and the log.
+                    "unreadable_too_large",
+                    boundary(Boundary::Unreadable {
+                        reason: "the transcript is past the size this will read".into(),
+                        cause: Some(UnreadableCause::TooLarge),
+                    }),
+                ),
+                (
+                    // Every other failed transcript read carries the generic cause.
+                    "unreadable_other",
+                    boundary(Boundary::Unreadable {
+                        reason: "the transcript could not be read".into(),
+                        cause: Some(UnreadableCause::Unreadable),
+                    }),
+                ),
+                (
+                    // A record already in a trace store from a control plane that
+                    // wrote no cause: the reader must still show the note.
+                    "unreadable_from_an_older_control_plane",
                     boundary(Boundary::Unreadable {
                         reason: "the transcript could not be found".into(),
+                        cause: None,
                     }),
                 ),
             ],
@@ -540,6 +600,18 @@ fn imported_shapes() -> Vec<ShapeSpec> {
                     json!({
                         "type": "imported", "source": "terminal",
                         "subtype": "unreadable", "at": WHEN, "unreadable_lines": 3,
+                    }),
+                ),
+                (
+                    // A cause word a later server may invent. Rust's closed
+                    // enum rejects it; the phone accepts it and draws the
+                    // generic line.
+                    "a_later_word",
+                    json!({
+                        "type": "imported", "source": "terminal",
+                        "subtype": "unreadable", "at": WHEN,
+                        "reason": "the transcript could not be read",
+                        "cause": "a_later_word",
                     }),
                 ),
                 (
@@ -608,6 +680,34 @@ fn approval_card_shapes() -> Vec<ShapeSpec> {
                         }],
                         is_secret: false,
                     }],
+                }),
+            ),
+            (
+                // Both flags are omitted when false, so the exemplar above sets
+                // neither and no mutation of them would be generated without this.
+                "question_typed_and_secret",
+                card(&ApprovalCard::Question {
+                    questions: vec![
+                        ApprovalQuestion {
+                            is_other: true,
+                            header: "Branch".into(),
+                            question: "Which branch?".into(),
+                            multi_select: false,
+                            options: vec![ApprovalOption {
+                                label: "main".into(),
+                                description: "The default branch".into(),
+                            }],
+                            is_secret: false,
+                        },
+                        ApprovalQuestion {
+                            is_other: false,
+                            header: "Token".into(),
+                            question: "Paste the token".into(),
+                            multi_select: false,
+                            options: vec![],
+                            is_secret: true,
+                        },
+                    ],
                 }),
             ),
         ],
@@ -791,10 +891,9 @@ const DIVERGES: &[Divergence] = &[
         what: None,
         ts: ACCEPT,
         why: "a refusal's two words are matched against tables that fall back rather than quote, \
-              so a word this build has never heard of — an empty one included — reads as \"a \
-              command this build does not know\". That is what lets a phone draw a refusal a later \
-              server invents a word for, and it is why the sender's own text never reaches a \
-              screen. A word that is not a string at all is a different matter and refused by \
+              so a word this build has never heard of — an empty one included — reads as \"A \
+              command was refused.\". That is what lets a phone draw a refusal a later server \
+              invents a word for, and it is why the sender's own text never reaches a screen. A word that is not a string at all is a different matter and refused by \
               both",
     },
     Divergence {
@@ -803,8 +902,8 @@ const DIVERGES: &[Divergence] = &[
         ops: &["empty"],
         what: None,
         ts: ACCEPT,
-        why: "the same rule for the second word: the sentence under REFUSED is composed from this \
-              app's own tables, never from the record's text",
+        why: "the same rule for the second word: the sentence after \"was refused.\" is composed from \
+              this app's own tables, never from the record's text",
     },
     Divergence {
         shape: "marker",
@@ -864,6 +963,97 @@ const DIVERGES: &[Divergence] = &[
         ts: ACCEPT,
         why: "read as `=== true` and nothing else, for the same reason: a turn is not claimed to \
               have gone unanswered on the strength of a flag this build cannot read",
+    },
+    // A resumed Codex thread's item follows the imported record's rules for
+    // the fields the two share; the item itself is the harness's own, opaque
+    // here and read only on the phone.
+    Divergence {
+        shape: "imported_item",
+        path: Some("/at"),
+        ops: &[],
+        what: None,
+        ts: ACCEPT,
+        why: "as for `imported_record`: the row falls back to the frame's own time",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/source"),
+        ops: &[],
+        what: None,
+        ts: ACCEPT,
+        why: "as for `imported_record`: nothing on the phone reads it",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/tunel_origin"),
+        ops: &["retype", "empty"],
+        what: None,
+        ts: ACCEPT,
+        why: "as for `imported_record`: anything but `operator` is read as the harness's own words, the safe side",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/unanswered"),
+        ops: &["retype", "null"],
+        what: None,
+        ts: ACCEPT,
+        why: "as for `imported_record`: read as `=== true` and nothing else",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/item"),
+        ops: &["retype", "null"],
+        what: None,
+        ts: REJECT,
+        why: "the item rides as an opaque `serde_json::Value` and is read only on the phone, where an item that is not an object is a raw line",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/item/type"),
+        ops: &[],
+        what: None,
+        ts: REJECT,
+        why: "the phone draws an item by its type word through the live Codex mapper, and an item it cannot name is a raw line",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/item/text"),
+        ops: &["remove", "retype", "null"],
+        what: None,
+        ts: REJECT,
+        why: "an agent message with no text is drawn as a raw line rather than as empty words",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/item/content"),
+        ops: &["remove", "retype", "null"],
+        what: None,
+        ts: REJECT,
+        why: "a user message whose content is not its blocks is a raw line",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/item/content/0"),
+        ops: &["remove", "retype", "null"],
+        what: None,
+        ts: REJECT,
+        why: "same, one block down",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/item/content/0/text"),
+        ops: &["remove", "retype", "null"],
+        what: None,
+        ts: REJECT,
+        why: "same, for the block's text",
+    },
+    Divergence {
+        shape: "imported_item",
+        path: Some("/item/content/0/type"),
+        ops: &[],
+        what: None,
+        ts: REJECT,
+        why: "same, for the block's type word",
     },
     // Declare message differences per path. A whole-shape row would also
     // change metadata verdicts, where strictness differs in the other direction.
@@ -944,6 +1134,17 @@ const DIVERGES: &[Divergence] = &[
     },
     Divergence {
         shape: "imported_boundary",
+        path: Some("/cause"),
+        ops: &["retype", "empty"],
+        what: None,
+        ts: ACCEPT,
+        why: "the cause is a closed word here and a word the phone matches against a table that \
+              falls back: a cause it does not know, an empty one or one that is not a string reads \
+              as \"The terminal part could not be shown.\", never as itself, so the boundary is \
+              drawn either way",
+    },
+    Divergence {
+        shape: "imported_boundary",
         path: Some("/unreadable_lines"),
         ops: &["retype", "null"],
         what: None,
@@ -956,13 +1157,23 @@ const DIVERGES: &[Divergence] = &[
         shape: "imported_boundary",
         path: None,
         ops: &[],
+        what: Some("a_later_word"),
+        ts: ACCEPT,
+        why: "a cause word a later server invents: the closed enum here refuses it, while the \
+              phone reads any other word as \"The terminal part could not be shown.\" and draws \
+              the boundary",
+    },
+    Divergence {
+        shape: "imported_boundary",
+        path: None,
+        ops: &[],
         what: Some("an_unreadable_reporting_lines_it_never_read"),
         ts: ACCEPT,
         why: "a boundary claiming to have counted the lines of a transcript it could not open. \
               The type has no field for it, so no site can write one; this side refuses the bytes \
               and the phone draws the boundary — and, because it reads the count wherever it \
-              finds one, draws \"3 lines could not be read\" under a period nothing was read of \
-              at all. Worth knowing before those bytes are made writable",
+              finds one, draws \"3 lines could not be shown.\" under a period nothing was read \
+              of at all. Worth knowing before those bytes are made writable",
     },
 ];
 
@@ -1101,7 +1312,6 @@ fn build(spec: SuiteSpec) -> Suite {
             }
         }
 
-        // Probe a non-object input for every shape in addition to field mutations.
         push(
             verdict_case(
                 format!("{}.structural.not_an_object", shape.name),
@@ -1748,7 +1958,6 @@ fn an_expiry_is_not_a_decline_in_the_word_or_in_what_the_model_is_told() {
     );
     assert_eq!(declined_message, DECLINED_MESSAGE);
     assert_eq!(expired_message, EXPIRED_MESSAGE);
-    // Tell the model that expiry is no decline and that it must not retry.
     assert!(
         expired_message.contains("has not declined") && expired_message.contains("Do not retry"),
         "the expiry message no longer tells the model it was not declined: {expired_message}",
@@ -1771,14 +1980,17 @@ fn neither_boundary_can_carry_the_other_ones_field() {
             "{id} carried a failure's account",
         );
     }
-    assert_eq!(
-        case_of("imported.json", "imported_boundary.unreadable")
-            .input
-            .json
-            .get("unreadable_lines"),
-        None,
-        "a transcript that could not be read reported how many of its lines would not parse",
-    );
+    for id in [
+        "imported_boundary.unreadable_too_large",
+        "imported_boundary.unreadable_other",
+        "imported_boundary.unreadable_from_an_older_control_plane",
+    ] {
+        assert_eq!(
+            case_of("imported.json", id).input.json.get("unreadable_lines"),
+            None,
+            "{id}: a transcript that could not be read reported how many of its lines would not parse",
+        );
+    }
 
     // A resume's surplus reason parses but is omitted on serialization.
     // The unreadable case lacks its required reason and is rejected even
@@ -1796,6 +2008,11 @@ fn neither_boundary_can_carry_the_other_ones_field() {
             .input
             .json,
         "a reason survived a boundary that has no field for one",
+    );
+    assert_eq!(
+        case_of("imported.json", "imported_boundary.structural.a_later_word").verdict["rust"]
+            .outcome,
+        "reject",
     );
     assert_eq!(
         case_of(
@@ -1821,7 +2038,6 @@ fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
     assert_eq!(plain.get("tunel_origin"), None);
     assert_eq!(plain.get("unanswered"), None);
 
-    // A null origin parses as absent and is omitted when serialized again.
     let with_null = with(&plain, "/at", json!(WHEN)); // Keep a valid base for the null-origin case.
     let mut nulled = with_null.as_object().expect("an object").clone();
     nulled.insert("tunel_origin".into(), Value::Null);
@@ -1841,7 +2057,6 @@ fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
             .outcome,
         "reject",
     );
-    // An explicit false parses and is omitted on serialization.
     let mut explicit = plain.as_object().expect("an object").clone();
     explicit.insert("unanswered".into(), json!(false));
     let parsed: ImportedRecord =
@@ -1851,7 +2066,6 @@ fn a_key_this_writer_omits_is_a_different_record_when_it_is_written() {
         plain,
     );
 
-    // An explicit zero line count parses and is omitted on serialization.
     let whole = case_of("imported.json", "imported_boundary.keyboard_resume")
         .input
         .json

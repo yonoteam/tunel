@@ -129,6 +129,16 @@
 //                          operator's answer comes back as an ordinary message,
 //                          and this side says its `Answer:` line back as
 //                          `async-answer-was: <words>`.
+//   `ask-a-person`         an `item/commandExecution/requestApproval` with
+//                          `kind: "humanCommand"`: a command an administrator's
+//                          managed rule holds for a person, in the shape Codex
+//                          0.172.0 sent (ids, times and the directory
+//                          neutral). Only a one-time decision is offered. The
+//                          answer is said back as `decision-was-<decision>`.
+//   `answer-withheld`      a finished `agentMessage` whose
+//                          `moderation.display.mode` is `block`, the shape
+//                          Codex 0.172.0 publishes for an answer moderation
+//                          withheld. Its text must never reach the screen.
 //   `ask-something-strange` a server request whose method this build has never
 //                          heard of. The client is expected to refuse it with
 //                          a JSON-RPC error carrying its id; whichever way it
@@ -219,6 +229,15 @@
 //                           thread and this working directory's history file,
 //                           so same-directory residents remain independent and
 //                           a pick-up receives the same identity.
+//   `FAKE_CODEX_VERSION`    answer `initialize` with the production-shaped
+//                           `userAgent` of that version (`tunel/<version>
+//                           (…)`, as Codex names its client), and after
+//                           `thread/started` send the `account/updated` with a
+//                           `reason` that 0.172.0 was measured sending. Unset,
+//                           the agent names this fixture and no such
+//                           notification is sent.
+//   `FAKE_CODEX_MODEL`      the model this thread reports, also listed by
+//                           `model/list` as the default. Unset, `gpt-5-fake`.
 //   `FAKE_CODEX_JOURNAL`    a file to append one JSON line to per message
 //                           received. This is how a story reads what the
 //                           client actually *sent* — in particular the
@@ -242,7 +261,7 @@ const FAKE_MCP_CALLER = fileURLToPath(new URL('./fake-mcp-call.mjs', import.meta
  *  A story may set the file to `hold` before approving a write grant; this
  *  keeps the fake app-server from answering `thread/start` or `thread/resume`,
  *  which is the response the shim must receive before it can report its
- *  authenticated SessionStarted evidence. Missing/other contents mean open. */
+ *  authenticated SessionStarted evidence. */
 function waitForRegistrationGate() {
   const gatePath = process.env.FAKE_CODEX_SYNTHETIC_REGISTRATION_GATE;
   if (!gatePath) return;
@@ -304,7 +323,6 @@ const MODEL_LIST_FILE = process.env.FAKE_CODEX_MODEL_LIST_FILE || '';
  *  still runs a model the list offers. */
 const MANY_IDS = ['gpt-5-fake', 'zeta-fake', 'beta-fake', 'omega-fake', 'delta-fake', 'kappa-fake'];
 
-/** A visible `Model` for `id`, in the same shape as `MODELS` below. */
 const visibleModel = (id) => ({
   id, model: id, displayName: id,
   description: 'A listed model.',
@@ -312,11 +330,16 @@ const visibleModel = (id) => ({
   defaultReasoningEffort: 'medium', supportedReasoningEfforts: [],
 });
 
+/** `FAKE_CODEX_MODEL`, when a story names one: reported by the thread and
+ *  listed first as the default, so the sheet's now line and its wheel agree. */
+const STORY_MODEL = process.env.FAKE_CODEX_MODEL || '';
+
 const MODELS = [
+  ...(STORY_MODEL ? [{ ...visibleModel(STORY_MODEL), isDefault: true }] : []),
   {
     id: 'gpt-5-fake', model: 'gpt-5-fake', displayName: 'GPT-5 Fake',
     description: 'The model this fixture runs by default.',
-    hidden: false, isDefault: true,
+    hidden: false, isDefault: !STORY_MODEL,
     defaultReasoningEffort: 'medium', supportedReasoningEfforts: [],
   },
   {
@@ -341,7 +364,10 @@ const MODELS = [
  *  the installed build documents as an override for that turn and every turn
  *  after it. Nothing else names a model, which is why the shim has to treat an
  *  accepted `turn/start` as the confirmation of a switch. */
-let currentModel = process.env.FAKE_CODEX_MODEL || 'gpt-5-fake';
+let currentModel = STORY_MODEL || 'gpt-5-fake';
+
+/** `FAKE_CODEX_VERSION`: see "Environment" in the header. */
+const VERSION = process.env.FAKE_CODEX_VERSION || '';
 
 /** Where this thread's turn history is kept between processes.
  *
@@ -403,7 +429,6 @@ function saveHistory() {
   renameSync(`${HISTORY_PATH}.writing`, HISTORY_PATH);
 }
 
-/** The turn being recorded into, or `undefined` between turns. */
 const activeRecord = () => history.find((turn) => turn.id === activeTurnId);
 
 /** Records one item into the turn that is running, keyed by the id it was
@@ -420,7 +445,7 @@ function recordItem(item) {
   saveHistory();
 }
 
-/** The operator's own words as a thread item. Live, this fixture emits no
+/** Live, this fixture emits no
  *  notification for these; in history they are half of every turn. */
 const userMessageItem = (text) => ({
   type: 'userMessage',
@@ -428,10 +453,7 @@ const userMessageItem = (text) => ({
   content: [{ type: 'text', text, text_elements: [] }],
 });
 
-/** The thread's turns as a resume hands them back: ids renumbered `item-1`
- *  onward across the whole thread, no per-item time, `itemsView: "full"`.
- *
- *  Renumbered on the way out rather than stored that way, because the point is
+/** Renumbered on the way out rather than stored that way, because the point is
  *  that these are not the ids the live stream used — a client that kept a live
  *  id and expected to meet it again here has to find nothing. */
 function historyTurns() {
@@ -483,8 +505,7 @@ const journal = (entry) => {
 };
 
 /** How many requests of `method` this stack's journal holds, this one
- *  included (it is journalled before it is answered). Zero without a
- *  journal. */
+ *  included (it is journalled before it is answered). */
 const journalCount = (method) => {
   if (!JOURNAL) return 0;
   let text = '';
@@ -515,7 +536,7 @@ const threadValue = (withHistory = false) => ({
   status: { type: 'idle' },
   path: ROLLOUT_PATH,
   cwd: CWD,
-  cliVersion: '0.147.0',
+  cliVersion: VERSION || '0.147.0',
   source: 'appServer',
   canAcceptDirectInput: true,
   threadSource: null,
@@ -569,8 +590,7 @@ const itemCompleted = (item) => {
   });
 };
 
-/** A whole finished message: started and completed for one `agentMessage`.
- *  Both are emitted because the client decides for itself which of the two it
+/** Both are emitted because the client decides for itself which of the two it
  *  traces, and a fixture that only ever sent the completed one would make an
  *  untraced `item/started` untestable. */
 const sayFinished = (text) => {
@@ -584,10 +604,7 @@ const runningTurnValue = () => ({
   error: null, startedAt: Math.floor(Date.now() / 1000), completedAt: null, durationMs: null,
 });
 
-/** Opens a turn and starts recording it, with the words that asked for it as
- *  its first item.
- *
- *  Recorded from the beginning rather than when it completes, so that a turn
+/** Recorded from the beginning rather than when it completes, so that a turn
  *  this process is killed in the middle of — which is what the tunnel's own
  *  stop does — is still in the history the next process reads, carrying the
  *  operator's prompt and nothing the model said. That is the measured shape of
@@ -609,7 +626,7 @@ const startTurn = (prompt) => {
   return activeTurnId;
 };
 
-/** Announces the turn the client just asked for. Deliberately emitted *after*
+/** Deliberately emitted *after*
  *  the reply to `turn/start`: the ordering of these two was never measured —
  *  no turn was ever run against the real server, because one costs the
  *  operator's credit — so it follows the pattern that *was* measured in the
@@ -632,9 +649,7 @@ const tokenBreakdown = (totalTokens) => ({
 
 /** `thread/tokenUsage/updated` for one operator turn. `last` is fixed and
  *  independent of the ever-growing `total`, so a story can prove the shim
- *  reads `last` and never `total` — the property the design turns on.
- *  `FAKE_CODEX_NO_CONTEXT_WINDOW=1` reports a `null` `modelContextWindow`
- *  instead of a number, for the "reported without a window" path. */
+ *  reads `last` and never `total` — the property the design turns on. */
 function emitTokenUsage(turnId) {
   const last = Number(process.env.FAKE_CODEX_TOKEN_LAST || 8000);
   cumulativeTokens += last;
@@ -672,9 +687,7 @@ const completeTurn = (status = 'completed') => {
   });
 };
 
-/** Ends the running turn unless this side is still waiting on an answer.
- *
- *  A turn that raised two questions is blocked on both of them, and the one
+/** A turn that raised two questions is blocked on both of them, and the one
  *  answered first does not release it. Completing regardless would leave the
  *  second answer arriving into a thread with no active turn — the items it
  *  produced would be recorded against nothing, and a story about a card
@@ -730,9 +743,7 @@ function arrangeKeyboardTurn(tag) {
   saveHistory();
 }
 
-/** Asks the operator for words, with nothing to tap.
- *
- *  `options: null`, written out literally, is the whole reason this lives in
+/** `options: null`, written out literally, is the whole reason this lives in
  *  the fixture rather than in a hand-made card: it is the *protocol's* way of
  *  saying a question has no choices, and it never reaches a phone — the
  *  adapter flattens an absent list to an empty one, and the app refuses a
@@ -784,14 +795,12 @@ function askForWords(secret) {
   });
 }
 
-/** The three ids the card below asks with, in card order. Named here so the
+/** Named here so the
  *  say-back below and a story reading the journal are talking about the same
  *  slots. */
 const THREE_QUESTION_IDS = ['q-db', 'q-when', 'q-pool'];
 
-/** Asks three questions at once, every one of them with options.
- *
- *  This is the card a note box exists for. The answer channel carries one
+/** This is the card a note box exists for. The answer channel carries one
  *  joined string for the whole card with nothing in it saying which question a
  *  typed piece belongs to, so a card like this one offered nowhere to write
  *  anything at all — a field per question would have invited an answer that
@@ -1058,6 +1067,45 @@ function handleUserText(text) {
     return;
   }
 
+  if (text.includes('ask-a-person')) {
+    const itemId = `item-${nextItemId++}`;
+    const command = "/bin/bash -lc 'git push origin main'";
+    itemStarted(commandItem(itemId, command, 'inProgress'));
+    askClient('item/commandExecution/requestApproval', {
+      kind: 'humanCommand',
+      threadId: THREAD_ID,
+      turnId: activeTurnId,
+      itemId,
+      startedAtMs: Date.now(),
+      approvalId: `approval-${itemId}`,
+      environmentId: 'local',
+      reason: `\`${command}\` requires human approval: A person must approve every push.`,
+      command,
+      cwd: CWD,
+      commandActions: [{ type: 'unknown', command: 'git push origin main' }],
+      availableDecisions: ['accept', 'decline', 'cancel'],
+    }, (answer) => {
+      const decision = answer.error
+        ? `error:${answer.error.message}`
+        : JSON.stringify(answer.result?.decision ?? null).replace(/"/g, '');
+      itemCompleted(commandItem(itemId, command, decision === 'accept' ? 'completed' : 'declined'));
+      sayFinished(`decision-was-${decision}`);
+      completeTurnWhenIdle();
+    });
+    return;
+  }
+
+  if (text.includes('answer-withheld')) {
+    const item = {
+      ...agentMessageItem('Words moderation withheld from the operator.'),
+      moderation: { moderated: true, display: { version: 1, mode: 'block', reason: { kind: 'cyber' } } },
+    };
+    itemStarted(item);
+    itemCompleted(item);
+    completeTurn();
+    return;
+  }
+
   if (text.includes('ask-something-strange')) {
     // A server request of a method this build has no projection for. A Codex
     // upgrade adding one is a real possibility, and every one of those would
@@ -1086,7 +1134,9 @@ function onRequest(id, method, params) {
   switch (method) {
     case 'initialize': {
       reply(id, {
-        userAgent: 'fake-codex/0.147.0 (walkthrough) unknown',
+        userAgent: VERSION
+          ? `tunel/${VERSION} (Ubuntu 24.4.0; x86_64) unknown (tunel; ${VERSION})`
+          : 'fake-codex/0.147.0 (walkthrough) unknown',
         codexHome: process.env.CODEX_HOME || `${CWD}/.codex-fake-home`,
         platformFamily: 'unix',
         platformOs: 'linux',
@@ -1135,6 +1185,11 @@ function onRequest(id, method, params) {
       });
       // Measured: the reply lands first and the notification follows.
       notify('thread/started', { thread: threadValue(withHistory) });
+      // 0.172.0 adds `reason` to this routine account notice, measured a few
+      // lines after `thread/started`.
+      if (VERSION) {
+        notify('account/updated', { authMode: 'chatgpt', planType: 'prolite', reason: 'workspaceRoutingReady' });
+      }
       return;
     }
     case 'turn/start': {

@@ -151,7 +151,6 @@ fn check(rank: Rank, identity: usize, model_id: Option<&str>, blocking: bool) {
     }
 }
 
-/// Records that this thread holds the lock `identity` of `rank`.
 pub(super) fn acquired(rank: Rank, identity: usize, model_id: Option<Arc<str>>) {
     HELD.with(|held| {
         held.borrow_mut().push(Entry {

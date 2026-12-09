@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { LOADING } from '../../src/views/parts.js';
 import {
   renderPreview, type PreviewView, type PreviewHandlers,
 } from '../../src/views/preview.js';
 
 const h: PreviewHandlers & Record<string, ReturnType<typeof vi.fn>> = {
-  onClosePreview: vi.fn(),
+  onFileBack: vi.fn(),
   onPdfFailed: vi.fn(),
 };
 
@@ -20,7 +21,7 @@ beforeEach(() => {
 
 // The listing supplies the PDF's size and the server supplies its token.
 const previewView = (over: Partial<PreviewView> = {}): PreviewView => ({
-  modelId: 'dotfiles-db55',
+  modelId: 'dotfiles-db55', from: { kind: 'listing', folder: 'drafts/design/state-of-play' },
   path: 'drafts/design/state-of-play/state-of-play.pdf',
   total: 58 * 1024,
   kind: 'pdf',
@@ -37,7 +38,28 @@ function mount(v: PreviewView, hs: PreviewHandlers = h): HTMLElement {
 }
 
 describe('the preview screen', () => {
-  // The document is the screen: no switches, source controls or notices.
+  // Mutation: always draw Files, regardless of the origin.
+  it('the PDF viewer’s Back says where it goes', () => {
+    const root = mount(previewView());
+    for (const [from, label] of [
+      [{ kind: 'chat' }, 'Chat'], [{ kind: 'listing', folder: 'docs' }, 'Files'],
+      [{ kind: 'file', path: 'notes/a.md' }, 'File'],
+    ] as const) {
+      renderPreview(root, previewView({ from }), h);
+      const back = root.querySelector('[data-preview-back]') as HTMLElement;
+      expect(back.textContent).toBe(label);
+      back.click();
+    }
+    expect(h.onFileBack).toHaveBeenCalledTimes(3);
+  });
+
+  // Mutation: treat checking as an unanswered read.
+  it('a PDF being read shows Loading… with no size', () => {
+    const root = mount({ modelId: 'm1', path: 'paper.pdf', from: { kind: 'chat' }, checking: true });
+    expect(root.querySelector('[data-preview-state="opening"]')?.textContent).toBe(LOADING);
+    expect(root.querySelector('[data-preview-size]')).toBeNull();
+  });
+
   it('draws no switch, no source control and no sentence over a PDF', () => {
     const root = mount(previewView({ kind: 'pdf' }));
     expect(root.querySelector('[data-scripts-switch]')).toBe(null);
@@ -91,20 +113,20 @@ describe('the preview screen', () => {
   it('goes back to the files it was opened from', () => {
     const root = mount(previewView());
     (root.querySelector('[data-preview-back]') as HTMLElement).click();
-    expect(h.onClosePreview).toHaveBeenCalledTimes(1);
+    expect(h.onFileBack).toHaveBeenCalledTimes(1);
   });
 
-  it('says which file this is, and how big', () => {
+  it('says which file this is, and not how big', () => {
     const root = mount(previewView({ path: 'docs/report.pdf', kind: 'pdf', total: 1_887_437 }));
     expect(root.querySelector('[data-preview-title]')?.textContent).toBe('report.pdf');
-    expect(root.querySelector('[data-preview-path]')?.textContent).toContain('docs/report.pdf');
-    expect(root.querySelector('[data-preview-path]')?.textContent).toContain('1.8 MB');
+    expect(root.querySelector('[data-preview-pathtext]')?.textContent).toBe('docs/report.pdf');
+    expect(root.querySelector('[data-preview-path]')?.textContent).not.toMatch(/\bKB|MB|B\b/);
   });
 
   it('says what was refused rather than showing an empty frame', () => {
     const root = mount(previewView({ refused: 'too_large', total: 40 * 1024 * 1024 }));
     expect(root.querySelector('iframe')).toBe(null);
-    expect(root.textContent).toMatch(/40(\.0)? MB/);
+    expect(root.querySelector('[data-preview-state]')?.getAttribute('data-preview-state')).toBe('refused');
   });
 
   // Preview failures have no detailed refusal response: a failed socket
@@ -123,7 +145,7 @@ describe('the preview screen', () => {
   it('says it is waiting before the answer arrives', () => {
     const root = mount(previewView({ token: undefined, kind: undefined }));
     expect(root.querySelector('iframe')).toBe(null);
-    expect(root.querySelector('[data-preview-status]')?.textContent).toMatch(/opening/i);
+    expect(root.querySelector('[data-preview-status]')?.textContent).toBe(LOADING);
   });
 
   // A redraw must not reload the viewer: the reading position and zoom
@@ -172,33 +194,26 @@ describe('the preview screen', () => {
 describe('the path line', () => {
   const long = 'drafts/design/state-of-play/history/2026/august/state-of-play.pdf';
 
-  it('keeps the size when the path is too long to show whole', () => {
-    const root = mount(previewView({ path: long, total: 58 * 1024 }));
-    // Keep separator and size in one element so an absent size cannot
-    // leave a trailing separator.
-    expect(root.querySelector('[data-preview-size]')?.textContent).toBe(' · 58 KB');
-  });
-
-  it('says nothing where the size is not known, separator and all', () => {
-    const root = mount(previewView({ path: long, total: undefined }));
-    expect(root.querySelector('[data-preview-size]')?.textContent).toBe('');
+  it('draws the path as the explorer does, after its ~/, and no size', () => {
+    const root = mount(previewView({ path: 'docs/report.pdf', total: 58 * 1024 }));
+    expect(root.querySelector('.pathglyph')?.textContent).toBe('~/');
+    expect(root.querySelector('[data-preview-size]')).toBeNull();
+    expect(root.querySelector('.pathsize')).toBeNull();
   });
 
   it('elides the middle of a long path, not its end', () => {
     const root = mount(previewView({ path: long, total: 58 * 1024 }));
     const shown = root.querySelector('[data-preview-pathtext]')!.textContent!;
-    // Preserve the filename at the end of the path.
     expect(shown.endsWith('state-of-play.pdf')).toBe(true);
     // Preserve the initial directory to orient the operator.
-    expect(shown.startsWith('/drafts')).toBe(true);
+    expect(shown.startsWith('drafts')).toBe(true);
     expect(shown).toContain('…');
-    expect(shown.length).toBeLessThan(`/${long}`.length);
+    expect(shown.length).toBeLessThan(long.length);
   });
 
   it('leaves a path that fits exactly as it is', () => {
     const root = mount(previewView({ path: 'docs/report.pdf', total: 1_887_437 }));
-    expect(root.querySelector('[data-preview-pathtext]')?.textContent).toBe('/docs/report.pdf');
-    expect(root.querySelector('[data-preview-size]')?.textContent).toBe(' · 1.8 MB');
+    expect(root.querySelector('[data-preview-pathtext]')?.textContent).toBe('docs/report.pdf');
   });
 });
 
@@ -254,4 +269,11 @@ describe('the bar', () => {
   it('carries the way back alone while the answer is still out', () => {
     expect(controls({ kind: undefined, token: undefined })).toEqual(['back']);
   });
+});
+
+// Mutation: restore either size-dependent preview refusal sentence.
+it.each([40 * 1024 * 1024, undefined])('a PDF too large says so with size %s', (total) => {
+  const root = mount(previewView({ refused: 'too_large', total }));
+  expect(root.querySelector('[data-preview-status]')?.textContent).toBe('This file is too large to show.');
+  expect(root.querySelector('iframe')).toBeNull();
 });

@@ -21,9 +21,8 @@ import { story } from './story.js';
 import { testWindow } from '../helpers/test-window.js';
 import { Phone } from './phone.js';
 import { walkthroughCanRun } from './prerequisites.js';
-// Read the refusal sentence through the model's helper. The trace renderer imports the
-// same reason table, so this checks that the shared sentence reaches the screen.
-import { refusalReason } from '../../src/model/refusals.js';
+// Read the approved reason from the shared table and check it reaches the screen.
+import { REFUSAL_SENTENCE } from '../../src/model/refusals.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
@@ -88,6 +87,24 @@ runIf('a session stopped mid-turn stays stopped on the list', async () => {
 function headerPill(phone: Phone): HTMLElement | null {
   return phone.$('.state-slot .statepill');
 }
+
+// Mutation: never start the timer in app.ts. The green line stays and the wait expires.
+runIf('a stop\'s green line goes on its own', async () => {
+  await story('stop-green-line-goes', async (stack) => {
+    const modelId = await stack.startResident('lambda');
+    const phone = new Phone(stack);
+    phone.stopVisibleMs = 300;
+    await phone.open();
+    await openSession(phone, modelId);
+    await phone.untilTakesMessages(modelId);
+
+    phone.slide('[data-stop]');
+    await phone.until('the server confirms the stop',
+      () => phone.$('[data-stop-result="stopped"]'), 30000);
+    await phone.until('the green line has gone on its own',
+      () => phone.$('[data-stop-result]') === null, 30000);
+  });
+}, 120000);
 
 runIf('the header says Stopping… for as long as the row does', async () => {
   await story('stopping-in-the-header', async (stack) => {
@@ -171,15 +188,17 @@ runIf('a stop signed too long ago is refused in words the operator can act on', 
 
     // Check visible text in the target conversation. An attribute alone could exist
     // without a readable explanation.
-    const sentence = refusalReason('stale')!;
+    // The bubble's title names the command; its preview is the reason.
     await phone.until(
       'the conversation says the stop was signed too long ago',
-      () => phone.screen().includes(sentence),
+      () => phone.all('[data-lifecycle="refused"] [data-record-preview]')
+        .some((p) => p.textContent === REFUSAL_SENTENCE.stale),
       20000,
     );
     // Include the command name with its reason so the operator can identify which action
     // was refused.
-    expect(phone.screen()).toContain(`Stop — ${sentence}`);
+    expect(REFUSAL_SENTENCE.stale).toBe('It was signed too long ago. Send it again.');
+    expect(phone.screen()).toContain('Stop refused');
 
     // A refusal must leave the resident running and Stop available, rather than reporting
     // refusal after executing the stop.

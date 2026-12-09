@@ -14,7 +14,6 @@ use tunel_cp::testing::CpBuilder;
 
 const OWNER: &str = "owner-1";
 
-/// The launcher records launches and stops while selecting whether termination is confirmed.
 struct Launcher {
     stop_confirms: bool,
     launches: Mutex<Vec<String>>,

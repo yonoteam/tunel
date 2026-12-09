@@ -9,7 +9,6 @@
 use std::fs;
 use std::io::Write as _;
 
-use ed25519_dalek::SigningKey;
 use proto::update::DeployTarget;
 use tunel_updated::store::{
     LogEntry, LogEvent, StagedMeta, Store, WatchdogPhase, WatchdogState, WATCHDOG_FILE,
@@ -19,7 +18,7 @@ use tunel_updated::store::{
 /// valid key. Tests that only submit candidates can use arbitrary strings
 /// because submission does not parse key material.
 fn real_signer_key_hex() -> String {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     hex::encode(key.verifying_key().as_bytes())
 }
 
@@ -690,8 +689,6 @@ fn sweep_orphaned_bundles_removes_a_stale_bundle_with_no_meta() {
     // termination.
     fs::write(staged_dir.join("orphan.bundle"), b"leftover bytes").unwrap();
 
-    // A pending stage with matching metadata must survive the sweep
-    // regardless of age.
     fs::write(staged_dir.join("live.bundle"), b"pending bytes").unwrap();
     fs::write(
         staged_dir.join("live.meta"),

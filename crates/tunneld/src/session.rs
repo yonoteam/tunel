@@ -32,6 +32,14 @@ pub enum Effect {
     },
     ToClient(ServerMsg),
     ToCp(TunToCp),
+    /// Dropped, not queued behind controls, when the control-plane queue is full.
+    ToCpDroppable(TunToCp),
+    /// The `rid` stays in this daemon, on the answer route, and never
+    /// reaches the control plane.
+    RangeToCp {
+        msg: TunToCp,
+        rid: Option<u64>,
+    },
     SetPush {
         device_id: String,
         subscription: String,
@@ -46,6 +54,10 @@ pub enum Effect {
     /// refuses responses. A configured but disconnected updater queues them
     /// until connection, as described in that module.
     ToUpdater(proto::update::TunToUpdater),
+    DeployDecline {
+        request_id: String,
+        nonce: String,
+    },
     /// Read the device registry in this daemon, which owns it. The asking
     /// device id marks the row that must not offer self-revocation.
     ListDevices {
@@ -84,24 +96,10 @@ pub enum Effect {
 /// so identical sets do not cause unnecessary interface redraws.
 /// Use the shared body type rather than a separate JSON shape.
 pub fn notify_state_frame(models: &BTreeSet<String>) -> proto::frame::Frame {
-    proto::frame::Frame {
-        v: proto::frame::PROTO_V,
-        channel: CONTROL.to_string(),
-        model_id: None,
-        seq: 0,
-        ts: proto::frame::now_ms(),
-        kind: NOTIFY_STATE.to_string(),
-        content_type: "application/json".to_string(),
-        body: Some(
-            NotifyState {
-                models: models.iter().cloned().collect(),
-            }
-            .to_body(),
-        ),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    }
+    let body = NotifyState {
+        models: models.iter().cloned().collect(),
+    };
+    proto::frame::Frame::unsequenced(CONTROL, NOTIFY_STATE, None, Some(body.to_body()))
 }
 
 // Read authentication, action words, refusal vocabulary and routing from
@@ -189,9 +187,6 @@ impl SessionState {
         }
     }
 
-    /// Deliver only subscribed, unsent live frames and update the high-water
-    /// mark. At the current sequence, an unseen split part is still new.
-    /// An unsplit frame at that sequence is a duplicate.
     pub fn on_live(&mut self, frame: &proto::frame::Frame) -> bool {
         if !self.wants(&frame.channel) {
             return false;
@@ -219,7 +214,7 @@ impl SessionState {
                 let mut out = Vec::new();
                 // Read requested tails from the durable store. After a daemon restart,
                 // a missing in-memory channel replays as complete and empty, hiding
-                // an existing conversation without a gap marker.
+                // an existing conversation without a `replay_gap`.
                 //
                 // Keep cursor-based reconnects and control subscriptions on the ring.
                 // Control heartbeats are frequent and must not require disk history.
@@ -558,7 +553,9 @@ impl SessionState {
                         | CommandKind::ListDevices
                         | CommandKind::RenameDevice
                         | CommandKind::Notify
-                        | CommandKind::DeployCommit => vec![Effect::ToClient(ServerMsg::Error {
+                        | CommandKind::DeployCommit
+                        | CommandKind::DeployDecline
+                        | CommandKind::Diagnostics => vec![Effect::ToClient(ServerMsg::Error {
                             message: format!("clients may not send '{}' frames", frame.kind),
                         })],
                     }
@@ -616,6 +613,11 @@ impl SessionState {
                         frame,
                     })]
                 }
+                // Take the device from the session, never the body: a piece cannot name one.
+                Some(CommandKind::Diagnostics) => vec![Effect::ToCpDroppable(TunToCp::Inbound {
+                    device_id: self.device.device_id.clone(),
+                    frame,
+                })],
                 // Closing only stops an app this device opened, creating no process.
                 // The screen id prevents a late close stopping a newer screen's app.
                 // Take device and connection ids from the session, never the body.
@@ -766,6 +768,20 @@ impl SessionState {
                         request_id: request_id.to_string(),
                     })]
                 }
+                Some(CommandKind::DeployDecline) => {
+                    let body = frame.body.as_ref();
+                    let request_id = body.and_then(|b| b.get("request_id")).and_then(serde_json::Value::as_str);
+                    let nonce = body.and_then(|b| b.get("nonce")).and_then(serde_json::Value::as_str);
+                    match (request_id, nonce) {
+                        (Some(id), Some(nonce)) if !id.is_empty() && id.len() <= proto::payload::MAX_NONCE_BYTES
+                            && !nonce.is_empty() && nonce.len() <= proto::payload::MAX_NONCE_BYTES => {
+                            vec![Effect::DeployDecline { request_id: id.to_owned(), nonce: nonce.to_owned() }]
+                        }
+                        _ => vec![Effect::ToClient(ServerMsg::Error {
+                            message: format!("clients may not send '{}' frames", frame.kind),
+                        })],
+                    }
+                }
                 // List signed variants explicitly so adding a kind requires an arm.
                 // The table-based guard dispatches them before this fallback.
                 Some(
@@ -799,17 +815,21 @@ impl SessionState {
                 from_seq,
                 to_seq,
                 from_part,
+                rid,
             } => {
-                vec![Effect::ToCp(TunToCp::RangeRequest {
-                    device_id: self.device.device_id.clone(),
-                    channel,
-                    from_seq,
-                    to_seq,
-                    from_part,
-                    // Stamp through `AnswerRoutes::stamp` before forwarding so the
-                    // answer returns to this connection.
-                    ask: 0,
-                })]
+                vec![Effect::RangeToCp {
+                    msg: TunToCp::RangeRequest {
+                        device_id: self.device.device_id.clone(),
+                        channel,
+                        from_seq,
+                        to_seq,
+                        from_part,
+                        // Stamp through `AnswerRoutes::stamp` before forwarding so the
+                        // answer returns to this connection.
+                        ask: 0,
+                    },
+                    rid,
+                }]
             }
             ClientMsg::SetPushSubscription { subscription } => {
                 vec![Effect::SetPush {

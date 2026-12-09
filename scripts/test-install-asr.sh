@@ -47,8 +47,6 @@ fi
 outside=$(find "$test_root" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
 [[ $outside == $'calls\nfake-bin\noutput' ]]
 
-# No dry-run write may traverse a symlinked prefix component, unit directory,
-# or destination file.
 outside_dir="$test_root/outside"
 mkdir -p "$outside_dir"
 printf 'sentinel\n' >"$outside_dir/sentinel"

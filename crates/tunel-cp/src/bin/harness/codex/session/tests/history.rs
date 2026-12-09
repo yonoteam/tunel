@@ -237,6 +237,8 @@ fn a_full_stdin_pipe_does_not_hold_the_session_or_hide_later_stdout_overflow() {
             .with_input(status),
         child,
         line_failed: false,
+        next_sweep: Instant::now() + SWEEP_INTERVAL,
+        closed: false,
     };
     session
         .request_within(
@@ -304,7 +306,6 @@ fn paginated_history_is_anchored_then_forwarded_chronologically() {
     assert_eq!(params["itemsView"], "notLoaded");
     assert_eq!(params["limit"], 4);
 
-    // Newest turn first, then the older page.
     s.on_reply_to_last(json!({
         "data": [resumed_turn(json!("turn-2"), json!(20), json!(21), json!([]))],
         "nextCursor": "older-turns",
@@ -322,8 +323,6 @@ fn paginated_history_is_anchored_then_forwarded_chronologically() {
     assert_eq!(params["sortDirection"], "desc");
     assert_eq!(params["limit"], 4);
 
-    // Items are paged newest first, separately from turns. No item is
-    // forwarded until every page has arrived.
     s.on_reply_to_last(json!({
         "data": [
             {"turnId":"turn-2", "item":{"id":"item-3"}, "startedAtMs":20_000, "completedAtMs":21_000},

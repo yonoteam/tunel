@@ -194,8 +194,6 @@ fn a_native_child_of_an_ollama_owner_carries_its_provider() {
     );
 }
 
-/// Removes `provider` from the record whose `model_id` is `id`, wherever the
-/// registry file keeps it.
 fn clear_provider(value: &mut serde_json::Value, id: &str, cleared: &mut usize) {
     match value {
         serde_json::Value::Object(map) => {
@@ -700,7 +698,6 @@ fn an_unbound_peer_opening_with_a_large_record_body_is_authenticated_not_refused
     tunel_cp::testing::shutdown(&cp);
 }
 
-/// Rejoins frames at `seq`, ordering chunks by part number.
 fn joined_at(mut frames: Vec<proto::frame::Frame>, seq: u64) -> (usize, serde_json::Value) {
     frames.retain(|frame| frame.seq == seq);
     frames.sort_by_key(|frame| frame.part);
@@ -1081,7 +1078,6 @@ fn a_child_the_harness_announces_gets_its_own_row_and_conversation() {
     tunel_cp::testing::shutdown(&cp);
 }
 
-/// Applies `states` in order and waits for both `want` and `generation`.
 fn child_ends_as(states: &[&str], want: proto::payload::NativeState, generation: u64) {
     let dir = tempfile::tempdir().unwrap();
     let tunnel = FakeTunnel::bind();

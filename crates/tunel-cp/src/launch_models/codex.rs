@@ -113,8 +113,7 @@ fn ask(cfg: &UsageProbeConfig, now: &impl Fn() -> i64) -> CodexModels {
 /// The model Codex runs when started without a `model` argument, read from
 /// `config.toml` in `codex_home`: the `model` of the profile that a top-level
 /// `profile` key selects (`[profiles.<name>]`) when that profile names one,
-/// otherwise the top-level `model`. Returns `None` when neither is set, or the
-/// file is absent or cannot be read.
+/// otherwise the top-level `model`.
 pub fn configured_model(codex_home: &Path) -> Option<String> {
     let text = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
     let table: toml::Table = toml::from_str(&text).ok()?;

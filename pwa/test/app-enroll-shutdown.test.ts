@@ -66,7 +66,7 @@ vi.mock('../src/conn.js', () => ({
     sendListDevices(): void {}
     sendUsageLimits(): string { return 'n'; }
     sendRevoke(): string { return ''; }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -81,6 +81,8 @@ vi.mock('../src/store.js', () => ({
   loadDisplayPrefs: () => Promise.resolve({ formatMessages: true, thinkingAnimation: true }),
   DEFAULT_DISPLAY_PREFS: { formatMessages: true, thinkingAnimation: true },
   saveDisplayPrefs: vi.fn(() => Promise.resolve()),
+  loadDiagnostics: async () => null,
+  saveDiagnostics: async () => {},
   loadDeployKey: (...args: unknown[]) => mocks.loadDeployKey(...(args as [])),
   saveDeployKey: (...args: unknown[]) => mocks.saveDeployKey(...(args as [unknown])),
   markDeployKey: (...args: unknown[]) => mocks.markDeployKey(...(args as [string, unknown])),

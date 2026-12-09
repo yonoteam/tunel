@@ -130,7 +130,6 @@ if [ "$have_apparmor" -eq 1 ] && [ -e "$PROFILE_DST" ]; then
 fi
 loaded=0
 
-# On a first install, rollback removes the files this run added.
 restore_and_die() {
     local cause="$1" note=""
     sandbox_tmp_rule_restore "$TMP_RULE" "$aside/tmp-rule" "$had_tmp_rule" ||
@@ -195,7 +194,6 @@ if [ "$got" != "$EXPECTED" ]; then
 fi
 echo "   $BIN --interface-version -> $got, run as $OPERATOR"
 
-# Check effective system configuration with the control-plane account's access.
 runuser -u "$OPERATOR" -- "$CP_BIN" check-private-tmp ||
     restore_and_die "$CP_BIN check-private-tmp refused the effective tmpfiles configuration"
 echo "   private temporary backing protected for $OPERATOR"

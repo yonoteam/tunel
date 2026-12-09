@@ -74,7 +74,7 @@ extraction would have been recorded as verified when nothing had verified it.
 Rebuild immediately before any device run whose result you intend to believe,
 including — especially — a mutation run that is supposed to fail.
 
-`make check` is safe here: `pwa-build` runs before `pwa-device`. It is the
+`make check-everything` is safe here: `pwa-build` runs before `pwa-device`. It is the
 hand-run gate, in the middle of editing, that lies.
 
 ```bash
@@ -147,7 +147,8 @@ else that pops a dialog or a window unannounced.
 ## Where output lands
 
 - **Screenshots and traces** land in `tmp/device/<name passed to
-  deviceStory>/` — `<name>.png` and `trace.zip` — regardless of where the
+  deviceStory>/` (`TUNEL_DEVICE_OUTPUT_ROOT` replaces `tmp/device`) —
+  `<name>.png` and `trace.zip` — regardless of where the
   script that produced them lives. The template's own `deviceStory('scratch',
   ...)` call writes to `tmp/device/scratch/`, whether the script
   itself sits at `pwa/test/device/scenario-template.ts` or a copy at
@@ -157,8 +158,11 @@ else that pops a dialog or a window unannounced.
   convention `tmp/scratch/sim/<name>.test.ts`.
 - **The stack itself** — `tunneld`'s and `tunel-cp`'s config, logs, the
   registry, and each resident's working directory — lives in
-  `tmp/device-<run>/<name passed to deviceStory>/` (`startStack` in
-  `pwa/test/walkthrough/server.ts`). That is also where a leaked process's
+  `tmp/device-<run>/<name passed to deviceStory>/` under the main checkout,
+  even when the run starts in a worktree (`scratchRootForRun` and
+  `startStack` in `pwa/test/walkthrough/server.ts`;
+  with `TUNEL_WALKTHROUGH_SCRATCH_ROOT=<dir>` set, stacks go to the sibling
+  `d<basename of dir>` instead). That is also where a leaked process's
   command line points, which is what makes `pgrep -fla
   "tmp/device-"` the right way to check for stragglers
   (see "How long a hold lasts" below) — a third directory from the two
@@ -260,7 +264,7 @@ stale handler answered the signal first.
 
 **If you interrupt a scenario any other way** — killing the terminal window
 itself, `kill -9` on the wrong process, a crash — that handler never runs
-and the stack can leak. Check for stragglers scoped to your own worktree,
+and the stack can leak. Check for stragglers among the test stacks,
 never anything under `/etc/tunel/` or `/usr/local/bin/`:
 
 ```bash
@@ -302,7 +306,10 @@ so it asks for a bundle.
 to mint a token for it.** Minting one needs root, which is the first hint.
 The second is the reason: the project's security notes record that there is no per-device
 capability — every enrolled device may launch, browse, chat, stop, remove a
-session and approve — and that a resident is not sandboxed from the operator.
+session, approve, read and save files in any resident's working directory,
+have a PDF served from there, start any app folder's command, and send
+diagnostics recordings to the server — and that a resident is not sandboxed
+from the operator.
 An enrolment handed to a test harness is full authority over the operator's
 real residents. The throwaway stack exists so that testing never needs it.
 Pairing against the live server is something the operator does by hand, on

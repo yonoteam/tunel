@@ -39,9 +39,6 @@ const A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
 const C: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
 
-/// Removing the middle peer also removes its comment line and leaves the
-/// other two blocks byte-identical.
-///
 /// The comment must go with the block. `render_peer_block` writes comment
 /// lines above every `[Peer]`, one of them carrying the enrolment date. A
 /// comment left behind would sit above the next block and give it the wrong
@@ -59,8 +56,6 @@ fn removing_a_peer_takes_its_own_comment_and_nothing_else() {
     assert_eq!(out.matches("[Interface]").count(), 1);
 }
 
-/// Removing the last peer leaves the file ending in a newline, and removing
-/// the first leaves the interface section intact.
 #[test]
 fn the_first_and_last_peers_come_out_too() {
     let first = remove_peer_block(&conf(), A).expect("A is in the file");
@@ -93,9 +88,6 @@ fn a_prefix_of_a_real_key_matches_nothing() {
     assert!(remove_peer_block(&conf(), short).is_none());
 }
 
-/// The enrolment date is read only from the comments above the matching
-/// block.
-///
 /// The helper refuses to remove a peer enrolled after the record's
 /// `last_seen_at`. `wg-enroll` can reissue an address that an earlier revoke
 /// freed, and without that check a stale record would remove the new

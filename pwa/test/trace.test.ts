@@ -8,11 +8,17 @@ import {
   type TraceItem,
 } from '../src/trace.js';
 import { traceRow, type TraceContext } from '../src/views/session-parts.js';
-import { renderSession, type SessionState } from '../src/views/session.js';
+import { type SessionState } from '../src/views/session.js';
+import { renderSessionFixture as renderSession } from './helpers/session-fixture.js';
 import type { Frame } from '../src/wire.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { clockTime } from '../src/views/parts.js';
+import { failureLead } from '../src/trace.js';
+import { GRANT_OUTCOME_PREVIEW, GRANT_PHASE_PREVIEW, GRANT_REASON_SENTENCE, NOTE_TITLE, RECORD_TITLE, STARTED_TITLE, recordPreview } from '../src/model/trace-words.js';
+
+const titleOf = (row: Element) => row.querySelector('[data-record-title]')?.textContent;
+const previewOf = (row: Element) => row.querySelector('[data-record-preview]')?.textContent;
 
 test('an assistant text block becomes one text item', () => {
   const items = toTraceItems({
@@ -146,15 +152,17 @@ test('typed write-grant phases render durable status without manufacturing a car
     const row = traceRow(item, 1_700_000_000_000, CTX);
     expect(row.getAttribute('data-grant-phase')).toBe(phase);
     expect(row.querySelector('[data-approval]')).toBeNull();
-    expect(row.querySelector('[data-grant-phase-copy]')).not.toBeNull();
-    // Use session terminology in operator-facing grant status.
-    expect(row.querySelector('[data-grant-phase-copy]')?.textContent).not.toMatch(/resident/i);
+    const said = GRANT_PHASE_PREVIEW[phase as keyof typeof GRANT_PHASE_PREVIEW];
+    // The thing restarted is a resident, never a session.
+    expect(previewOf(row)).not.toMatch(/session/i);
     if (phase === 'awaiting-registration') {
-      expect(row.textContent).toContain('authority outcome unknown');
+      expect(previewOf(row)).toBe(said);
       expect(row.textContent).not.toContain('old revision remains in force');
     }
     if (phase === 'rolling-back') {
-      expect(row.querySelector('[data-grant-reason]')?.textContent).toBe('harness-configuration-changed');
+      // A reason with a sentence follows the phase's own words.
+      expect(row.hasAttribute('data-grant-reason')).toBe(true);
+      expect(previewOf(row)).toBe(`${said} ${GRANT_REASON_SENTENCE['harness-configuration-changed']}`);
       expect(row.textContent).not.toMatch(/is effective/i);
     }
   }
@@ -167,7 +175,7 @@ test('a phase-only effective write-grant record stays raw and cannot claim regis
   const item = toTraceItems(record)[0]!;
   expect(item.kind).toBe('raw');
   const row = traceRow(item, 1_700_000_000_000, CTX);
-  expect(row.querySelector('[data-raw] pre')?.textContent).toBe(JSON.stringify(record));
+  expect(row.querySelector('[data-unfold-text]')?.textContent).toContain(JSON.stringify(record, null, 2));
   expect(row.textContent).not.toContain('Registered authority is effective.');
 });
 
@@ -179,8 +187,10 @@ test('only a typed effective outcome with a registered revision is shown as effe
   expect(effective.kind).toBe('grantOutcome');
   const row = traceRow(effective, 1_700_000_000_000, CTX);
   expect(row.getAttribute('data-grant-outcome')).toBe('effective');
-  expect(row.querySelector('[data-grant-effective-revision]')?.textContent)
-    .toBe('Registered effective authority revision: desired-r5.');
+  expect(row.getAttribute('data-grant-effective-revision')).toBe('desired-r5');
+  expect(previewOf(row)).toBe(GRANT_OUTCOME_PREVIEW.effective);
+  expect(previewOf(row)).not.toContain('desired-r5');
+  expect(row.querySelector('[data-unfold-text]')?.textContent).toContain('desired-r5');
 
   const malformed = toTraceItems({
     type: 'tunel', subtype: 'write-grant-outcome', operation_id: 'grant-op-1', outcome: 'effective',
@@ -201,7 +211,7 @@ test('rollback, stop, and expiry outcomes retain exact status without claiming r
   const expired = traceRow(toTraceItems({
     type: 'tunel', subtype: 'write-grant-outcome', operation_id: 'grant-op-1', outcome: 'expired',
   })[0]!, 0, CTX);
-  expect(expired.textContent).toContain('No approval was received; no authority changed.');
+  expect(expired.textContent).toContain('Expired. Nothing changed. The model was told you were away.');
 });
 
 test('all durable write-grant phases and terminal outcomes preserve revision and failure truth', () => {
@@ -328,14 +338,15 @@ test('a non-success result names its subtype', () => {
 });
 
 test('a withheld record becomes a note carrying its byte count', () => {
-  const items = toTraceItems({ text: 'too large', omitted_bytes: 204830 });
-  expect(items).toEqual([{ kind: 'note', text: 'too large', omittedBytes: 204830 }]);
+  // The server's own text names a byte count, so it is not drawn.
+  const items = toTraceItems({ text: 'too large (204830 bytes)', omitted_bytes: 204830 });
+  expect(items).toEqual([{ kind: 'note', text: 'Too large to show.', omittedBytes: 204830 }]);
 });
 
 test('a withheld record with no text still explains itself', () => {
   const items = toTraceItems({ omitted_bytes: 99000 });
   expect(items[0]).toMatchObject({ kind: 'note', omittedBytes: 99000 });
-  expect((items[0] as { text: string }).text).toBe('Too large to show here (99000 bytes). It is kept in full.');
+  expect((items[0] as { text: string }).text).toBe('Too large to show.');
 });
 
 // Preserve unrecognised records as raw JSON so new shapes remain visible.
@@ -596,7 +607,7 @@ test('a setMode suggestion is labelled from its own contents', () => {
   });
   const item = items[0] as { suggestions: { label: string; raw: unknown }[] };
   expect(item.suggestions).toHaveLength(1);
-  expect(item.suggestions[0]!.label).toMatch(/edits.*session/i);
+  expect(item.suggestions[0]!.label).toMatch(/edits.*until it restarts/i);
   expect(item.suggestions[0]!.raw).toEqual({ type: 'setMode', mode: 'acceptEdits', destination: 'session' });
 });
 
@@ -643,15 +654,15 @@ test('an unrecognised suggestion shape falls back to a generic label rather than
 const MARKS: [string, { tone: string; label: string; detail?: string }][] = [
   ['handed_off', {
     tone: 'ended',
-    label: 'Handed off to a terminal',
+    label: 'Handed off',
     detail: 'Anything said there is not recorded here until it is picked back up.',
   }],
-  ['picked_up', { tone: 'live', label: 'Picked back up from the terminal' }],
+  ['picked_up', { tone: 'live', label: 'Picked up' }],
   ['resumed', { tone: 'live', label: 'Resumed' }],
-  ['interrupted', { tone: 'live', label: 'Interrupted to be relaunched' }],
+  ['interrupted', { tone: 'live', label: 'Relaunched' }],
   ['stopped', { tone: 'ended', label: 'Stopped' }],
-  ['exited', { tone: 'ended', label: 'Ended on its own' }],
-  ['unreachable', { tone: 'lost', label: 'Contact lost' }],
+  ['exited', { tone: 'ended', label: 'Ended' }],
+  ['unreachable', { tone: 'lost', label: 'Lost contact' }],
 ];
 
 test.each(MARKS)('the %s mark reads as its own boundary, not as something said', (subtype, want) => {
@@ -681,17 +692,34 @@ test.each(['handed_off', 'picked_up'])(
   },
 );
 
-test('a lifecycle mark carries the reason the control plane gave for it', () => {
-  const items = toTraceItems({
-    type: 'tunel',
-    subtype: 'unreachable',
-    state_since: 42,
+// The stop mark reads the same reason sentences as the resident's row on the
+// landing. A reason this build has no sentence for never reaches the line: it
+// is kept as `unmapped` prose, for the disclosure on the mark's label.
+test('a stop mark carries the row\'s reason as a sentence, and an unknown reason only as unmapped prose', () => {
+  const known = toTraceItems({
+    type: 'tunel', subtype: 'unreachable', state_since: 42,
+    reason: 'Lost contact — may still be running',
+  })[0] as Extract<TraceItem, { kind: 'lifecycle' }>;
+  expect(known.reason).toBe('Lost contact. It may still be running.');
+  expect(known.unmapped).toBeUndefined();
+  const memory = toTraceItems({
+    type: 'tunel', subtype: 'stopped', state_since: 42, reason: 'stopped at a memory limit',
+  })[0] as Extract<TraceItem, { kind: 'lifecycle' }>;
+  expect(memory.reason).toBe('Stopped at its memory limit.');
+  const unknown = toTraceItems({
+    type: 'tunel', subtype: 'unreachable', state_since: 42,
     reason: "this resident's connection ended and its process could not be confirmed gone",
-  });
-  const item = items[0] as Extract<TraceItem, { kind: 'lifecycle' }>;
-  expect(item.reason).toBe(
+  })[0] as Extract<TraceItem, { kind: 'lifecycle' }>;
+  expect(unknown.reason).toBeUndefined();
+  expect(unknown.unmapped).toBe(
     "this resident's connection ended and its process could not be confirmed gone",
   );
+});
+
+test('lost contact is Lost contact', () => {
+  const item = toTraceItems({ type: 'tunel', subtype: 'unreachable', state_since: 1 })[0] as
+    Extract<TraceItem, { kind: 'lifecycle' }>;
+  expect(item.label).toBe('Lost contact');
 });
 
 // Lifecycle and approval records share the `tunel` subtype namespace.
@@ -750,8 +778,8 @@ test('spawn outcome child link opens through the parent route and raw envelope i
   expect(link?.textContent).toBe('Open child-2');
   link?.click();
   expect(onOpenSpawnedChild).toHaveBeenCalledWith('parent-2', 'child-2');
-  const raw = row.querySelector('[data-spawn-envelope]') as HTMLPreElement | null;
-  expect(raw?.textContent).toBe(JSON.stringify(body, null, 2));
+  const raw = row.querySelector('[data-spawn-envelope]') as HTMLElement | null;
+  expect(raw?.textContent).toBe(`A sub-agent launch ended with this record.\n\n${JSON.stringify(body, null, 2)}`);
 });
 
 test('parent native collaboration stays a compact Spawned link, never child text bubbles', () => {
@@ -765,7 +793,7 @@ test('parent native collaboration stays a compact Spawned link, never child text
     const row = traceRow(items[0]!, 1, { ...CTX, h: { onOpenSpawnedPane } as unknown as TraceContext['h'] });
     expect(row.querySelector('.tbubble')).toBeNull();
     expect(row.querySelector('details')?.open).toBe(false);
-    expect(row.querySelector('pre')?.textContent).toContain('child-only words');
+    expect(row.querySelector('[data-unfold-text]')?.textContent).toContain('child-only words');
     (row.querySelector('[data-native-spawned-link]') as HTMLButtonElement).click();
     expect(onOpenSpawnedPane).toHaveBeenCalledWith(CTX.modelId);
   }
@@ -783,7 +811,7 @@ test('structured Codex collaboration messages never render as parent conversatio
   const row = traceRow(items[0]!, 1, { ...CTX, h: { onOpenSpawnedPane } as unknown as TraceContext['h'] });
   expect(row.querySelector('.tbubble')).toBeNull();
   expect(row.querySelector('details')?.open).toBe(false);
-  expect(row.querySelector('pre')?.textContent).toContain('child report');
+  expect(row.querySelector('[data-unfold-text]')?.textContent).toContain('child report');
   (row.querySelector('[data-native-spawned-link]') as HTMLButtonElement).click();
   expect(onOpenSpawnedPane).toHaveBeenCalledWith(CTX.modelId);
 
@@ -851,7 +879,7 @@ test('native Claude sidechain user records keep the existing context classificat
   }] });
   const row = traceRow(history!, 1, CTX);
   expect(row.querySelector('.tbubble')).toBeNull();
-  expect(row.querySelector('.toolname')?.textContent).toBe('context');
+  expect(titleOf(row)).toBe('context');
 });
 
 test.each([
@@ -900,12 +928,11 @@ const CTX: TraceContext = {
 const lifecycleRow = (body: Record<string, unknown>, ts = 0): HTMLElement =>
   traceRow(toTraceItems(body)[0]!, ts, CTX);
 
-// Lifecycle transitions must be distinguishable from conversation messages.
-// A bubble would present a state change as something a participant said.
-test('a lifecycle mark is drawn as a rule across the conversation, not as a bubble', () => {
+// A lifecycle transition is something the computer says: a record bubble,
+// never a participant's message bubble.
+test('a lifecycle mark is drawn as a record bubble, not as a message', () => {
   const row = lifecycleRow({ type: 'tunel', subtype: 'stopped', state_since: 0 });
-  expect(row.className).toContain('lifemark');
-  expect(row.querySelector('.lifemark-line .rule')).not.toBeNull();
+  expect(row.classList.contains('record-bubble')).toBe(true);
   expect(row.querySelector('.tbubble')).toBeNull();
   expect(row.getAttribute('data-role')).toBeNull();
 });
@@ -936,31 +963,37 @@ test('a marker with no time of its own falls back to the frame it arrived on', (
 // Reasons explain transitions the operator did not request.
 test('the reason is on the row, not only in the record', () => {
   const row = lifecycleRow({
+    type: 'tunel', subtype: 'stopped', state_since: 0, reason: 'Never started',
+  });
+  expect(row.hasAttribute('data-lifecycle-reason')).toBe(true);
+  expect(previewOf(row)).toBe('Never started.');
+});
+
+test('a reason with no sentence in this build is not drawn as a line', () => {
+  const row = lifecycleRow({
     type: 'tunel', subtype: 'stopped', state_since: 0,
     reason: 'this resident was launched but never connected, and its process is gone',
   });
-  const why = row.querySelector('[data-lifecycle-reason]');
-  expect(why?.textContent).toBe(
-    'this resident was launched but never connected, and its process is gone',
-  );
+  expect(row.hasAttribute('data-lifecycle-reason')).toBe(false);
+  expect(row.querySelector('summary')?.textContent).not.toContain('never connected');
+  expect(row.querySelector('[data-unfold-text]')?.textContent).toContain('never connected');
 });
 
 test('a mark nobody explained draws no empty explanation', () => {
   const row = lifecycleRow({ type: 'tunel', subtype: 'stopped', state_since: 0 });
-  expect(row.querySelector('[data-lifecycle-reason]')).toBeNull();
+  expect(row.hasAttribute('data-lifecycle-reason')).toBe(false);
+  expect(row.querySelector('[data-record-preview]')).toBeNull();
 });
 
-// Match state-pill dot shapes as well as colour for readers who cannot
-// distinguish the colours.
+// The bubble carries the mark's tone, so live, ended and lost can be told
+// apart without parsing the words.
 test.each([
-  ['resumed', false],
-  ['stopped', true],
-  ['unreachable', true],
-])('the %s mark draws a dot the state pill vocabulary already means', (subtype, hollow) => {
+  ['resumed', 'live'],
+  ['stopped', 'ended'],
+  ['unreachable', 'lost'],
+])('the %s mark carries its tone', (subtype, tone) => {
   const row = lifecycleRow({ type: 'tunel', subtype, state_since: 0 });
-  const dot = row.querySelector('.dot') as HTMLElement;
-  expect(dot).not.toBeNull();
-  expect(dot.className.includes('is-hollow')).toBe(hollow);
+  expect(row.getAttribute('data-tone')).toBe(tone);
 });
 
 // The `unreachable` state does not confirm termination. Distinguish it from
@@ -968,8 +1001,8 @@ test.each([
 test('a resident nobody could confirm down is drawn apart from one that stopped', () => {
   const lost = lifecycleRow({ type: 'tunel', subtype: 'unreachable', state_since: 0 });
   const ended = lifecycleRow({ type: 'tunel', subtype: 'stopped', state_since: 0 });
-  expect(lost.className).toContain('is-lost');
-  expect(ended.className).not.toContain('is-lost');
+  expect(lost.getAttribute('data-tone')).toBe('lost');
+  expect(ended.getAttribute('data-tone')).not.toBe('lost');
 });
 
 // A `refused` marker records no lifecycle transition. It carries command
@@ -996,8 +1029,8 @@ test('a refused command is a mark on the session, composed from the two words', 
     kind: 'lifecycle',
     mark: 'refused',
     tone: 'unchanged',
-    label: 'REFUSED',
-    detail: 'Stop — something it needs was missing',
+    label: 'Stop refused',
+    detail: 'Stop was refused. It was not understood.',
     at: 1_755_000_000_000,
   }]);
 });
@@ -1023,33 +1056,37 @@ const COMMANDS: [string, string][] = [
   ['set_harness_model', 'Switch model'],
   // Distinguish removing a phone from `forget`, which removes a session.
   ['revoke_device', 'Remove device'],
+  ['cancel_native', 'Cancel'],
 ];
 
 test.each(COMMANDS)('a refused %s says which command it was, in the phone’s own words', (command, word) => {
   const row = refusedRow(refused({ command }));
-  expect(row.querySelector('.lifemark-said')?.textContent).toBe(
-    `${word} — something it needs was missing`,
-  );
+  expect(titleOf(row)).toBe(`${word} refused`);
+  // "<Command> was refused." only restates the title, so the preview is the reason.
+  expect(previewOf(row)).toBe('It was not understood.');
   // Render the display vocabulary rather than raw protocol command names.
   expect(row.textContent).not.toContain(command);
 });
 
 const REASONS: [string, string][] = [
-  ['missing_field', 'something it needs was missing'],
-  ['wrong_type', 'a value was of the wrong kind'],
-  ['unknown_field', 'it carried a field this server does not know'],
-  ['unknown_action', 'it named something this server cannot do'],
-  ['malformed', 'it could not be read at all'],
+  ['missing_field', 'It was not understood.'],
+  ['wrong_type', 'It was not understood.'],
+  ['unknown_field', 'It was not understood.'],
+  ['unknown_action', 'It was not understood.'],
+  ['malformed', 'It was not understood.'],
   // These reasons are not malformed-request errors. Keep their approved
   // wording independent of the source table so rewording fails the test.
-  ['unknown_model', 'it named a session this server is not running — start it again'],
-  ['stale', 'it was signed too long ago — send it again'],
-  ['replayed', 'it had already been carried out once'],
+  ['unknown_model', 'It named a resident this computer is not running. Start it again.'],
+  ['stale', 'It was signed too long ago. Send it again.'],
+  ['replayed', 'It had already been carried out once.'],
 ];
 
-test.each(REASONS)('a refusal for %s says why in a sentence, not in a machine word', (because, sentence) => {
+test.each(REASONS)('a refused command reads "<Command> refused" over "<Command> was refused. <Sentence>" (%s)', (because, sentence) => {
+  const item = toTraceItems(refused({ because }))[0] as Extract<TraceItem, { kind: 'lifecycle' }>;
+  expect(item.label).toBe('Stop refused');
+  expect(item.detail).toBe(`Stop was refused. ${sentence}`);
   const row = refusedRow(refused({ because }));
-  expect(row.querySelector('.lifemark-said')?.textContent).toBe(`Stop — ${sentence}`);
+  expect(previewOf(row)).toBe(sentence);
   expect(row.textContent).not.toContain(because);
 });
 
@@ -1058,26 +1095,21 @@ test.each(REASONS)('a refusal for %s says why in a sentence, not in a machine wo
 test('a command word this build does not know is described, never quoted', () => {
   const row = refusedRow(refused({ command: 'reboot' }));
   expect(row.textContent).not.toContain('reboot');
-  expect(row.querySelector('.lifemark-said')?.textContent).toBe(
-    'A command this build does not know — something it needs was missing',
-  );
+  expect(titleOf(row)).toContain('Refused');
+  expect(previewOf(row)).toBe('A command was refused. It was not understood.');
 });
 
 test('a reason this build does not know is described, never quoted', () => {
   const row = refusedRow(refused({ because: 'cosmic_ray' }));
   expect(row.textContent).not.toContain('cosmic_ray');
-  expect(row.querySelector('.lifemark-said')?.textContent).toBe(
-    'Stop — it was refused for a reason this build does not know',
-  );
+  expect(previewOf(row)).toBe('It was not understood.');
 });
 
 // Treat `Object.prototype` names as unknown words, never lookup results
 // inherited from the prototype chain.
 test('a word that names something on the prototype chain is still just an unknown word', () => {
   const row = refusedRow(refused({ command: 'constructor', because: 'toString' }));
-  expect(row.querySelector('.lifemark-said')?.textContent).toBe(
-    'A command this build does not know — it was refused for a reason this build does not know',
-  );
+  expect(previewOf(row)).toBe('A command was refused. It was not understood.');
 });
 
 // Lifecycle meaning comes from subtype, so a bad time can be omitted.
@@ -1098,32 +1130,28 @@ test('a refusal with an unreadable time is still a refusal', () => {
   expect(item.at).toBeUndefined();
 });
 
-// Render refusal as an event across the conversation, distinct from a
-// participant's message bubble.
-test('a refusal is drawn as a rule across the conversation, not as a bubble', () => {
+// A refusal is something the computer says, distinct from a participant's
+// message bubble.
+test('a refusal is drawn as a record bubble, not as a message', () => {
   const row = refusedRow(refused());
-  expect(row.className).toContain('lifemark');
-  expect(row.querySelector('.lifemark-line .rule')).not.toBeNull();
+  expect(row.classList.contains('record-bubble')).toBe(true);
   expect(row.querySelector('.tbubble')).toBeNull();
   expect(row.getAttribute('data-role')).toBeNull();
 });
 
-test('the refusal row names its subtype, and the rule says REFUSED', () => {
+test('the refusal row names its subtype, and the rule says which command was refused', () => {
   const row = refusedRow(refused());
   expect(row.getAttribute('data-lifecycle')).toBe('refused');
-  expect(row.querySelector('.eyebrow')?.textContent).toContain('REFUSED');
+  expect(titleOf(row)).toBe('Stop refused');
 });
 
 // Refusal establishes neither liveness nor lost contact. Its classes must
 // not claim either lifecycle outcome.
 test('a refusal claims nothing about whether the session is still up', () => {
   const row = refusedRow(refused());
-  expect((row.querySelector('.dot') as HTMLElement).className).toContain('is-hollow');
-  expect(row.className).not.toContain('is-lost');
-  // Even if ended and unchanged currently look alike, preserve their
-  // distinct classes so future stylesheet changes cannot imply termination.
-  expect(row.className).not.toContain('is-ended');
-  expect(row.className).toContain('is-unchanged');
+  // Even if ended and unchanged look alike, keep their distinct tones so a
+  // future stylesheet cannot imply termination.
+  expect(row.getAttribute('data-tone')).toBe('unchanged');
 });
 
 test('the time on a refusal is when it was refused, not when it was written down', () => {
@@ -1248,7 +1276,7 @@ test('an imported row says so where a test or an agent reads it', () => {
 
 test('an imported row says where the words came from, where a person reads it', () => {
   const row = importedRow(importedSaid());
-  expect(row.querySelector('.tlabel')?.textContent).toContain('from the terminal');
+  expect(row.querySelector('.tlabel')?.textContent).toMatch(/ · terminal$/);
 });
 
 test('the clock on an imported row is the transcript’s time, not the import’s', () => {
@@ -1269,6 +1297,11 @@ test('the unanswered message carries its mark on the row', () => {
     }),
   );
   expect(row.querySelector('[data-unanswered]')?.textContent).toContain('Never answered');
+  // A record of the conversation: grey, with no icon and no dismissal.
+  const mark = row.querySelector('[data-unanswered]') as HTMLElement;
+  expect(mark.classList.contains('chat-record')).toBe(true);
+  expect(mark.classList.contains('chat-fail')).toBe(false);
+  expect(mark.querySelector('svg, [data-dismiss]')).toBeNull();
 });
 
 test('an ordinary imported message carries no unanswered mark', () => {
@@ -1380,32 +1413,61 @@ test('an imported Claude record is read exactly as it was', () => {
 
 // Transcript timestamps reconstruct this boundary. It must not be classified
 // as a lifecycle transition observed by the control plane.
-test('the reconstructed boundary is drawn as a rule but is not a lifecycle mark', () => {
+test('the reconstructed boundary is a record bubble but is not a lifecycle mark', () => {
   const row = importedRow({ type: 'imported', subtype: 'keyboard_resume', at: 0 });
-  expect(row.className).toContain('lifemark');
-  expect(row.querySelector('.lifemark-line .rule')).not.toBeNull();
+  expect(row.classList.contains('record-bubble')).toBe(true);
   expect(row.getAttribute('data-imported-boundary')).toBe('keyboard_resume');
   expect(row.getAttribute('data-lifecycle')).toBeNull();
 });
 
-test('the boundary says in words that nothing here saw it happen', () => {
-  const row = importedRow({ type: 'imported', subtype: 'keyboard_resume', at: 0 });
-  expect(row.textContent).toContain('Carried on at a keyboard');
-  expect(row.textContent).toContain('Nothing here saw it happen');
+// The server's closed `cause` word chooses the line. Its prose `reason` stays
+// on the record and in the log, and is never drawn: it names paths and sizes
+// the operator cannot act on.
+const unreadableBoundary = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+  type: 'imported', source: 'terminal', subtype: 'unreadable', at: 0,
+  reason: 'the transcript at /nowhere.jsonl could not be read (No such file or directory)',
+  ...over,
 });
 
-// Report unreadable transcripts with their reason instead of reconstructing
-// missing history or resuming the conversation with an unexplained gap.
-test('a transcript that could not be read reaches the screen as a note, with its reason', () => {
-  const row = importedRow({
-    type: 'imported',
-    subtype: 'unreadable',
-    at: 0,
-    reason: 'the transcript at /nowhere.jsonl could not be read (No such file or directory)',
-  });
-  expect(row.getAttribute('data-imported-boundary')).toBe('unreadable');
-  expect(row.textContent).toContain('could not be read');
-  expect(row.querySelector('[data-imported-reason]')?.textContent).toContain('/nowhere.jsonl');
+test('an unreadable imported boundary says the terminal part was too long, or could not be shown, and never draws its reason', () => {
+  const cases: [Record<string, unknown>, string][] = [
+    [{ cause: 'too_large' }, 'The terminal part is too long to show.'],
+    [{ cause: 'unreadable' }, 'The terminal part could not be shown.'],
+    // A record from an older control plane carries no cause.
+    [{}, 'The terminal part could not be shown.'],
+    // A word from a later server, an empty word, or a value that is not a
+    // word at all reads as the generic line.
+    [{ cause: 'a_later_word' }, 'The terminal part could not be shown.'],
+    [{ cause: '' }, 'The terminal part could not be shown.'],
+    [{ cause: 7 }, 'The terminal part could not be shown.'],
+    [{ cause: 'toString' }, 'The terminal part could not be shown.'],
+  ];
+  for (const [over, line] of cases) {
+    const items = toTraceItems(unreadableBoundary(over));
+    expect(items, JSON.stringify(over)).toEqual([{
+      kind: 'importedBoundary', boundary: 'unreadable', label: 'Picked up', detail: line, at: 0,
+    }]);
+    const row = importedRow(unreadableBoundary(over));
+    expect(row.getAttribute('data-imported-boundary')).toBe('unreadable');
+    expect(row.textContent).toContain(line);
+    expect(row.textContent).not.toContain('/nowhere.jsonl');
+    expect(row.querySelector('[data-imported-reason]')).toBeNull();
+  }
+});
+
+test('a resume from the terminal reads Continued in the terminal, with a count only when lines were lost', () => {
+  expect(toTraceItems({ type: 'imported', source: 'terminal', subtype: 'keyboard_resume', at: 0 }))
+    .toEqual([{ kind: 'importedBoundary', boundary: 'keyboard_resume', label: 'Continued in the terminal', at: 0 }]);
+  expect(toTraceItems({ type: 'imported', subtype: 'keyboard_resume', at: 0, unreadable_lines: 1 })[0])
+    .toEqual({
+      kind: 'importedBoundary', boundary: 'keyboard_resume', label: 'Continued in the terminal',
+      reason: '1 line could not be shown.', at: 0,
+    });
+  expect(toTraceItems({ type: 'imported', subtype: 'keyboard_resume', at: 0, unreadable_lines: 3 })[0])
+    .toMatchObject({ reason: '3 lines could not be shown.' });
+  // A stray prose reason on a resume boundary is not drawn either.
+  expect(toTraceItems({ type: 'imported', subtype: 'keyboard_resume', at: 0, reason: 'whatever' })[0])
+    .not.toHaveProperty('reason');
 });
 
 // These independent lists check dispatch against vocabulary transcribed
@@ -1435,8 +1497,8 @@ test('every record type the wire carries has a reader here, and no reader has no
   expect([...RECORD_TYPES].sort()).toEqual([...RECORD_TYPES_MINTED].sort());
 });
 
-test('a stored native_adapter_refused record draws as one plain line', () => {
-  const note = [{ kind: 'note', text: 'A record was too large to show.' }];
+test('an oversized native record is Too large to show.', () => {
+  const note = [{ kind: 'note', text: 'Too large to show.' }];
   const envelope = {
     type: 'native_adapter_refused',
     reason: 'native envelope or raw record exceeded the fixed byte limit',
@@ -1515,6 +1577,23 @@ const TUNEL_SUBTYPES_MINTED = [
   // Emitted by `bin/harness/codex/session.rs` for native-agent diagnostics.
   'harness_version_unmeasured',
   'harness_events_dropped',
+  // Emitted by `bin/harness/codex/session.rs` (model list, resumed history,
+  // coordinator messages), `bin/harness/codex/approvals.rs` (tool approval
+  // answers), and `bin/harness/claude.rs` (the context poll).
+  'harness_model_list_unreadable',
+  'harness_history_items_unreadable',
+  'coordinator_message_refused',
+  'mcp_call_approval_not_delivered',
+  'context_usage_unreadable',
+  // Mapped by `bin/harness/child_group.rs` from every way a harness's output
+  // can end the resident.
+  'harness_invalid_text',
+  'harness_input_unavailable',
+  'harness_line_too_large',
+  // Written by `bin/harness/codex/approvals.rs` on every expired Codex
+  // approval. They are bookkeeping and draw no row.
+  'expiry_decline_delivered_to_codex',
+  'expiry_correction_sent',
   // Emitted by `resident_ops.rs` and rendered in the parent conversation
   // as a compact link to the child.
   'spawn_outcome',
@@ -1571,20 +1650,20 @@ const shimRecord = (subtype: string): Record<string, unknown> =>
  *  changing or removing its wording fails these tests. */
 const SHIM_WORDS: Record<string, { label: string; detail: string }> = {
   spool_overflow: {
-    label: 'RECORDS LOST',
-    detail: 'Some messages were lost on the way.',
+    label: 'Records lost',
+    detail: 'Some messages were lost.',
   },
   unknown_control_request: {
-    label: 'NOT UNDERSTOOD',
-    detail: 'The harness asked for something tunel can’t answer.',
+    label: 'Not understood',
+    detail: 'Request not understood.',
   },
   harness_failed: {
-    label: 'DID NOT START',
+    label: 'Did not start',
     detail: 'Couldn’t start. Try again.',
   },
   no_approval_channel: {
-    label: 'CANNOT ASK YOU',
-    detail: 'It can’t ask you, so it will refuse instead.',
+    label: 'Cannot ask you',
+    detail: 'Questions are off. Tools that need approval are refused.',
   },
 };
 
@@ -1608,17 +1687,17 @@ const failureRow = (body: Record<string, unknown>, ts = 0): HTMLElement =>
 // Do not classify shim failures as lifecycle transitions: a spool report
 // does not establish any change in resident state.
 test.each(SHIM_RECORDS.map((r) => [r.subtype, r] as const))(
-  'a %s record is drawn as a rule, and does not claim to be a lifecycle mark',
+  'a %s record is a record bubble, and does not claim to be a lifecycle mark',
   (subtype, record) => {
     const row = failureRow(record);
-    expect(row.className).toContain('lifemark');
-    expect(row.querySelector('.lifemark-line .rule')).not.toBeNull();
+    expect(row.classList.contains('record-bubble')).toBe(true);
     expect(row.querySelector('.tbubble')).toBeNull();
     expect(row.getAttribute('data-failure')).toBe(subtype);
     expect(row.getAttribute('data-lifecycle')).toBeNull();
     expect(row.getAttribute('data-line')).toBe('');
-    expect(row.textContent).toContain(SHIM_WORDS[subtype as string]!.label);
-    expect(row.textContent).toContain(SHIM_WORDS[subtype as string]!.detail);
+    const words = SHIM_WORDS[subtype as string]!;
+    expect(titleOf(row)).toBe(words.label);
+    expect(previewOf(row)).toBe(recordPreview(words.label, words.detail));
   },
 );
 
@@ -1627,18 +1706,27 @@ test.each(SHIM_RECORDS.map((r) => [r.subtype, r] as const))(
 // refusals would provide no reason the operator can act on.
 test('a resident that can never ask says exactly that', () => {
   const row = failureRow(shimRecord('no_approval_channel'));
-  expect(row.textContent).toContain('CANNOT ASK YOU');
+  expect(row.textContent).toContain('Cannot ask you');
   expect(row.textContent).toContain(
-    'It can’t ask you, so it will refuse instead.',
+    'Questions are off. Tools that need approval are refused.',
   );
 });
 
+/** The record's own detail behind a failure's disclosure, after its lead and
+ *  the blank line. */
+function failureReasonOf(row: Element): string | undefined {
+  const text = row.querySelector('[data-unfold-text]')?.textContent;
+  return text?.slice(text.indexOf('\n\n') + 2);
+}
+
 test('a start that never finished and an unreadable line read in the approved words', () => {
   const hello = failureRow({ type: 'tunel', subtype: 'harness_handshake_timeout', detail: 'no initialize answer' });
-  expect(hello.querySelector('.lifemark-said')?.textContent).toBe('Didn’t start. Try again.');
+  expect(titleOf(hello)).toBe('Did not start');
+  // "Didn’t start." restates the title, so only what to do remains.
+  expect(previewOf(hello)).toBe('Try again.');
   const line = failureRow({ type: 'tunel', subtype: 'harness_line_unreadable', raw: '{not json' });
-  expect(line.querySelector('.lifemark-said')?.textContent).toBe('Unreadable message (raw text below)');
-  expect(line.querySelector('[data-failure-reason]')?.textContent).toBe('{not json');
+  expect(previewOf(line)).toBe('A message could not be read.');
+  expect(failureReasonOf(line)).toBe('{not json');
 });
 
 // Keep per-occurrence diagnostic detail beneath the fixed explanation:
@@ -1646,17 +1734,17 @@ test('a start that never finished and an unreadable line read in the approved wo
 // sentence alone cannot distinguish.
 test('the reason the record carries reaches the screen with it', () => {
   const failed = failureRow(shimRecord('harness_failed'));
-  expect(failed.querySelector('[data-failure-reason]')?.textContent).toBe(
+  expect(failureReasonOf(failed)).toBe(
     'No such file or directory (os error 2)',
   );
 
   const unknown = failureRow(shimRecord('unknown_control_request'));
-  expect(unknown.querySelector('[data-failure-reason]')?.textContent).toContain(
+  expect(failureReasonOf(unknown)).toContain(
     'does not understand',
   );
 
   const noChannel = failureRow(shimRecord('no_approval_channel'));
-  expect(noChannel.querySelector('[data-failure-reason]')?.textContent).toContain(
+  expect(failureReasonOf(noChannel)).toContain(
     '--permission-prompt-tool',
   );
 });
@@ -1677,11 +1765,11 @@ test('an answer with no question to file it under is drawn rather than swallowed
       + "another question's id",
   });
   expect(row.getAttribute('data-failure')).toBe('approval_answer_not_addressable');
-  expect(row.textContent).toContain('PART OF WHAT YOU SENT DID NOT ARRIVE');
+  expect(row.textContent).toContain('Part not delivered');
   expect(row.textContent).toContain(
     'One of your answers had nowhere to go.',
   );
-  expect(row.querySelector('[data-failure-reason]')?.textContent)
+  expect(failureReasonOf(row))
     .toContain('keys answers by question id');
 });
 
@@ -1696,9 +1784,9 @@ test('an answer the Codex shim could not write back is drawn as one that did not
     error: 'broken pipe',
   });
   expect(row.getAttribute('data-failure')).toBe('approval_answer_not_delivered');
-  expect(row.textContent).toContain('YOUR ANSWER DID NOT ARRIVE');
+  expect(row.textContent).toContain('Answer not delivered');
   expect(row.textContent).toContain('Your choice didn’t reach the question.');
-  expect(row.querySelector('[data-failure-reason]')?.textContent).toBe('broken pipe');
+  expect(failureReasonOf(row)).toBe('broken pipe');
 });
 
 // Preserve `dropped_records`, `dropped_bytes` and `spool_max_bytes` beneath
@@ -1706,16 +1794,14 @@ test('an answer the Codex shim could not write back is drawn as one that did not
 // prose must not remove those counts.
 test('the spool says how much was lost, in the numbers only it carries', () => {
   const row = failureRow(shimRecord('spool_overflow'));
-  expect(row.textContent).toContain('RECORDS LOST');
-  expect(row.textContent).toContain(
-    'Some messages were lost on the way.',
-  );
-  expect(row.querySelector('[data-failure-reason]')?.textContent).toBe(
-    '12 records and 4096 bytes lost; at most 1024 bytes can wait',
+  expect(row.textContent).toContain('Records lost');
+  expect(row.textContent).toContain('Some messages were lost.');
+  expect(failureReasonOf(row)).toBe(
+    '12 records and 4096 bytes lost. At most 1024 bytes can wait.',
   );
 });
 
-// The spool can report its first dropped record or byte. Test singular forms.
+// The spool can report its first dropped record or byte.
 test('the spool counts one record and one byte in the singular', () => {
   const row = failureRow({
     type: 'tunel',
@@ -1724,9 +1810,22 @@ test('the spool counts one record and one byte in the singular', () => {
     dropped_bytes: 1,
     spool_max_bytes: 1024,
   });
-  expect(row.querySelector('[data-failure-reason]')?.textContent).toBe(
-    '1 record and 1 byte lost; at most 1024 bytes can wait',
+  expect(failureReasonOf(row)).toBe(
+    '1 record and 1 byte lost. At most 1024 bytes can wait.',
   );
+});
+
+// Mutation: print `bytes` unconditionally for the capacity; one byte of
+// capacity reads in the plural.
+test('the spool capacity of one byte is singular', () => {
+  const row = failureRow({
+    type: 'tunel', subtype: 'spool_overflow', dropped_records: 2, dropped_bytes: 2, spool_max_bytes: 1,
+  });
+  const one = failureReasonOf(row);
+  const many = failureReasonOf(failureRow({
+    type: 'tunel', subtype: 'spool_overflow', dropped_records: 2, dropped_bytes: 2, spool_max_bytes: 9,
+  }));
+  expect(one).toBe(many!.replace('At most 9 bytes', 'At most 1 byte'));
 });
 
 // Missing or nonnumeric spool counts cannot quantify the loss. Preserve
@@ -1740,8 +1839,8 @@ test('a spool record without its counts says what happened and claims no figures
     { dropped_records: 12, dropped_bytes: 4096, spool_max_bytes: null },
   ]) {
     const row = failureRow({ type: 'tunel', subtype: 'spool_overflow', ...over });
-    expect(row.textContent).toContain('RECORDS LOST');
-    expect(row.querySelector('[data-failure-reason]'), JSON.stringify(over)).toBeNull();
+    expect(row.textContent).toContain('Records lost');
+    expect(row.querySelector('[data-unfold]'), JSON.stringify(over)).toBeNull();
   }
 });
 
@@ -1749,16 +1848,16 @@ test('a spool record without its counts says what happened and claims no figures
 // diagnostics must not prevent the operator receiving the failure notice.
 test('a shim record stripped of everything but its subtype still says what happened', () => {
   const row = failureRow({ type: 'tunel', subtype: 'harness_failed' });
-  expect(row.textContent).toContain('DID NOT START');
+  expect(row.textContent).toContain('Did not start');
   expect(row.textContent).toContain('Couldn’t start. Try again.');
-  expect(row.querySelector('[data-failure-reason]')).toBeNull();
+  expect(row.querySelector('[data-unfold]')).toBeNull();
 });
 
 // Ignore a malformed optional reason without discarding the failure notice.
 test('a shim record whose reason is not a string still says what happened', () => {
   const row = failureRow({ type: 'tunel', subtype: 'harness_failed', error: { code: 2 } });
-  expect(row.textContent).toContain('DID NOT START');
-  expect(row.querySelector('[data-failure-reason]')).toBeNull();
+  expect(row.textContent).toContain('Did not start');
+  expect(row.querySelector('[data-unfold]')).toBeNull();
 });
 
 // Shim records have no timestamp of their own. Use the frame timestamp.
@@ -1821,18 +1920,15 @@ const keyboardResume = (over: Record<string, unknown> = {}): Record<string, unkn
 test('a transcript only partly read says how much of it could not be read', () => {
   const row = importedRow(keyboardResume({ unreadable_lines: 7 }));
   expect(row.getAttribute('data-imported-boundary')).toBe('keyboard_resume');
-  expect(row.querySelector('[data-imported-reason]')?.textContent).toBe(
-    '7 lines could not be read',
-  );
+  expect(row.hasAttribute('data-imported-reason')).toBe(true);
+  expect(previewOf(row)).toBe('7 lines could not be shown.');
 });
 
 // A single truncated transcript write can leave one unreadable line. Test
 // the singular form as well as multiple lines.
 test('a transcript missing a single line counts it in the singular', () => {
   const row = importedRow(keyboardResume({ unreadable_lines: 1 }));
-  expect(row.querySelector('[data-imported-reason]')?.textContent).toBe(
-    '1 line could not be read',
-  );
+  expect(previewOf(row)).toBe('1 line could not be shown.');
 });
 
 // The server omits zero unreadable lines. Do not invent a count for absent,
@@ -1844,8 +1940,8 @@ test('a transcript read whole claims nothing about lines it could not read', () 
   expect(zero.querySelector('[data-imported-reason]')).toBeNull();
   const nonsense = importedRow(keyboardResume({ unreadable_lines: 'lots' }));
   expect(nonsense.querySelector('[data-imported-reason]')).toBeNull();
-  expect(whole.textContent).toContain('Carried on at a keyboard');
-  expect(nonsense.textContent).toContain('Carried on at a keyboard');
+  expect(whole.textContent).toContain('Continued in the terminal');
+  expect(nonsense.textContent).toContain('Continued in the terminal');
 });
 
 // Preserve `resolved_record`'s `suggestion_applied` so the phone can explain
@@ -1894,6 +1990,45 @@ test('draws a Codex message as a message', () => {
     .toEqual([{ kind: 'text', role: 'assistant', text: 'done' }]);
 });
 
+// Codex 0.172 marks an answer moderation withheld with
+// `moderation.display.mode`. Only `hide` and `block` withhold it; the words
+// in `text` must not reach the phone at all.
+const DISPLAY = {
+  hide: { version: 1, mode: 'hide', replacement: { kind: 'wellbeingPromptHelpline' } },
+  block: { version: 1, mode: 'block', reason: { kind: 'protection', protectionType: 'p' } },
+} as const;
+const moderatedMessage = (moderation: unknown) =>
+  ({ type: 'agentMessage', id: 'i1', text: 'SECRET', moderation });
+
+for (const mode of ['hide', 'block'] as const) {
+  test(`a Codex answer moderation marked ${mode} is withheld, live, from history and imported`, () => {
+    const item = moderatedMessage({ moderated: true, display: DISPLAY[mode] });
+    const live = toTraceItems({ item }, 'codex');
+    expect(live).toEqual([{ kind: 'moderatedAnswer', mode }]);
+    expect(JSON.stringify(live)).not.toContain('SECRET');
+
+    const history = toTraceItems({ event_id: 'receipt-1', raw: { method: 'native/history', params: {
+      threadId: 'child', turnId: 'turn', item,
+    } } }, 'codex');
+    expect(history).toEqual([{ kind: 'moderatedAnswer', mode }]);
+
+    const imported = wrapperOf(importedItem(item));
+    expect(imported.item).toEqual({ kind: 'moderatedAnswer', mode });
+    expect(JSON.stringify(imported)).not.toContain('SECRET');
+  });
+}
+
+test('a Codex answer moderation did not withhold stays a message', () => {
+  for (const moderation of [
+    null,
+    { moderated: true, display: { version: 1, mode: 'show', trustedContacts: {} } },
+    { moderated: true, display: null },
+  ]) {
+    expect(toTraceItems({ item: moderatedMessage(moderation) }, 'codex'), JSON.stringify(moderation))
+      .toEqual([{ kind: 'text', role: 'assistant', text: 'SECRET' }]);
+  }
+});
+
 test('draws a Codex command as a tool call naming what it ran', () => {
   const [item] = toTraceItems({ item: { type: 'commandExecution', id: 'i2',
     command: 'cargo test', cwd: '/srv/p', status: 'completed', exitCode: 0 } }, 'codex');
@@ -1926,7 +2061,7 @@ test('a record shape this build has never seen becomes a visible raw line', () =
 test('a Codex reasoning summary reads as a note and not as something said', () => {
   expect(toTraceItems({ item: { type: 'reasoning', id: 'i4',
     summary: ['weighing two options'], content: [] } }, 'codex'))
-    .toEqual([{ kind: 'note', text: 'weighing two options' }]);
+    .toEqual([{ kind: 'note', text: 'weighing two options', title: 'thinking', quoted: true }]);
 });
 
 test("leaves a Claude record read exactly as it did before", () => {
@@ -1968,12 +2103,12 @@ test('a withdrawal reads as the harness taking the question back', () => {
     0, CTX,
   );
   expect(row.getAttribute('data-approval-outcome')).toBe('withdrawn');
-  expect(row.textContent).toContain('withdrew');
+  expect(row.textContent).toContain('Withdrawn.');
   expect(row.textContent).not.toContain('expired');
 });
 
 test('the session-scope offer says what it actually does', () => {
-  expect(suggestionLabel('acceptForSession')).toContain('this session');
+  expect(suggestionLabel('acceptForSession')).toContain('until it restarts');
 });
 
 // Type coverage cannot prevent empty display strings. Render every parsed
@@ -1995,7 +2130,7 @@ test('every outcome the app names is parsed and drawn with words', () => {
 // rebuild and incremental tail insertion must pass the harness to the mapper.
 const noop = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(),
+  onSetNotify: vi.fn(),
   onOpenBrowser: vi.fn(), onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(),
   onResume: vi.fn(), onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(),
   onApproval: vi.fn(), onDraftChanged: vi.fn(),
@@ -2007,7 +2142,7 @@ const codexFrame = (seq: number, body: unknown): Frame => ({
 });
 
 const sessionOf = (over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null,
+  mode: 'running', stateWord: 'running', frames: [], stop: null,
   resume: null, chat: null, ...over,
 });
 
@@ -2132,7 +2267,7 @@ test('a native/delegation-detail receipt is an activity row with no navigation',
   expect(row.textContent).toContain('child-only words: prompt');
   expect(row.textContent).toContain('child-only words: result');
   expect(row.querySelector('details')?.open).toBe(false);
-  expect(row.querySelector('pre')?.textContent).toContain('state answer');
+  expect(row.querySelector('[data-unfold-text]')?.textContent).toContain('state answer');
 });
 
 test('routed child lifecycle notifications are folded away and an item receipt draws its item', () => {
@@ -2162,6 +2297,13 @@ test('the parent native_delegation link reads the lifecycle status the control p
 });
 
 
+// A sub-agent's notice the app does not show: its method and the record go
+// behind the disclosure, under a label that names no method.
+const notice = (method: string, body: unknown) => ({
+  kind: 'raw', label: 'Sub-agent notice', lead: 'A sub-agent sent a notice this app does not show.',
+  detail: `method: ${method}\n${JSON.stringify(body, null, 2)}`, text: JSON.stringify(body),
+});
+
 test('only recognised bookkeeping notifications fold away; evidence keeps a compact labelled disclosure', () => {
   // Match installed app-server v2 notification schemas.
   for (const [method, params] of [
@@ -2175,22 +2317,24 @@ test('only recognised bookkeeping notifications fold away; evidence keeps a comp
     expect(toTraceItems(receipt(method, params as Record<string, unknown>), 'codex'), method).toEqual([]);
   }
   const delta = receipt('item/agentMessage/delta', { threadId: 'child', turnId: 't', itemId: 'i', delta: 'partial words' });
-  expect(toTraceItems(delta, 'codex')).toEqual([{
-    kind: 'raw', label: 'Child notification · item/agentMessage/delta', text: JSON.stringify(delta),
-  }]);
+  expect(toTraceItems(delta, 'codex')).toEqual([notice('item/agentMessage/delta', delta)]);
   const output = receipt('item/commandExecution/outputDelta', { threadId: 'child', turnId: 't', itemId: 'c', delta: 'ls output' });
-  expect(toTraceItems(output, 'codex')[0]).toMatchObject({ kind: 'raw', label: 'Child notification · item/commandExecution/outputDelta' });
+  expect(toTraceItems(output, 'codex')[0]).toEqual(notice('item/commandExecution/outputDelta', output));
   const error = receipt('error', {
     error: { message: 'rate limited', codexErrorInfo: null, additionalDetails: null }, willRetry: true, threadId: 'child', turnId: 't',
   });
-  expect(toTraceItems(error, 'codex')).toEqual([{ kind: 'raw', label: 'Child error · rate limited', text: JSON.stringify(error) }]);
+  expect(toTraceItems(error, 'codex')).toEqual([{
+    kind: 'raw', label: 'Sub-agent error', lead: 'A sub-agent reported an error.',
+    detail: JSON.stringify(error, null, 2), text: JSON.stringify(error),
+  }]);
   const future = receipt('thread/realtime/started', { threadId: 'child' });
-  expect(toTraceItems(future, 'codex')[0]).toMatchObject({ kind: 'raw', label: 'Child notification · thread/realtime/started' });
+  expect(toTraceItems(future, 'codex')[0]).toEqual(notice('thread/realtime/started', future));
   const row = traceRow(toTraceItems(delta, 'codex')[0]!, 1, CTX);
   expect(row.getAttribute('data-raw')).toBe('');
   expect((row as HTMLDetailsElement).open).toBe(false);
-  expect(row.querySelector('summary')?.textContent).toContain('item/agentMessage/delta');
-  expect(row.querySelector('pre')?.textContent).toContain('partial words');
+  expect(row.querySelector('summary')?.textContent).toBe('Sub-agent notice');
+  expect(row.querySelector('.unfold-text')?.textContent).toContain('method: item/agentMessage/delta');
+  expect(row.querySelector('.unfold-text')?.textContent).toContain('partial words');
 });
 
 test.each([
@@ -2210,12 +2354,13 @@ test.each([
 ] as const)('child %s keeps all installed-schema evidence in a closed labelled disclosure', (method, params) => {
   const body = receipt(method, params);
   const items = toTraceItems(body, 'codex');
-  expect(items).toEqual([{ kind: 'raw', label: `Child notification · ${method}`, text: JSON.stringify(body) }]);
+  expect(items).toEqual([notice(method, body)]);
   const row = traceRow(items[0]!, 1, CTX);
   expect(row.tagName).toBe('DETAILS');
   expect((row as HTMLDetailsElement).open).toBe(false);
-  expect(row.querySelector('summary')?.textContent).toBe(`Child notification · ${method}`);
-  expect(row.querySelector('pre')?.textContent).toBe(JSON.stringify(body));
+  expect(row.querySelector('summary')?.textContent).toBe('Sub-agent notice');
+  expect(row.querySelector('.unfold-text')?.textContent).toContain(`method: ${method}`);
+  expect(row.querySelector('.unfold-text')?.textContent).toContain(JSON.stringify(body, null, 2));
 });
 
 test.each([
@@ -2231,9 +2376,7 @@ test.each([
   ['completed turn with malformed timing', { ...completedChildTurn, durationMs: 'child-only timing detail' }],
 ] as const)('%s remains inspectable instead of disappearing', (_name, turn) => {
   const body = receipt('turn/completed', { threadId: 'child', turn });
-  expect(toTraceItems(body, 'codex')).toEqual([{
-    kind: 'raw', label: 'Child notification · turn/completed', text: JSON.stringify(body),
-  }]);
+  expect(toTraceItems(body, 'codex')).toEqual([notice('turn/completed', body)]);
 });
 
 test.each([
@@ -2244,9 +2387,7 @@ test.each([
   ['ready', null, 'reauthenticationRequired'],
 ] as const)('MCP startup %s with error %s and reason %s remains inspectable', (status, error, failureReason) => {
   const body = receipt('mcpServer/startupStatus/updated', { threadId: 'child', name: 'tunel', status, error, failureReason });
-  expect(toTraceItems(body, 'codex')).toEqual([{
-    kind: 'raw', label: 'Child notification · mcpServer/startupStatus/updated', text: JSON.stringify(body),
-  }]);
+  expect(toTraceItems(body, 'codex')).toEqual([notice('mcpServer/startupStatus/updated', body)]);
 });
 
 test('only positive empty success or startup bookkeeping is suppressed, never extra or missing evidence', () => {
@@ -2278,11 +2419,11 @@ test.each([
 ] as const)('child lifecycle %s remains in a closed disclosure', (_name, method, params) => {
   const body = receipt(method, params);
   const items = toTraceItems(body, 'codex');
-  expect(items).toEqual([{ kind: 'raw', label: `Child notification · ${method}`, text: JSON.stringify(body) }]);
+  expect(items).toEqual([notice(method, body)]);
   const row = traceRow(items[0]!, 1, CTX) as HTMLDetailsElement;
   expect(row.tagName).toBe('DETAILS');
   expect(row.open).toBe(false);
-  expect(row.querySelector('pre')?.textContent).toBe(JSON.stringify(body));
+  expect(row.querySelector('.unfold-text')?.textContent).toContain(JSON.stringify(body, null, 2));
 });
 
 test('canonical empty child lifecycle shells remain folded', () => {
@@ -2362,7 +2503,7 @@ test('a Claude child\'s task is its first message, and its ending a note', () =>
     description: 'seq-a', prompt: 'Reply with exactly: child seq-a done' }))
     .toEqual([{ kind: 'text', role: 'user', text: 'Reply with exactly: child seq-a done', author: 'Task from parent' }]);
   expect(toTraceItems({ type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'failed',
-    summary: 'Agent terminated early' })).toEqual([{ kind: 'note', text: 'Sub-agent failed' }]);
+    summary: 'Agent terminated early' })).toEqual([{ kind: 'note', text: 'Sub-agent failed.' }]);
 });
 
 // Claude uses `task_notification` for shell tasks as well as sub-agents.
@@ -2373,14 +2514,14 @@ test('a Claude child\'s task is its first message, and its ending a note', () =>
 test('a shell task\'s ending is a background task, not a sub-agent', () => {
   expect(toTraceItems({ type: 'system', subtype: 'task_notification', task_id: 'bnb1sg3cl',
     tool_use_id: 'toolu_01', status: 'completed', summary: 'Find recently active ledgers and directories' }))
-    .toEqual([{ kind: 'note', text: 'Background task completed' }]);
+    .toEqual([{ kind: 'note', text: 'Background task finished.' }]);
   expect(toTraceItems({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'stopped' }))
-    .toEqual([{ kind: 'note', text: 'Background task stopped' }]);
+    .toEqual([{ kind: 'note', text: 'Background task stopped.' }]);
   // Recognise a sub-agent from either its task id or usage evidence.
   expect(toTraceItems({ type: 'system', subtype: 'task_notification', task_id: 'adb68b1efb4cfacfb',
-    status: 'completed', usage: { total_tokens: 1 } })).toEqual([{ kind: 'note', text: 'Sub-agent completed' }]);
+    status: 'completed', usage: { total_tokens: 1 } })).toEqual([{ kind: 'note', text: 'Sub-agent finished.' }]);
   expect(toTraceItems({ type: 'system', subtype: 'task_notification', task_id: 'zz', status: 'completed',
-    usage: { total_tokens: 1 } })).toEqual([{ kind: 'note', text: 'Sub-agent completed' }]);
+    usage: { total_tokens: 1 } })).toEqual([{ kind: 'note', text: 'Sub-agent finished.' }]);
 });
 
 test('sub-agent bookkeeping draws nothing rather than raw JSON', () => {
@@ -2420,7 +2561,7 @@ test('Codex start-up and moderation bookkeeping draws nothing, a warning a note,
   expect(toTraceItems({ method: 'mcpServer/startupStatus/updated', params: { threadId: 't', name: 'x', status: 'ready', error: null } }, 'codex')).toEqual([]);
   expect(toTraceItems({ method: 'mcpServer/startupStatus/updated', params: { threadId: 't', name: 'x', status: 'failed', error: 'boom' } }, 'codex')[0]?.kind).toBe('raw');
   expect(toTraceItems({ method: 'warning', params: { threadId: 't', message: 'Your config file has an unknown key' } }, 'codex'))
-    .toEqual([{ kind: 'note', text: 'Your config file has an unknown key' }]);
+    .toEqual([{ kind: 'note', text: 'Your config file has an unknown key', quoted: true }]);
 });
 
 // Display trust warnings and deprecations as a quiet grey line.
@@ -2433,13 +2574,13 @@ test('a Codex configWarning or deprecationNotice is one grey note; one without a
     details: null,
   };
   expect(toTraceItems({ method: 'configWarning', params: measured }, 'codex'))
-    .toEqual([{ kind: 'note', text: measured.summary }]);
+    .toEqual([{ kind: 'note', text: measured.summary, quoted: true }]);
   // Match the fake Codex warning emitted on initialize in the walkthrough.
   const fake = { summary: 'Project-local config, hooks, and exec policies are disabled until the project is trusted.', details: null };
   expect(toTraceItems({ method: 'configWarning', params: fake }, 'codex'))
-    .toEqual([{ kind: 'note', text: fake.summary }]);
+    .toEqual([{ kind: 'note', text: fake.summary, quoted: true }]);
   expect(toTraceItems({ method: 'deprecationNotice', params: { summary: 'Flag --x is deprecated', details: 'use --y' } }, 'codex'))
-    .toEqual([{ kind: 'note', text: 'Flag --x is deprecated' }]);
+    .toEqual([{ kind: 'note', text: 'Flag --x is deprecated', quoted: true }]);
   for (const method of ['configWarning', 'deprecationNotice']) {
     expect(toTraceItems({ method, params: { details: null } }, 'codex')[0]?.kind).toBe('raw');
     expect(toTraceItems({ method, params: { summary: 7 } }, 'codex')[0]?.kind).toBe('raw');
@@ -2463,7 +2604,6 @@ test('the Codex unfinished-features warning draws nothing, on the owner or in a 
   expect(toTraceItems({
     event_id: 'e1', raw: { method: 'warning', params: { threadId: 'child', message: UNSTABLE_FEATURES } },
   }, 'codex')).toEqual([]);
-  // Keep other child warnings visible.
   expect(toTraceItems({
     event_id: 'e2', raw: { method: 'warning', params: { threadId: 'child', message: 'something else' } },
   }, 'codex')).toHaveLength(1);
@@ -2507,19 +2647,18 @@ function measured(shape: string): Record<string, unknown> {
 
 // Owner-thread startup uses the harness timestamp, not frame time, and
 // renders as a boundary distinct from conversation messages.
-test('an owner thread/started draws a "Session started" boundary at its own time', () => {
+test('an owner thread/started draws a "Started" bubble at its own time', () => {
   const body = measured('codex thread/started');
   const items = toTraceItems(body, 'codex');
   expect(items).toEqual([{ kind: 'sessionStarted', at: 1792512410 * 1000 }]);
   const row = traceRow(items[0]!, 5, CTX);
-  expect(row.className).toContain('lifemark');
-  expect(row.querySelector('.lifemark-line .rule')).not.toBeNull();
+  expect(row.classList.contains('record-bubble')).toBe(true);
   expect(row.querySelector('.tbubble')).toBeNull();
   expect(row.querySelector('[data-raw]')).toBeNull();
   // This harness event is not a control-plane lifecycle transition.
   expect(row.getAttribute('data-lifecycle')).toBeNull();
-  expect(row.querySelector('.eyebrow')?.textContent)
-    .toBe(`Session started · ${clockTime(1792512410 * 1000)}`);
+  expect(titleOf(row)).toBe(STARTED_TITLE);
+  expect(previewOf(row)).toBe(clockTime(1792512410 * 1000));
 });
 
 test('an owner thread/started without a usable createdAt falls back to the frame time', () => {
@@ -2529,8 +2668,7 @@ test('an owner thread/started without a usable createdAt falls back to the frame
   const items = toTraceItems({ ...body, params: { thread } }, 'codex');
   expect(items).toEqual([{ kind: 'sessionStarted' }]);
   const at = Date.UTC(2026, 9, 20, 7, 41);
-  expect(traceRow(items[0]!, at, CTX).querySelector('.eyebrow')?.textContent)
-    .toBe(`Session started · ${clockTime(at)}`);
+  expect(previewOf(traceRow(items[0]!, at, CTX))).toBe(clockTime(at));
   expect(toTraceItems({ ...body, params: { thread: { ...thread, createdAt: 'soon' } } }, 'codex'))
     .toEqual([{ kind: 'sessionStarted' }]);
 });
@@ -2545,7 +2683,7 @@ test('a child thread/started is not drawn as the session starting', () => {
   expect(plain[0]!.kind).toBe('raw');
   const receipt = toTraceItems({ event_id: 'e1', raw: { method: 'thread/started', params: { thread } } }, 'codex');
   expect(receipt).toHaveLength(1);
-  expect(receipt[0]).toMatchObject({ kind: 'raw', label: 'Child notification · thread/started' });
+  expect(receipt[0]).toMatchObject({ kind: 'raw', label: 'Sub-agent notice' });
 });
 
 // Thread setting updates follow turns that change settings. Display only
@@ -2564,7 +2702,8 @@ test('a thread/settings/updated draws one note naming the model and the effort',
   const neither = { ...body, params: { ...params, threadSettings: { ...params.threadSettings, model: null, effort: null } } };
   expect(toTraceItems(neither, 'codex')).toEqual([]);
   const row = traceRow(toTraceItems(body, 'codex')[0]!, 0, CTX);
-  expect(row.className).toContain('is-note');
+  expect(titleOf(row)).toBe(RECORD_TITLE);
+  expect(previewOf(row)).toBe('Model: gpt-6-luna · effort low');
   expect(row.querySelector('[data-raw]')).toBeNull();
 });
 
@@ -2596,6 +2735,15 @@ test.each(BOOKKEEPING)('%s with one unexpected param key is still drawn raw', (s
   expect(items[0]!.kind).toBe('raw');
 });
 
+// Codex 0.172.0 adds a reason to account/updated.
+test('an account/updated with a reason draws nothing, and with another unexpected key is drawn raw', () => {
+  const params = { authMode: 'chatgpt', planType: 'prolite', reason: 'workspaceRoutingReady' };
+  expect(toTraceItems({ method: 'account/updated', params }, 'codex')).toEqual([]);
+  const items = toTraceItems({ method: 'account/updated', params: { ...params, surprise: 1 } }, 'codex');
+  expect(items.length).toBe(1);
+  expect(items[0]!.kind).toBe('raw');
+});
+
 // In the 20 October 2026 captures, no child emitted this notification.
 // The fixture replaces an owner record's thread id with a child id. This
 // checks parsing on the child path, not observed child emission.
@@ -2616,13 +2764,19 @@ test.each(['claude rate_limit_event allowed', 'claude rate_limit_event allowed_w
   });
 
 // No rejected event was captured on 20 October 2026. Edit only the captured
-// allowed event's status to test this branch.
-test('a rate_limit_event whose status is rejected is drawn raw', () => {
+// allowed event's status to test this branch. A rejection names its reset
+// time and is the usage limit; one that does not stays raw.
+// Mutation: drop the `resetsAt` check from the usage limit's reader. The
+// second expectation becomes a usage limit with no time and fails.
+test('a rejected rate_limit_event is the usage limit, and one with no reset time is drawn raw', () => {
   const body = measured('claude rate_limit_event allowed');
   const info = { ...(body.rate_limit_info as object), status: 'rejected' };
   const items = toTraceItems({ ...body, rate_limit_info: info });
-  expect(items.length).toBe(1);
-  expect(items[0]!.kind).toBe('raw');
+  expect(items).toEqual([{ kind: 'usageLimit', resetsAt: 1792429200 * 1000, record: { ...body, rate_limit_info: info } }]);
+  const { resetsAt: _gone, ...noReset } = info as Record<string, unknown>;
+  const bare = toTraceItems({ ...body, rate_limit_info: noReset });
+  expect(bare.length).toBe(1);
+  expect(bare[0]!.kind).toBe('raw');
 });
 
 // Content-free thinking signals appeared as unrecognised messages. Replace them
@@ -2662,7 +2816,7 @@ test.each([
 
 test('a Codex reasoning item with summary words is still a note', () => {
   expect(toTraceItems(measured('codex reasoning with summary text'), 'codex')).toEqual([{
-    kind: 'note', text: '**Listing the files**\n\nI will run `ls -1` once and tabulate what it prints.',
+    kind: 'note', text: '**Listing the files**\n\nI will run `ls -1` once and tabulate what it prints.', title: 'thinking', quoted: true,
   }]);
 });
 
@@ -2670,7 +2824,9 @@ test('a thinking signal reaching traceRow directly draws the raw row it drew bef
   const body = measured('codex reasoning item/completed');
   const row = traceRow(toTraceItems(body, 'codex')[0]!, 1, CTX);
   expect(row.hasAttribute('data-raw')).toBe(true);
-  expect(row.querySelector('pre')?.textContent).toBe(JSON.stringify(body));
+  expect(row.querySelector('summary')?.textContent).toBe('Unknown record');
+  expect(row.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`This record has no wording in this app.\n\n${JSON.stringify(body, null, 2)}`);
 });
 
 // Replies commonly contain Markdown, but plain rendering made their tables difficult
@@ -2713,4 +2869,265 @@ test('the measured Codex table reply draws a table', () => {
   const items = toTraceItems(measured('codex agentMessage table'), 'codex');
   const row = traceRow(items[0]!, 1, CTX);
   expect(row.querySelectorAll('.tbubble table tr')).toHaveLength(4);
+});
+
+// Every failure subtype the shim writes and the app draws: its label, the line
+// under it, the record field kept for the disclosure, and the lead sentence
+// that opens that disclosure. The words are written out here, apart from the
+// source table, so a rewording on either side fails.
+const FAILURE_WORDS: [subtype: string, field: string | null, label: string, line: string, lead: string][] = [
+  ['harness_handshake_timeout', 'detail', 'Did not start', 'Didn’t start. Try again.',
+    'The harness did not answer its startup handshake.'],
+  ['harness_thread_unusable', 'detail', 'No resident', 'No resident to work in. Restart the resident.',
+    'The harness started without a usable thread.'],
+  ['harness_request_timed_out', 'detail', 'No answer', 'No answer. Try again.',
+    'The harness did not answer a request.'],
+  ['harness_request_failed', 'error', 'Request refused', 'Request refused.',
+    'The harness refused a request with this error.'],
+  ['harness_request_not_sent', 'error', 'Not sent', 'Couldn’t reach the harness.',
+    'A request could not be written to the harness.'],
+  ['harness_reply_unmatched', 'id', 'Unexpected answer', 'Unexpected answer.',
+    'The harness answered a request that was no longer waiting.'],
+  ['harness_history_unreadable', null, 'Picked up', 'The terminal part could not be shown.', ''],
+  ['harness_line_unreadable', 'raw', 'Unreadable', 'A message could not be read.',
+    'The harness wrote a line that is not valid JSON.'],
+  ['message_undeliverable', 'detail', 'Message not delivered', 'Send it again.',
+    'A typed message could not be delivered to the harness.'],
+  ['approval_answer_undeliverable', 'detail', 'Answer not delivered', 'Your choice didn’t reach the question.',
+    'An answer to a card could not be delivered to the harness.'],
+  ['approval_answer_not_delivered', 'error', 'Answer not delivered', 'Your choice didn’t reach the question.',
+    'An answer to a card could not be delivered to the harness.'],
+  ['approval_answer_not_addressable', 'detail', 'Part not delivered', 'One of your answers had nowhere to go.',
+    'One answer named a question the harness had no id for.'],
+  ['steer_fell_back_to_turn_start', 'error', 'After the turn', 'The turn had ended, so your message started a new one.',
+    'Steering failed because the turn had ended. The message started a new turn.'],
+  ['unknown_server_request', 'method', 'Question not shown', 'A question could not be shown.',
+    'The harness sent a request this app cannot show. It was refused.'],
+  ['harness_version_unmeasured', 'version', 'Untested version',
+    'Untested harness version. Sub-agents may be shown wrongly.',
+    'This harness version has not been measured against this app.'],
+  ['harness_events_dropped', 'detail', 'Messages missing', 'Some early messages from the harness are missing.',
+    'Events that arrived before the thread existed were dropped.'],
+  ['no_approval_channel', 'detail', 'Cannot ask you', 'Questions are off. Tools that need approval are refused.',
+    'The harness has no approval channel, so approval requests are refused.'],
+  ['harness_failed', 'error', 'Did not start', 'Couldn’t start. Try again.',
+    'The harness process could not be started.'],
+  ['unknown_control_request', 'detail', 'Not understood', 'Request not understood.',
+    'The harness asked for something the adapter does not understand. It was refused.'],
+  ['harness_model_list_unreadable', 'detail', 'Models not listed', 'No model list.',
+    'The harness answered the model list request without a list.'],
+  ['harness_history_items_unreadable', 'detail', 'History incomplete', 'Some earlier messages could not be shown.',
+    'History rows without an item were skipped on resume.'],
+  ['coordinator_message_refused', 'detail', 'Message refused', 'A message to another resident was refused.',
+    'The harness refused a message from a coordinator.'],
+  ['mcp_call_approval_not_delivered', 'error', 'Answer not delivered', 'Your answer did not arrive.',
+    'An answer to a tool approval could not be delivered to the harness.'],
+  ['context_usage_unreadable', 'detail', 'Context not read', 'The context size could not be read.',
+    'The harness answered the context poll in a shape that could not be read.'],
+  ['harness_invalid_text', 'detail', 'Stopped', 'A message could not be read.',
+    'The resident stopped because the harness wrote invalid text.'],
+  ['harness_input_unavailable', 'detail', 'Stopped', 'Messages are no longer accepted.',
+    'The resident stopped because the harness stopped reading its input.'],
+  ['harness_line_too_large', 'detail', 'Stopped', 'Something could not be read.',
+    'The resident stopped because the harness output passed a limit.'],
+];
+
+test.each(FAILURE_WORDS)(
+  'every visible failure subtype reads with its label, line and lead (%s)',
+  (subtype, field, label, line, lead) => {
+    const record: Record<string, unknown> = { type: 'tunel', subtype };
+    if (field !== null) record[field] = 'x';
+    expect(toTraceItems(record)).toEqual([{
+      kind: 'failure', subtype, label, detail: line, ...(field !== null ? { reason: 'x' } : {}),
+    }]);
+    expect(failureLead(subtype as Parameters<typeof failureLead>[0])).toBe(lead);
+  },
+);
+
+// The Codex shim writes an unmatched reply's JSON-RPC request id as an
+// integer (`codex/rpc.rs`), so the detail is read from a number as well as a
+// string.
+test('an unmatched reply keeps its numeric request id for the disclosure', () => {
+  expect(toTraceItems({ type: 'tunel', subtype: 'harness_reply_unmatched', id: 42 }, 'codex')).toEqual([{
+    kind: 'failure', subtype: 'harness_reply_unmatched', label: 'Unexpected answer',
+    detail: 'Unexpected answer.', reason: '42',
+  }]);
+  // A value that is neither a word nor a finite number is not invented into one.
+  expect(toTraceItems({ type: 'tunel', subtype: 'harness_reply_unmatched', id: { n: 1 } })[0])
+    .not.toHaveProperty('reason');
+});
+
+// The spool's account is composed from three counts rather than read from
+// one field.
+test('the spool overflow reads with its label, line, lead and composed account', () => {
+  expect(toTraceItems({
+    type: 'tunel', subtype: 'spool_overflow', dropped_records: 2, dropped_bytes: 3, spool_max_bytes: 9,
+  })).toEqual([{
+    kind: 'failure', subtype: 'spool_overflow', label: 'Records lost', detail: 'Some messages were lost.',
+    reason: '2 records and 3 bytes lost. At most 9 bytes can wait.',
+  }]);
+  expect(failureLead('spool_overflow')).toBe('The spool overflowed and dropped records.');
+});
+
+test('the failure table and the shim’s subtypes are the same list', () => {
+  const visible = [...FAILURE_WORDS.map(([subtype]) => subtype), 'spool_overflow', 'allowed_tools_not_applied'];
+  const failures = TUNEL_SUBTYPES.filter((subtype) => {
+    const item = toTraceItems({ type: 'tunel', subtype, state_since: 1 })[0];
+    return item?.kind === 'failure';
+  });
+  // `allowed_tools_not_applied` is read but never drawn.
+  expect([...failures, 'allowed_tools_not_applied'].sort()).toEqual([...visible].sort());
+});
+
+test('allowed_tools_not_applied and the expiry records written on every expired Codex approval draw nothing', () => {
+  expect(failureLead('allowed_tools_not_applied')).toBe('The harness does not support a tool allowlist.');
+  for (const harness of ['claude-code', 'codex'] as const) {
+    expect(toTraceItems({ type: 'tunel', subtype: 'allowed_tools_not_applied', detail: 'x' }, harness)).toEqual([]);
+    expect(toTraceItems({
+      type: 'tunel', subtype: 'expiry_decline_delivered_to_codex', request_id: 'r1',
+      method: 'item/commandExecution/requestApproval', delivered: true, detail: 'x',
+    }, harness)).toEqual([]);
+    expect(toTraceItems({
+      type: 'tunel', subtype: 'expiry_correction_sent', request_id: 'r1', delivered: true, detail: 'x',
+    }, harness)).toEqual([]);
+  }
+});
+
+// Codex's history of the keyboard period could not be read. It is the same
+// boundary as an unreadable Claude transcript, so it reads the same, and its
+// record's `detail` is not drawn.
+test('the keyboard period that Codex could not read reads as a pick-up with no detail', () => {
+  const record = {
+    type: 'tunel', subtype: 'harness_history_unreadable',
+    detail: 'thread/read failed: no rollout found for thread 0199',
+  };
+  expect(toTraceItems(record, 'codex')).toEqual([{
+    kind: 'failure', subtype: 'harness_history_unreadable', label: 'Picked up',
+    detail: 'The terminal part could not be shown.',
+  }]);
+  const row = failureRow(record);
+  expect(row.textContent).toContain('The terminal part could not be shown.');
+  expect(row.textContent).not.toContain('rollout');
+  expect(row.querySelector('[data-unfold]')).toBeNull();
+});
+
+test('task notifications read finished, failed or stopped, and an unknown status is an unknown record', () => {
+  const note = (task_id: string, status: string, usage?: unknown) => toTraceItems({
+    type: 'system', subtype: 'task_notification', task_id, status, ...(usage ? { usage } : {}),
+  });
+  expect(note('a1', 'completed')).toEqual([{ kind: 'note', text: 'Sub-agent finished.' }]);
+  expect(note('a1', 'failed')).toEqual([{ kind: 'note', text: 'Sub-agent failed.' }]);
+  expect(note('a1', 'stopped')).toEqual([{ kind: 'note', text: 'Sub-agent stopped.' }]);
+  expect(note('b1', 'completed')).toEqual([{ kind: 'note', text: 'Background task finished.' }]);
+  expect(note('b1', 'failed')).toEqual([{ kind: 'note', text: 'Background task failed.' }]);
+  expect(note('b1', 'stopped')).toEqual([{ kind: 'note', text: 'Background task stopped.' }]);
+  const later = { type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'paused' };
+  expect(toTraceItems(later)).toEqual([{ kind: 'raw', text: JSON.stringify(later) }]);
+  const inherited = { type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'toString' };
+  expect(toTraceItems(inherited)).toEqual([{ kind: 'raw', text: JSON.stringify(inherited) }]);
+});
+
+// Everything the harness and the computer say is one record bubble; what a
+// participant says, a card and a container are not.
+const NOW_TS = 1_700_000_000_000;
+const BUBBLE_KINDS: [string, TraceItem][] = [
+  ['raw', { kind: 'raw', text: '{"type":"system","subtype":"new_thing"}' }],
+  ['grantPhase', { kind: 'grantPhase', operationId: 'op', phase: 'starting-new', raw: {} }],
+  ['grantOutcome', { kind: 'grantOutcome', operationId: 'op', outcome: 'rolled-back', raw: {} }],
+  ['spawnOutcome', { kind: 'spawnOutcome', result: 'failed', eventId: 'e', operationId: 'op', raw: {} }],
+  ['nativeDelegation', { kind: 'nativeDelegation', itemId: 'i', childIds: [], raw: {} }],
+  ['nativeActivity', { kind: 'nativeActivity', itemId: 'i', activity: 'collabAgentToolCall', status: 'completed', raw: {} }],
+  ['note', { kind: 'note', text: 'Alpha.' }],
+  ['lifecycle', { kind: 'lifecycle', mark: 'stopped', tone: 'ended', label: 'Alpha' }],
+  ['sessionStarted', { kind: 'sessionStarted', at: NOW_TS }],
+  ['importedBoundary', { kind: 'importedBoundary', boundary: 'keyboard_resume', label: 'Alpha' }],
+  ['failure', { kind: 'failure', subtype: 'spool_overflow', label: 'Alpha', detail: 'Beta.' }],
+  ['nativeSourceUnverified', { kind: 'nativeSourceUnverified', eventId: 'e', diagnostic: 'Alpha.' }],
+  ['result', { kind: 'result', text: 'Alpha (1.0s)' }],
+  ['tool', { kind: 'tool', name: 'Bash', summary: 'Bash: ls', detail: 'ls' }],
+  ['compaction', { kind: 'compaction', preTokens: 2, postTokens: 1 }],
+  ['failed compaction', { kind: 'compaction', failed: true, record: {} }],
+  ['usageLimit', { kind: 'usageLimit', resetsAt: NOW_TS, record: {} }],
+  ['unjoined', { kind: 'unjoined', omittedBytes: 10 }],
+];
+
+/** The one record bubble a row draws: the row itself, or the bubble at the
+ *  head of a row that also carries links or messages under it. */
+function bubbleOf(row: HTMLElement): Element | null {
+  return row.classList.contains('record-bubble') ? row : row.querySelector(':scope > .record-bubble');
+}
+
+// Mutation: draw `note` as the old `.tline.is-note` message row. Its case fails.
+test.each(BUBBLE_KINDS)('a %s row is a record bubble', (_kind, item) => {
+  const row = traceRow(item, NOW_TS, { ...CTX, h: { onOpenSpawnedPane: vi.fn() } as unknown as TraceContext['h'] });
+  expect(bubbleOf(row)).not.toBeNull();
+  expect(row.querySelectorAll('.record-bubble').length + (row.classList.contains('record-bubble') ? 1 : 0)).toBe(1);
+  expect(bubbleOf(row)!.querySelector('[data-record-title]')?.textContent).not.toBe('');
+  expect(row.hasAttribute('data-line')).toBe(true);
+});
+
+const NOT_BUBBLES: [string, TraceItem][] = [
+  ['text', { kind: 'text', role: 'assistant', text: 'Alpha.' }],
+  ['text from the phone', { kind: 'text', role: 'user', text: 'Alpha.' }],
+  ['coordinatorMessage', toTraceItems(coordinatorMessage())[0]!],
+  ['approval', toTraceItems({
+    type: 'tunel', subtype: 'approval_request', request_id: 'r1', tool_name: 'Bash', display_name: 'Bash',
+    description: null, reason: null, card: { card: 'permission', input: { command: 'ls' } }, suggestions: [],
+  })[0]!],
+  ['approvalResolved', toTraceItems({
+    type: 'tunel', subtype: 'approval_resolved', request_id: 'r1', outcome: 'answered', reply: 'Alpha',
+  })[0]!],
+];
+
+// Mutation: give the `text` row the `record-bubble` class. Both text cases fail.
+test.each(NOT_BUBBLES)('a %s row is not a record bubble', (_kind, item) => {
+  const row = traceRow(item, NOW_TS, CTX);
+  expect(row.classList.contains('record-bubble')).toBe(false);
+  expect(row.querySelector('.record-bubble')).toBeNull();
+});
+
+// A container is not a bubble; each of its children is drawn by the same
+// rules. Mutation: draw each child of `nativePeerTurn` as a raw bubble. The
+// message child is no longer a message.
+test('a container keeps its messages as messages and its records as bubbles', () => {
+  const children: TraceItem[] = [
+    { kind: 'text', role: 'assistant', text: 'Alpha.' },
+    { kind: 'tool', name: 'Bash', summary: 'Bash: ls', detail: 'ls' },
+  ];
+  for (const container of [
+    { kind: 'nativePeerTurn', itemUuid: 'u', answered: 'Beta.', items: children, source: {} },
+    { kind: 'nativeClaudeHistory', items: children, source: {} },
+  ] as TraceItem[]) {
+    const row = traceRow(container, NOW_TS, CTX);
+    expect(row.classList.contains('record-bubble'), container.kind).toBe(false);
+    const kids = Array.from(row.querySelectorAll('[data-line]'));
+    expect(kids[0]!.classList.contains('tline'), container.kind).toBe(true);
+    expect(kids[0]!.querySelector('.record-bubble'), container.kind).toBeNull();
+    expect(kids[1]!.classList.contains('record-bubble'), container.kind).toBe(true);
+  }
+  const imported = traceRow({ kind: 'imported', item: children[0]!, at: NOW_TS }, NOW_TS, CTX);
+  expect(imported.classList.contains('tline')).toBe(true);
+  expect(imported.classList.contains('record-bubble')).toBe(false);
+});
+
+// Codex reasoning reads as Claude's thinking rows do, and a plan as a plan;
+// every other note is the computer's record.
+// Mutation: title every note `RECORD_TITLE` in the `note` case. The
+// reasoning and plan expectations fail.
+test('a Codex reasoning or plan note is titled by what it is, any other note is a Record', () => {
+  const titleOfItem = (body: Record<string, unknown>) => titleOf(traceRow(toTraceItems(body, 'codex')[0]!, NOW_TS, CTX));
+  expect(titleOfItem({ item: { type: 'reasoning', id: 'r', summary: ['Alpha.'], content: [] } })).toBe(NOTE_TITLE.thinking);
+  expect(titleOfItem({ item: { type: 'plan', id: 'p', text: 'Alpha.' } })).toBe(NOTE_TITLE.plan);
+  expect(titleOfItem({ method: 'warning', params: { message: 'Alpha.' } })).toBe(RECORD_TITLE);
+  expect(titleOf(traceRow(toTraceItems({ omitted_bytes: 10 })[0]!, NOW_TS, CTX))).toBe(RECORD_TITLE);
+});
+
+// Mutation: slice the name off any summary that merely starts with it (the
+// old `startsWith(item.name)` rule). "AlphaBeta gamma" loses its first word.
+test('a tool preview is the summary after exactly "<name>: ", and otherwise the whole summary', () => {
+  const tool = (summary: string) => traceRow({ kind: 'tool', name: 'Alpha', summary, detail: 'd' }, NOW_TS, CTX);
+  expect(previewOf(tool('Alpha: beta'))).toBe('beta');
+  expect(previewOf(tool('AlphaBeta gamma'))).toBe('AlphaBeta gamma');
+  expect(previewOf(tool('Alpha'))).toBeUndefined();
+  expect(previewOf(tool('beta'))).toBe('beta');
 });

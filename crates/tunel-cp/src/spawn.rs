@@ -309,7 +309,6 @@ pub struct BoundRefusalKey {
     pub bound_kind: BoundKind,
 }
 
-/// Durable counter and timestamps for one currently tracked refusal window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundRefusalState {
@@ -478,7 +477,6 @@ impl SpawnStore {
         self.fail_next_bound_refusal_ack = true;
     }
 
-    /// Returns the v2 state file path and its sibling lock path.
     pub fn paths_below(store_dir: &Path) -> (PathBuf, PathBuf) {
         let data = store_dir.join(CONTROL_DIR).join(SPAWN_FILE);
         let lock = lockfile::sibling(&data, ".lock");
@@ -584,7 +582,7 @@ impl SpawnStore {
         Ok(true)
     }
 
-    /// Clears `cleanup_child_id`. Call it only after the registry removal has
+    /// Call it only after the registry removal has
     /// succeeded.
     pub fn acknowledge_child_cleanup(
         &mut self,
@@ -734,7 +732,7 @@ impl SpawnStore {
         )
     }
 
-    /// Returns a notice to `Owed`. Use it only after a `NotConnected` write,
+    /// Use it only after a `NotConnected` write,
     /// for which no bytes can have reached the shim.
     pub fn release_outcome_notice(&mut self, operation_id: &str) -> anyhow::Result<bool> {
         self.transition_outcome_notice(
@@ -744,7 +742,7 @@ impl SpawnStore {
         )
     }
 
-    /// Marks the notice `Delivered`. Use it only after a successful bounded
+    /// Use it only after a successful bounded
     /// shim write.
     pub fn acknowledge_outcome_notice(&mut self, operation_id: &str) -> anyhow::Result<bool> {
         self.transition_outcome_notice(

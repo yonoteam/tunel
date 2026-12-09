@@ -229,11 +229,20 @@ pub fn parse_control_request(v: &serde_json::Value) -> Option<ApprovalRequest> {
             .and_then(|v| v.as_str())
             .map(String::from),
         card: classify(&tool_name, &input),
-        suggestions: req
-            .get("permission_suggestions")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default(),
+        // Claude saves no rule from this answer, so an offer to save one
+        // would promise something that never happens.
+        suggestions: if req
+            .get("suppress_always_allow_rule")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            Vec::new()
+        } else {
+            req.get("permission_suggestions")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+        },
         tool_name,
         input,
     })
@@ -529,6 +538,24 @@ mod tests {
         assert_eq!(serde_json::Value::from(req.suggestions.clone()), sugg);
     }
 
+    #[test]
+    fn a_request_suppressing_always_allow_stores_no_suggestions() {
+        let sugg = serde_json::json!([
+            { "type": "addRules", "rules": [{ "toolName": "Bash" }], "behavior": "allow", "destination": "localSettings" }
+        ]);
+        let parse = |flag: Option<bool>| {
+            let mut v = permission_request();
+            v["request"]["permission_suggestions"] = sugg.clone();
+            if let Some(f) = flag {
+                v["request"]["suppress_always_allow_rule"] = f.into();
+            }
+            parse_control_request(&v).expect("a request").suggestions
+        };
+        assert!(parse(Some(true)).is_empty());
+        assert_eq!(serde_json::Value::from(parse(Some(false))), sugg);
+        assert_eq!(serde_json::Value::from(parse(None)), sugg);
+    }
+
     /// The word a card is serialized under, as a match with no catch-all. A
     /// new variant does not compile without a line here, and
     /// `every_card_arrives_under_its_own_word_with_the_fields_it_is_drawn_from`
@@ -794,8 +821,6 @@ mod tests {
             message.ends_with("after the freeze, not before"),
             "{message}"
         );
-        // The answer is still complete and first. The note follows it and is
-        // not mixed into it.
         assert!(
             message.starts_with(&format!("{ANSWER_PREFIX}Postgres, Later")),
             "{message}"

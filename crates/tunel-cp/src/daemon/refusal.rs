@@ -188,10 +188,6 @@ impl Cp {
         RefusalOutcome::Recorded
     }
 
-    /// Publishes a refusal that has no trace channel, and returns `homeless`
-    /// once published, or [`RefusalOutcome::NotRecorded`] when this process
-    /// could not publish it.
-    ///
     /// **It publishes on `control` only.** Every enrolled device subscribes to
     /// that channel, and its name comes from this server rather than from the
     /// refused frame, which is why a refusal may be published there and not on

@@ -93,12 +93,11 @@ pub const PREVIOUS_DIR: &str = "previous";
 const LOCK_FILE: &str = ".lock";
 
 /// The default age an orphaned `staged/*.bundle` must reach before
-/// [`Store::sweep_orphaned_bundles`] removes it. It matches
-/// `stage.rs::SCRATCH_STALE_AGE`, for the same reason: it is much longer than
+/// [`Store::sweep_orphaned_bundles`] removes it. It is much longer than
 /// any real `record_stage` call takes between moving a bundle into place and
 /// writing its `.meta`, so a bundle this old cannot belong to a stage still
 /// being written.
-pub const ORPHANED_BUNDLE_STALE_AGE: Duration = Duration::from_secs(300);
+pub const ORPHANED_BUNDLE_STALE_AGE: Duration = crate::stage::SCRATCH_STALE_AGE;
 
 /// A pinned deploy-approval public key, read back from `signers/`.
 ///
@@ -289,8 +288,6 @@ impl Store {
         }
     }
 
-    /// Creates the directory layout for [`Self::open`] and [`Self::try_open`],
-    /// so both create it the same way.
     fn prepare_layout(root: &Path) -> anyhow::Result<()> {
         fs::create_dir_all(root)?;
         set_dir_private(root)?;
@@ -325,12 +322,11 @@ impl Store {
     /// what needs the gate: slow, unrelated I/O (reading a large staged bundle,
     /// for example) inside it would delay every other gated caller.
     ///
-    /// Poisoning is recovered (`unwrap_or_else(|e| e.into_inner())`), as in
-    /// `stage.rs`'s gate. The data behind this gate is durable on-disk state
-    /// that a panic in `f` cannot leave inconsistent, while a poisoned gate
-    /// would make every later verification in this process fail.
+    /// Poisoning is recovered: the data behind this gate is durable on-disk
+    /// state that a panic in `f` cannot leave inconsistent, while a poisoned
+    /// gate would make every later verification in this process fail.
     pub fn with_log_gate<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _guard = self.log_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::lock_recover(&self.log_gate);
         f()
     }
 
@@ -434,9 +430,6 @@ impl Store {
         Ok(())
     }
 
-    /// Moves `bytes_path` into quarantine as the pending stage and writes its
-    /// metadata beside it, refusing if a stage is already pending.
-    ///
     /// The at-most-one check reads the filesystem (whether any `staged/*.meta`
     /// file exists), not [`Self::pending`]'s parsed result, so a `.meta` file
     /// this store cannot parse still occupies the slot and no second stage is
@@ -492,7 +485,7 @@ impl Store {
         serde_json::from_str(&text).ok()
     }
 
-    /// Removes everything in `staged/`, bundle and meta alike. Clearing an
+    /// Clearing an
     /// empty stage is not an error, so a caller racing an expiry sweep against a
     /// `cancel` does not have to tell the two apart.
     ///
@@ -525,8 +518,7 @@ impl Store {
         Ok(())
     }
 
-    /// Removes every `staged/*.bundle` that has no matching `.meta` and has not
-    /// been modified for at least `stale_after`. `place_file`'s
+    /// `place_file`'s
     /// cross-filesystem copy removes its partial destination on every returned
     /// error, but a process kill or power loss during the copy runs no cleanup,
     /// and this sweep removes what that leaves. It relates to `place_file` as
@@ -545,7 +537,7 @@ impl Store {
     /// Best-effort and logged rather than fatal, like
     /// `stage.rs::sweep_stale_scratch_files`: a directory that cannot be listed,
     /// or an entry that cannot be inspected or removed, is skipped, because the
-    /// caller at startup must still start. Returns how many files were removed.
+    /// caller at startup must still start.
     ///
     /// Called during updater startup, before the service sockets are bound, as
     /// [`crate::stage::serve_stage_with_config_and_gate`] runs its scratch sweep
@@ -565,20 +557,9 @@ impl Store {
                 continue;
             };
             if staged.join(meta_name(stem)).is_file() {
-                continue; // a live `.meta` still names this bundle
+                continue;
             }
-            // `symlink_metadata`, not `metadata`, for the same reason as in
-            // `clear_pending`: a dangling symlink is judged by its own metadata
-            // and removed, not skipped because following it fails.
-            let is_stale = fs::symlink_metadata(&path)
-                .and_then(|m| m.modified())
-                .and_then(|modified| {
-                    modified
-                        .elapsed()
-                        .map_err(|e| io::Error::other(e.to_string()))
-                })
-                .is_ok_and(|age| age >= stale_after);
-            if !is_stale {
+            if !older_than(&path, stale_after) {
                 continue;
             }
             match fs::remove_file(&path) {
@@ -603,7 +584,7 @@ impl Store {
         Ok(!self.staged_meta_paths()?.is_empty())
     }
 
-    /// Every `.meta` file directly inside `staged/`, in `read_dir` order. Each
+    /// Each
     /// caller decides what zero, one, or several mean for it. A missing
     /// `staged/` directory gives an empty list, not an error, because nothing
     /// having been staged is an ordinary state.
@@ -624,10 +605,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Consumes the pending stage: moves its quarantined bundle to
-    /// `installed/<serial>.bundle`, then removes its `.meta`, and returns the
-    /// parsed [`StagedMeta`] and the bundle's new location to install from.
-    ///
     /// **This is the only public way to move a bundle from `staged/` to
     /// `installed/`.** Both the move and the meta removal must be durable
     /// before a caller writes the first installed byte anywhere, because freeing
@@ -746,9 +723,6 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("install serial counter overflowed"))
     }
 
-    /// The counter's current value, `0` when nothing has been minted. Shared by
-    /// [`Self::next_serial`] and [`Self::peek_next_serial`] so both read it the
-    /// same way.
     fn read_serial_counter(&self) -> anyhow::Result<u64> {
         let path = self.root.join(SERIAL_FILE);
         match fs::read_to_string(&path) {
@@ -761,7 +735,7 @@ impl Store {
         }
     }
 
-    /// Appends one line to `log.jsonl`. The file is opened with `create(true)`
+    /// The file is opened with `create(true)`
     /// and `append(true)`, never `truncate(true)`: every earlier line must
     /// remain, and a truncating open would pass every test that checks only the
     /// last write.
@@ -814,7 +788,7 @@ impl Store {
             .collect())
     }
 
-    /// Moves `src` into `installed/<serial>.bundle`. The destination is checked
+    /// The destination is checked
     /// with [`fs::symlink_metadata`], not [`Path::exists`]: `exists` follows a
     /// symlink and returns `false` for a dangling one, so [`fs::rename`] would
     /// replace a dangling link at the destination instead of the call being
@@ -855,12 +829,10 @@ impl Store {
         fs::symlink_metadata(self.root.join(WATCHDOG_FILE)).is_ok()
     }
 
-    /// The parsed `watchdog.json`, `None` when there is none.
     pub fn watchdog_state(&self) -> anyhow::Result<Option<WatchdogState>> {
         read_json_file(&self.root.join(WATCHDOG_FILE))
     }
 
-    /// Replaces `watchdog.json` atomically.
     pub fn write_watchdog_state(&self, state: &WatchdogState) -> anyhow::Result<()> {
         write_atomic(
             &self.root.join(WATCHDOG_FILE),
@@ -873,12 +845,10 @@ impl Store {
         remove_durably(&self.root.join(WATCHDOG_FILE))
     }
 
-    /// The parsed `rollback-failed.json`, `None` when there is none.
     pub fn rollback_failed_flag(&self) -> anyhow::Result<Option<RollbackFailedFlag>> {
         read_json_file(&self.root.join(ROLLBACK_FAILED_FILE))
     }
 
-    /// Writes `rollback-failed.json` atomically.
     pub fn write_rollback_failed_flag(&self, flag: &RollbackFailedFlag) -> anyhow::Result<()> {
         write_atomic(
             &self.root.join(ROLLBACK_FAILED_FILE),
@@ -952,9 +922,7 @@ impl RetainedBundle {
     }
 }
 
-/// Reads every `*.pub` file directly inside `dir` into a [`SignerKey`],
-/// skipping any entry this process cannot read or whose name is not
-/// `<fingerprint>.pub`. [`Store::pinned_signers`] is the only caller.
+/// [`Store::pinned_signers`] is the only caller.
 fn read_pub_dir(dir: &Path) -> Vec<SignerKey> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -979,6 +947,16 @@ fn read_pub_dir(dir: &Path) -> Vec<SignerKey> {
     out
 }
 
+/// `symlink_metadata`,
+/// not `metadata`, for the same reason as in `clear_pending`: a dangling
+/// symlink is judged by its own metadata and removed, not skipped because
+/// following it fails. Any error reads as not stale, so a sweep skips it.
+pub(crate) fn older_than(path: &Path, age: Duration) -> bool {
+    fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|modified| modified.elapsed().is_ok_and(|elapsed| elapsed >= age))
+}
+
 /// An eight-character hex fingerprint computed from a public key's text: the
 /// first four bytes of its SHA-256 digest, the width the operator compares
 /// by eye at the desk. See [`Store::trust_candidate`] for why it is computed
@@ -994,8 +972,7 @@ fn fingerprint_of(public_key: &str) -> String {
     hex::encode(&digest[..4])
 }
 
-/// Refuses `key_text` unless it decodes as a well-formed, non-weak ed25519
-/// public key. Called only from [`Store::promote_candidate`], the one place
+/// Called only from [`Store::promote_candidate`], the one place
 /// this module parses key material (see that method's doc comment). A key
 /// that is not a valid curve point is refused too: no real signature can
 /// ever verify against it, and refusing it when it is pinned is better than

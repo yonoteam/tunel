@@ -206,7 +206,6 @@ fn assigned(port: u16, reassigned: bool) -> Option<Assigned> {
     Some(Assigned { port, reassigned })
 }
 
-/// Fills the five-port range with implicit folders `/f0`..`/f4`, in order.
 fn fill(m: &mut PortMap) {
     for i in 0..5 {
         assert_eq!(port(m, &format!("/f{i}")), Some(40100 + i));

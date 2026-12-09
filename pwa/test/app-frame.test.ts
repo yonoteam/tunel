@@ -22,14 +22,15 @@ import {
 } from '../src/views/app-frame.js';
 import { APP_REFUSAL_SENTENCE, type AppRefusal } from '../src/model/refusals.js';
 import {
-  initialNavigation, openApp, reopenApp, appOpenSent, appReady, appRefused, appBoundaryRefused,
-  appUnanswered, closeApp, openFiles, showRendered, editorWindow, fileListing, fileWindow,
+  initialNavigation, openFile, reopenApp, appOpenSent, appReady, appRefused, appBoundaryRefused,
+  appUnanswered, fileBack, openFiles, showRendered, editorWindow, fileListing, fileWindow,
   readWindow, readJump, readerIdle, readUnanswered, filesError,
 } from '../src/model/navigation.js';
 import { EDIT_MAX_BYTES } from '../src/model/editor-limits.js';
 import { mountEditor, langFor } from '../src/editor/editor.js';
 import { editorIn } from '../src/views/editor-screen.js';
 import type { AppScreenState, NavigationState, Transition } from '../src/model/types.js';
+import { VIEWPORT_LOCKED, VIEWPORT_ZOOMABLE } from '../src/viewport.js';
 
 const HERE = 'https://10.7.0.1:8443/';
 const ORIGIN = 'https://10.7.0.1:8600';
@@ -91,7 +92,7 @@ vi.mock('../src/conn.js', async () => {
         return `w${mocks.writes.length}`;
       }
       hasPendingForget(): boolean { return false; }
-      expandGap(): void {}
+      historyBounds(): undefined { return undefined; }
       dispose(): void {}
     },
   };
@@ -130,20 +131,20 @@ async function realConn(opts: { appOpenTimeoutMs?: number } = {}) {
 
 function opened(nonce = 'n1'): NavigationState {
   const files = openFiles(initialNavigation, 'm1', 'Programs/yearly').state;
-  const t = openApp(files, 'm1', 'Programs/yearly', SCREEN);
+  const t = openFile(files, 'm1', 'Programs/yearly/tunel-app.toml', { kind: 'listing', folder: 'Programs/yearly' }, { screen: SCREEN });
   return appOpenSent(t.state, SCREEN, nonce);
 }
 
 function ready(s: NavigationState, nonce: string, started: boolean): NavigationState {
   return appReady(s, {
-    kind: 'app-ready', modelId: 'm1', path: 'Programs/yearly', nonce,
+    kind: 'app-ready', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce,
     name: 'yearly', origin: ORIGIN, started,
   }).state;
 }
 
 const view = (over: Partial<AppScreenState> = {}): AppScreenState => ({
-  modelId: 'm1', path: 'Programs/yearly', screen: SCREEN, openNonce: 'n1',
-  generation: 1, returnTo: 'files', name: 'yearly', origin: ORIGIN, ...over,
+  modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', screen: SCREEN, openNonce: 'n1',
+  generation: 1, from: { kind: 'listing', folder: 'Programs/yearly' }, name: 'yearly', origin: ORIGIN, ...over,
 });
 
 /** Observe both property and attribute writes to `src`, including their order relative
@@ -179,11 +180,24 @@ function mount(): HTMLElement {
 }
 
 const noClose = {
-  onCloseApp: () => {},
+  onFileBack: () => {},
   onReadWindow: () => {}, onReaderIdle: () => {}, onJumpTo: () => {},
-  onEditorBack: () => {}, onEditorSwitch: () => {}, onEditorDirty: () => {}, onEditorPath: () => {},
-  onEditorLink: () => {}, onEditorRetry: () => {}, onEditorConflict: () => {},
+  onEditorSwitch: () => {}, onEditorDirty: () => {}, onEditorPath: () => {},
+  onOpenFile: () => {}, onEditorRetry: () => {}, onEditorConflict: () => {},
 };
+
+// Mutation: always draw Back regardless of where the app opened.
+test('the app’s Back says where the page was opened from', () => {
+  const root = mount();
+  const onFileBack = vi.fn();
+  for (const [from, label] of [[{ kind: 'chat' }, 'Chat'], [{ kind: 'file', path: 'notes/a.md' }, 'File']] as const) {
+    renderAppFrame(root, view({ from }), { ...noClose, onFileBack }, HERE);
+    const back = root.querySelector('[data-app-back]') as HTMLElement;
+    expect(back.textContent).toBe(label);
+    back.click();
+  }
+  expect(onFileBack).toHaveBeenCalledTimes(2);
+});
 
 beforeEach(() => {
   mocks.onCb = undefined;
@@ -239,7 +253,7 @@ describe('the frame', () => {
       renderAppFrame(root, view({ origin }), noClose, HERE);
       expect(root.querySelector('iframe'), origin).toBeNull();
       expect(root.querySelector('[data-app-status]')?.textContent).toContain(
-        "This app's address is not one tunel opens.");
+        'This app can’t be shown here.');
     }
     expect(isFramableAppOrigin(`https://10.7.0.1:${APP_PORT_LO}`, HERE)).toBe(true);
     expect(isFramableAppOrigin(`https://10.7.0.1:${APP_PORT_HI}`, HERE)).toBe(true);
@@ -306,7 +320,7 @@ describe('the words', () => {
       const detail = reason === 'bad-manifest' ? 'command must not be empty' : undefined;
       let s = opened('n1');
       s = appRefused(s, {
-        kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly', nonce: 'n1',
+        kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: 'n1',
         reason: reason as AppRefusal, ...(detail !== undefined ? { detail } : {}),
       }).state;
       const root = mount();
@@ -314,7 +328,7 @@ describe('the words', () => {
       const line = root.querySelector('[data-app-status]') as HTMLElement;
       expect(line, reason).not.toBeNull();
       expect(line.getAttribute('data-app-state')).toBe('refused');
-      expect(line.textContent).toBe(sentence.replace('{detail}', detail ?? ''));
+      expect(line.querySelector('.unfold-msg')?.textContent ?? line.textContent).toBe(sentence);
       expect(root.querySelector('iframe')).toBeNull();
       // Refusals require a 44px dismissal control whose dismissal persists across
       // renders.
@@ -324,7 +338,7 @@ describe('the words', () => {
       renderAppFrame(root, s.app!, noClose, HERE);
       expect(root.querySelector('[data-app-status]'), reason).toBeNull();
     }
-    expect(APP_REFUSAL_SENTENCE['bad-manifest']).toContain('{detail}');
+    expect(APP_REFUSAL_SENTENCE['bad-manifest']).toBe('The app’s settings file has a mistake.');
   });
 
   test('start_failed_shows_its_detail_after_the_sentence_only_when_one_came', () => {
@@ -333,23 +347,23 @@ describe('the words', () => {
     // lifetime.
     let s = opened('n-sandbox');
     s = appRefused(s, {
-      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly', nonce: 'n-sandbox',
+      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: 'n-sandbox',
       reason: 'start-failed', detail: sandbox,
     }).state;
     const root = mount();
     renderAppFrame(root, s.app!, noClose, HERE);
     expect(root.querySelector('[data-app-status]')?.textContent)
-      .toBe(`The app's command could not be started. ${sandbox}`);
+      .toBe('The app’s command could not be started. The sandbox is missing or out of date. Run the installer again on the computer.');
     const bare = mount();
     renderAppFrame(bare, view({ openNonce: 'n-bare', origin: undefined, refused: { reason: 'start-failed' } }), noClose, HERE);
     expect(bare.querySelector('[data-app-status]')?.textContent)
-      .toBe("The app's command could not be started.");
+      .toBe('The app’s command could not be started.');
   });
 
   test('superseded_draws_nothing', () => {
     const s = opened('n1');
     const t = appRefused(s, {
-      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly', nonce: 'n1', reason: 'superseded',
+      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: 'n1', reason: 'superseded',
     });
     expect(t.state).toBe(s);
     const root = mount();
@@ -366,18 +380,18 @@ describe('the words', () => {
     expect(line.textContent).toBe('Starting yearly…');
     expect(line.classList.contains('is-pending')).toBe(true);
     expect(line.querySelector('[data-dismiss]')).toBeNull();
-    expect((root.querySelector('[data-app-back]') as HTMLElement).textContent).toBe('Back');
+    expect((root.querySelector('[data-app-back]') as HTMLElement).textContent).toBe('Files');
     expect((root.querySelector('[data-app-title]') as HTMLElement).textContent).toBe('yearly');
   });
 
   test('silence says what happened and what to do', () => {
     const s = appUnanswered(opened('n1'), {
-      kind: 'app-unanswered', modelId: 'm1', path: 'Programs/yearly', nonce: 'n1',
+      kind: 'app-unanswered', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: 'n1',
     }).state;
     const root = mount();
     renderAppFrame(root, s.app!, noClose, HERE);
     const line = root.querySelector('[data-app-status]') as HTMLElement;
-    expect(line.textContent).toBe('The app did not answer. Try again.');
+    expect(line.textContent).toBe('No answer. Try again.');
     expect(line.querySelector('[data-dismiss]')).not.toBeNull();
   });
 });
@@ -388,23 +402,33 @@ describe('the words', () => {
 describe('answers', () => {
   afterEach(() => { vi.useRealTimers(); });
 
+  test('an app_ready manifest reaches the app-ready event, and its absence stays absent', async () => {
+    const { conn, events, deliver } = await realConn();
+    for (const manifest of [false, undefined]) {
+      const nonce = conn.sendOpenApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
+      deliver({ type: 'app_ready', body: { model_id: 'm1', path: 'Programs/yearly/tunel-app.toml', name: 'yearly', origin: ORIGIN, started: true, nonce, ...(manifest !== undefined ? { manifest } : {}) } });
+      expect(events.at(-1)).toStrictEqual({ kind: 'app-ready', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce, name: 'yearly', origin: ORIGIN, started: true, ...(manifest !== undefined ? { manifest } : {}) });
+    }
+    conn.dispose();
+  });
+
   test('an open is signed, names its screen, and is answered by nonce', async () => {
     const { conn, events, frames, deliver } = await realConn();
-    const nonce = conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
+    const nonce = conn.sendOpenApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
     const f = frames()[0]!;
     expect(f.type).toBe('open_app');
     const body = f.body as { payload: string; sig: string };
     expect(Object.keys(body).sort()).toEqual(['payload', 'sig']);
     expect(JSON.parse(body.payload)).toEqual({
-      action: 'open_app', model_id: 'm1', path: 'Programs/yearly', screen: SCREEN, nonce,
+      action: 'open_app', model_id: 'm1', path: 'Programs/yearly/tunel-app.toml', screen: SCREEN, nonce,
       issued_at: expect.any(Number),
     });
     deliver({
       type: 'app_ready',
-      body: { model_id: 'm1', path: 'Programs/yearly', name: 'yearly', origin: ORIGIN, started: true, nonce },
+      body: { model_id: 'm1', path: 'Programs/yearly/tunel-app.toml', name: 'yearly', origin: ORIGIN, started: true, nonce },
     });
     expect(events).toContainEqual({
-      kind: 'app-ready', modelId: 'm1', path: 'Programs/yearly', nonce, name: 'yearly',
+      kind: 'app-ready', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce, name: 'yearly',
       origin: ORIGIN, started: true,
     });
     expect(events.some((e) => e.kind === 'frame')).toBe(false);
@@ -415,10 +439,10 @@ describe('answers', () => {
     vi.useFakeTimers();
     // A refusal for a session absent from the registry arrives on `control`.
     const a = await realConn();
-    const n1 = a.conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
+    const n1 = a.conn.sendOpenApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
     a.deliver({ type: 'refused', seq: 9, body: { command: 'open_app', because: 'stale' } });
     expect(a.events).toContainEqual({
-      kind: 'app-refused-boundary', modelId: 'm1', path: 'Programs/yearly', nonce: n1, reason: 'stale',
+      kind: 'app-refused-boundary', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: n1, reason: 'stale',
     });
     vi.advanceTimersByTime(60_000);
     expect(a.events.some((e) => e.kind === 'app-unanswered')).toBe(false);
@@ -426,7 +450,7 @@ describe('answers', () => {
 
     // A refusal naming a registered session arrives in its trace channel.
     const b = await realConn();
-    const n2 = b.conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
+    const n2 = b.conn.sendOpenApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
     b.deliver({
       channel: 'trace/m1', seq: 3, type: 'tunel',
       body: { type: 'tunel', subtype: 'refused', command: 'preview', because: 'stale', state_since: 1 },
@@ -437,18 +461,18 @@ describe('answers', () => {
       body: { type: 'tunel', subtype: 'refused', command: 'open_app', because: 'replayed', state_since: 1 },
     });
     expect(b.events).toContainEqual({
-      kind: 'app-refused-boundary', modelId: 'm1', path: 'Programs/yearly', nonce: n2, reason: 'replayed',
+      kind: 'app-refused-boundary', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: n2, reason: 'replayed',
     });
     b.conn.dispose();
 
     const s = appBoundaryRefused(opened('n1'), {
-      kind: 'app-refused-boundary', modelId: 'm1', path: 'Programs/yearly', nonce: 'n1', reason: 'stale',
+      kind: 'app-refused-boundary', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: 'n1', reason: 'stale',
     }).state;
     const root = mount();
     renderAppFrame(root, s.app!, noClose, HERE);
     const line = root.querySelector('[data-app-status]') as HTMLElement;
     expect(line.getAttribute('data-app-state')).toBe('boundary');
-    expect(line.textContent).toBe('Open app was refused because it was signed too long ago — send it again.');
+    expect(line.textContent).toBe('Couldn’t open the app. Try again.');
     expect(line.querySelector('[data-dismiss]')).not.toBeNull();
   });
 
@@ -456,27 +480,27 @@ describe('answers', () => {
     const s = appOpenSent(reopenApp(opened('n1')).state, SCREEN, 'n2');
     expect(ready(s, 'n1', true)).toBe(s);
     expect(appRefused(s, {
-      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly', nonce: 'n1', reason: 'exited',
+      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: 'n1', reason: 'exited',
     }).state).toBe(s);
     expect(appUnanswered(s, {
-      kind: 'app-unanswered', modelId: 'm1', path: 'Programs/yearly', nonce: 'n1',
+      kind: 'app-unanswered', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: 'n1',
     }).state).toBe(s);
     expect(ready(s, 'n2', true).app?.origin).toBe(ORIGIN);
 
     const { conn, events, deliver } = await realConn();
-    const old = conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
-    const now = conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
+    const old = conn.sendOpenApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
+    const now = conn.sendOpenApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
     deliver({
       type: 'app_ready',
-      body: { model_id: 'm1', path: 'Programs/yearly', name: 'yearly', origin: ORIGIN, started: true, nonce: old },
+      body: { model_id: 'm1', path: 'Programs/yearly/tunel-app.toml', name: 'yearly', origin: ORIGIN, started: true, nonce: old },
     });
     expect(events.some((e) => e.kind === 'app-ready')).toBe(false);
     deliver({
       type: 'app_refused',
-      body: { model_id: 'm1', path: 'Programs/yearly', reason: 'bad-manifest', detail: 'name', nonce: now },
+      body: { model_id: 'm1', path: 'Programs/yearly/tunel-app.toml', reason: 'bad-manifest', detail: 'name', nonce: now },
     });
     expect(events).toContainEqual({
-      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly', nonce: now,
+      kind: 'app-refused', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce: now,
       reason: 'bad-manifest', detail: 'name',
     });
     conn.dispose();
@@ -485,29 +509,29 @@ describe('answers', () => {
   test('an open nobody answers is reported once, at its deadline', async () => {
     vi.useFakeTimers();
     const { conn, events } = await realConn({ appOpenTimeoutMs: 1000 });
-    const nonce = conn.sendOpenApp('m1', 'Programs/yearly', SCREEN);
+    const nonce = conn.sendOpenApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
     vi.advanceTimersByTime(999);
     expect(events.some((e) => e.kind === 'app-unanswered')).toBe(false);
     vi.advanceTimersByTime(1);
     expect(events.filter((e) => e.kind === 'app-unanswered')).toEqual([
-      { kind: 'app-unanswered', modelId: 'm1', path: 'Programs/yearly', nonce },
+      { kind: 'app-unanswered', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', nonce },
     ]);
     conn.dispose();
   });
 
   test('back_sends_close_app_with_the_screen_and_returns_where_it_came_from', async () => {
     const s = opened('n1');
-    const t = closeApp(s);
-    expect(t.effects).toEqual([{ kind: 'send-close-app', modelId: 'm1', path: 'Programs/yearly', screen: SCREEN }]);
+    const t = fileBack(s);
+    expect(t.effects).toEqual([{ kind: 'send-close-app', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', screen: SCREEN }]);
     expect(t.state.app).toBeUndefined();
     expect(t.state.files?.modelId).toBe('m1');
-    expect(s.app?.returnTo).toBe('files');
+    expect(s.app?.from).toEqual({ kind: 'listing', folder: 'Programs/yearly' });
 
     const { conn, frames } = await realConn();
-    conn.sendCloseApp('m1', 'Programs/yearly', SCREEN);
+    conn.sendCloseApp('m1', 'Programs/yearly/tunel-app.toml', SCREEN);
     const f = frames()[0]!;
     expect(f.type).toBe('close_app');
-    expect(f.body).toEqual({ model_id: 'm1', path: 'Programs/yearly', screen: SCREEN });
+    expect(f.body).toEqual({ model_id: 'm1', path: 'Programs/yearly/tunel-app.toml', screen: SCREEN });
     conn.dispose();
   });
 
@@ -515,14 +539,14 @@ describe('answers', () => {
     let s = ready(opened('n1'), 'n1', true);
     const reopened = reopenApp(s);
     expect(reopened.effects).toEqual([
-      { kind: 'send-open-app', modelId: 'm1', path: 'Programs/yearly', screen: SCREEN },
+      { kind: 'send-open-app', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', screen: SCREEN },
     ]);
     s = appOpenSent(reopened.state, SCREEN, 'n2');
     expect(s.app?.screen).toBe(SCREEN);
     s = ready(s, 'n2', true);
     expect(s.app?.generation).toBe(2);
-    expect(closeApp(s).effects).toEqual([
-      { kind: 'send-close-app', modelId: 'm1', path: 'Programs/yearly', screen: SCREEN },
+    expect(fileBack(s).effects).toEqual([
+      { kind: 'send-close-app', modelId: 'm1', path: 'Programs/yearly/tunel-app.toml', screen: SCREEN },
     ]);
   });
 });
@@ -532,9 +556,8 @@ describe('tapping opens the app', () => {
   // Tapping an app-capable file must open the app view directly.
   const entry = (name: string, kind = 'file', size = 100) => ({ name, kind, size, modified: 0 });
   const handlers = () => ({
-    onListDir: vi.fn(), onOpenFile: vi.fn(), onReaderBack: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
-    onReaderIdle: vi.fn(), onOpenPath: vi.fn(), onCloseFiles: vi.fn(), onPreview: vi.fn(),
-    onOpenApp: vi.fn(),
+    onListDir: vi.fn(), onOpenFile: vi.fn(), onFileBack: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
+    onReaderIdle: vi.fn(), onOpenPath: vi.fn(), onCloseFiles: vi.fn(),
   }) satisfies FilesHandlers;
   const filesView = (entries: FilesView['entries']): FilesView => ({
     modelId: 'm1', path: 'Programs/yearly', entries,
@@ -548,12 +571,10 @@ describe('tapping opens the app', () => {
     renderFiles(root, filesView([entry('page.html', 'file', 900), entry('old.HTM', 'file', 10)]), h, 0);
     tapRow(root, 'page.html');
     tapRow(root, 'old.HTM');
-    expect(h.onOpenApp.mock.calls).toEqual([
-      ['m1', 'Programs/yearly/page.html'],
-      ['m1', 'Programs/yearly/old.HTM'],
+    expect(h.onOpenFile.mock.calls).toEqual([
+      ['m1', 'Programs/yearly/page.html', { kind: 'listing', folder: 'Programs/yearly' }, 900],
+      ['m1', 'Programs/yearly/old.HTM', { kind: 'listing', folder: 'Programs/yearly' }, 10],
     ]);
-    expect(h.onPreview).not.toHaveBeenCalled();
-    expect(h.onOpenFile).not.toHaveBeenCalled();
   });
 
   test('tapping_tunel_app_toml_opens_the_app_with_the_row_path', () => {
@@ -561,13 +582,12 @@ describe('tapping opens the app', () => {
     const root = mount();
     renderFiles(root, filesView([entry('app', 'dir'), entry('tunel-app.toml', 'file', 214)]), h, 0);
     tapRow(root, 'tunel-app.toml');
-    expect(h.onOpenApp.mock.calls).toEqual([['m1', 'Programs/yearly/tunel-app.toml']]);
-    expect(h.onOpenFile).not.toHaveBeenCalled();
+    expect(h.onOpenFile.mock.calls).toEqual([['m1', 'Programs/yearly/tunel-app.toml', { kind: 'listing', folder: 'Programs/yearly' }, 214]]);
     const g = handlers();
     const other = mount();
     renderFiles(other, filesView([entry('tunel-app.toml', 'dir')]), g, 0);
     tapRow(other, 'tunel-app.toml');
-    expect(g.onOpenApp).not.toHaveBeenCalled();
+    expect(g.onOpenFile).not.toHaveBeenCalled();
     expect(g.onListDir).toHaveBeenCalledWith('m1', 'Programs/yearly/tunel-app.toml');
   });
 
@@ -589,10 +609,9 @@ describe('tapping opens the app', () => {
     const root = mount();
     renderFiles(root, filesView([entry('paper.pdf', 'file', 1_887_437), entry('notes.md', 'file', 12)]), h, 0);
     tapRow(root, 'paper.pdf');
-    expect(h.onPreview).toHaveBeenCalledWith('m1', 'Programs/yearly/paper.pdf', 1_887_437);
+    expect(h.onOpenFile).toHaveBeenCalledWith('m1', 'Programs/yearly/paper.pdf', { kind: 'listing', folder: 'Programs/yearly' }, 1_887_437);
     tapRow(root, 'notes.md');
-    expect(h.onOpenFile).toHaveBeenCalledWith('m1', 'Programs/yearly/notes.md');
-    expect(h.onOpenApp).not.toHaveBeenCalled();
+    expect(h.onOpenFile).toHaveBeenCalledWith('m1', 'Programs/yearly/notes.md', { kind: 'listing', folder: 'Programs/yearly' }, 12);
   });
 });
 
@@ -612,7 +631,7 @@ const LISTING = [
   { name: 'tunel-app.toml', kind: 'file', size: 9, modified: 1 },
 ];
 
-async function openAppFromFiles(row = 'tunel-app.toml'): Promise<{ root: HTMLElement; screen: string }> {
+async function openAppFromFiles(row = 'tunel-app.toml', lonePage = false): Promise<{ root: HTMLElement; screen: string }> {
   document.body.innerHTML = '<div id="app"></div>';
   const { run, initialStartup } = await import('../src/app.js');
   await initialStartup;
@@ -629,7 +648,7 @@ async function openAppFromFiles(row = 'tunel-app.toml'): Promise<{ root: HTMLEle
   (root.querySelector('[data-resident-open="m1"]') as HTMLElement).click();
   (root.querySelector('[data-open-files="m1"]') as HTMLElement).click();
   await vi.waitFor(() => expect(root.querySelector('[data-files-shell]')).not.toBeNull());
-  mocks.onCb!({ kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING });
+  mocks.onCb!({ kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: lonePage ? [LISTING[0]!] : LISTING });
   (root.querySelector(`[data-entry="${row}"] .rowhit`) as HTMLElement).click();
   expect(root.querySelector('[data-app-shell]')).not.toBeNull();
   expect(mocks.opens).toHaveLength(1);
@@ -696,7 +715,6 @@ describe('the app screen in the app', () => {
     expect(mocks.opens[1]).toMatchObject({ modelId: 'm1', path: MANIFEST_ROW, screen });
     answer('o2', true);
     expect(root.querySelector('iframe[data-app-frame]')?.getAttribute('data-app-generation')).toBe('2');
-    // Repeated live status without an intervening loss must not trigger another reopen.
     mocks.onCb!({ kind: 'status', state: 'live' });
     expect(mocks.opens).toHaveLength(2);
   });
@@ -798,6 +816,24 @@ async function sourceEditor(root: HTMLElement) {
 }
 
 describe('the App switch', () => {
+  test.each([false, true])('viewport follows page and Source for manifest %s', async (manifest) => {
+    const meta = document.createElement('meta');
+    meta.name = 'viewport';
+    meta.content = VIEWPORT_LOCKED;
+    document.head.appendChild(meta);
+    try {
+      const { root } = await openAppFromFiles('page.html', true);
+      expect(meta.content).toBe(VIEWPORT_LOCKED);
+      mocks.onCb!({ kind: 'app-ready', modelId: 'm1', path: PAGE, nonce: 'o1', name: 'page', origin: ORIGIN, started: true, manifest });
+      expect(meta.content).toBe(manifest ? VIEWPORT_LOCKED : VIEWPORT_ZOOMABLE);
+      appOff(root);
+      expect(meta.content).toBe(VIEWPORT_LOCKED);
+      appOn(root);
+      expect(meta.content).toBe(manifest ? VIEWPORT_LOCKED : VIEWPORT_ZOOMABLE);
+      tap(root, '[data-app-back]');
+      expect(meta.content).toBe(VIEWPORT_LOCKED);
+    } finally { meta.remove(); }
+  }); // mutation: rerender skips applyViewport
   test('the_switch_is_on_at_opening_labelled_app_at_the_right_of_the_bar', async () => {
     const { root } = await openAppFromFiles('page.html');
     answer('o1', true);
@@ -851,7 +887,6 @@ describe('the App switch', () => {
       expect(sourcePane(root)).toBe(pane);
       expect(editorIn(root, 'm1', PAGE)).toBe(editor);
 
-      // On, with nothing typed: no save, the app at once.
       appOn(root);
       expect(mocks.writes).toEqual([]);
       expect(sourcePane(root)).toBeNull();
@@ -914,7 +949,7 @@ describe('the App switch', () => {
     const editor = await sourceEditor(root);
     const back = root.querySelector('[data-app-back]') as HTMLElement;
     expect(shown(back)).toBe(true);
-    expect(back.textContent).toBe('Back');
+    expect(back.textContent).toBe('Files');
     editor.insertAtCursor('x');
     back.click();
     expect(mocks.writes).toHaveLength(1);
@@ -972,7 +1007,7 @@ describe('the App switch', () => {
     pageWindow(0, '<p>big</p>\n', EDIT_MAX_BYTES + 1);
     const pane = sourcePane(root)!;
     expect(pane.querySelector(`[data-reader="${PAGE}"]`)?.textContent).toContain('<p>big</p>');
-    expect(pane.querySelector('[data-too-large-to-edit]')?.textContent).toBe('This file is too large to edit on the phone.');
+    expect(pane.querySelector('[data-too-large-to-edit]')?.textContent).toBe('This file is too large to edit.');
     expect(root.querySelector('[data-editor-host]')).toBeNull();
     expect(appSwitch(root).checked).toBe(false);
     appOn(root);
@@ -990,12 +1025,11 @@ describe('the App switch', () => {
       refused: 'too_large',
     });
     expect(sourcePane(root)!.querySelector('[data-reader-refused="too_large"]')?.textContent)
-      .toBe('This file is too large for the reader to open.');
+      .toBe('This file is too large to open.');
     expect(appSwitch(root).checked).toBe(false);
     appOn(root);
     appOff(root);
     appOn(root);
-    // Ignore a late source answer once source is closed so app mode stays selected.
     pageWindow(0, '<p>late</p>\n', 12);
     mocks.onCb!({ kind: 'read-unanswered', modelId: 'm1', path: PAGE });
     expect(sourcePane(root)).toBeNull();
@@ -1017,9 +1051,9 @@ describe('the App switch', () => {
     expect(root.querySelector('[data-files-shell]')?.getAttribute('data-files-mode')).toBe('listing');
     expect(root.querySelector('[data-files-error]')).toBeNull();
 
-    const t = openApp(fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
+    const t = openFile(fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
       kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
-    }).state, 'm1', PAGE, SCREEN).state;
+    }).state, 'm1', PAGE, { kind: 'listing', folder: 'Programs/yearly' }, { screen: SCREEN }).state;
     const closed = showRendered(showRendered(t, false).state, true, { dirty: false, text: '', save: null }).state;
     expect(closed.editor).toBeUndefined();
     expect(fileWindow(closed, {
@@ -1070,7 +1104,7 @@ describe('the App switch', () => {
     const listed = fileListing(openFiles(initialNavigation, 'm1', 'Programs/yearly').state, {
       kind: 'file-listing', modelId: 'm1', path: 'Programs/yearly', entries: LISTING,
     }).state;
-    let s = appOpenSent(openApp(listed, 'm1', PAGE, SCREEN).state, SCREEN, 'n1');
+    let s = appOpenSent(openFile(listed, 'm1', PAGE, { kind: 'listing', folder: 'Programs/yearly' }, { screen: SCREEN }).state, SCREEN, 'n1');
     const listing = s.files;
     const opened = showRendered(s, false);
     expect(opened.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: PAGE, offset: 0 }]);
@@ -1105,7 +1139,7 @@ describe('the App switch', () => {
     }
     s = showRendered(s, true).state;
     expect(s.app?.source).toBeUndefined();
-    expect(closeApp(s).state.files).toBe(listing);
+    expect(fileBack(s).state.files).toBe(listing);
   });
 });
 
@@ -1318,7 +1352,6 @@ describe('a .tex file whose PDF lookup fails', () => {
     expect(editorIn(root, 'm1', 'paper/intro.tex')?.text()).toBe(text);
     expect(root.querySelector('[data-file-switch]')?.closest('label')?.isConnected ?? false, 'no switch yet').toBe(false);
 
-    // Asked again; this time the sibling is there.
     mocks.onCb!({ kind: 'status', state: 'live' });
     await vi.waitFor(() => expect(mocks.resolves.at(-1)!.nonce).not.toBe(ask.nonce));
     const again = mocks.resolves.at(-1)!;
@@ -1395,10 +1428,8 @@ describe('saving in place when the app is hidden or reloaded', () => {
     expect(handle.text()).toBe(`typed ${TEXT}`);
     expect(handle.isDirty()).toBe(false);
     expect(root.querySelector('[data-editor-screen]')).not.toBeNull();
-    // Hidden again with no new change: nothing is written.
     hide();
     expect(mocks.writes).toHaveLength(1);
-    // A new change saves on top of the saved text.
     handle.insertAtCursor('more ');
     hide();
     expect(mocks.writes).toHaveLength(2);
@@ -1442,4 +1473,29 @@ describe('saving in place when the app is hidden or reloaded', () => {
     await vi.waitFor(() => expect(reloads).toBe(1));
     expect(editorIn(root, 'm1', 'notes/todo.txt')!.isDirty()).toBe(false);
   });
+});
+
+// Mutation: omit the disclosure and put the parser/error detail on the main line.
+test.each([
+  ['bad-manifest', 'The app’s settings file has a mistake.', 'The app’s tunel-app.toml could not be read. Fix it, then open the app again.'],
+  ['start-failed', 'The app’s command could not be started.', 'The app’s command failed with this error.'],
+] as const)('an app %s keeps raw detail behind the triangle across redraws', (reason, sentence, lead) => {
+  const detail = 'command: invalid <value>\nline 3';
+  const v = view({ openNonce: 'detail-' + reason, origin: undefined, refused: { reason, detail } });
+  const root = mount();
+  renderAppFrame(root, v, noClose, HERE);
+  const line = root.querySelector('[data-app-status]')!;
+  const disclosure = line.querySelector<HTMLDetailsElement>('.s-main > details.unfold')!;
+  expect(disclosure).not.toBeNull();
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.querySelector('summary')?.textContent).toBe(sentence);
+  expect(disclosure.querySelector('[data-unfold-text]')?.textContent).toBe(lead + '\n\n' + detail);
+  expect(line.lastElementChild?.hasAttribute('data-dismiss')).toBe(true);
+  disclosure.open = true;
+  disclosure.dispatchEvent(new Event('toggle'));
+  renderAppFrame(root, { ...v, name: 'New name' }, noClose, HERE);
+  expect(root.querySelector('details')).toBe(disclosure);
+  expect(disclosure.open).toBe(true);
+  renderAppFrame(root, { ...v, openNonce: 'next-' + reason }, noClose, HERE);
+  expect(root.querySelector<HTMLDetailsElement>('details')?.open).toBe(false);
 });

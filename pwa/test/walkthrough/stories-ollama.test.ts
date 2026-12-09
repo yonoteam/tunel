@@ -127,14 +127,16 @@ runIf('the Ollama row offers local and cloud models on one wheel, and a cloud mo
     await phone.until('the banner names the harness on Ollama and the model',
       () => eyebrow(phone).includes('Codex · Ollama') && eyebrow(phone).includes('glm-5.3:cloud'), 20000);
 
-    // The session sheet must use the same model list, and a switch must reach a
-    // subsequent turn.
     phone.tap(`[data-model-picker="${modelId}"]`);
     await phone.until('the model sheet opens', () => phone.$(`[data-model-sheet="${modelId}"]`), 5000);
-    expect(phone.all('[data-harness-model]').map((b) => b.getAttribute('data-harness-model')).sort(),
+    expect(phone.all('[data-model-sheet] [data-wheel-row]').map((b) => b.getAttribute('data-wheel-row')).sort(),
       'the sheet does not offer what the session offers').toEqual([...OFFERED_IDS].sort());
-    phone.tap('[data-harness-model="qwen3:0.6b"]');
-    await phone.until('the sheet closes on the tap that picks',
+    phone.tap('[data-model-sheet] [data-wheel-row="qwen3:0.6b"]');
+    await phone.until('qwen3:0.6b is in the band',
+      () => phone.$('[data-model-sheet] [data-wheel-row][data-centred]')?.getAttribute('data-wheel-row') === 'qwen3:0.6b',
+      5000);
+    phone.tap('[data-model-sheet] [data-model-sheet-switch]');
+    await phone.until('the sheet closes on Switch',
       () => phone.$('[data-model-sheet-wrap]') === null, 5000);
     // Inbound workers can deliver chat before the switch, omitting the new model
     // parameter. Send another message until a turn includes it.
@@ -161,7 +163,6 @@ runIf('with no Ollama answering, the picker says so and offers no launch', async
     expect(usable(phone, '[data-create-launch]'), 'a launch was offered with no Ollama').toBe(false);
     expect(usable(phone, '[data-launch-here]'), 'a launch was offered with no Ollama').toBe(false);
 
-    // An Ollama failure must not disable plain Codex launches.
     phone.tap('[data-harness="codex"]');
     expect(phone.$('[data-ollama-models-note]'), 'the Ollama sentence outlived its row').toBeNull();
     expect(usable(phone, '[data-create-launch]')).toBe(true);

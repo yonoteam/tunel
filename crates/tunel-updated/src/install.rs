@@ -95,7 +95,7 @@
 //! installed it, so no retained bundle is needed for a rollback.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -148,26 +148,26 @@ impl Operator {
     }
 }
 
-/// A `systemctl` command for the operator's own user manager, run by the
-/// updater as root.
-///
-/// Every `systemctl` the updater runs passes `--no-ask-password`. As root
-/// the flag changes nothing. Run by another user from a desktop session (a
-/// test that reached the real binary), it makes the call fail at once
-/// instead of asking polkit, which would show a password dialog on the
-/// desktop that can stay open for days.
-fn user_manager_command(op: &Operator, tail: &[&str]) -> Vec<String> {
-    let mut command: Vec<String> = ["systemctl", "--no-ask-password", "--user", "-M"]
+/// A `systemctl` command line with `--no-ask-password` first. As root the
+/// flag changes nothing. Run by another user from a desktop session (a test
+/// that reached the real binary), it makes the call fail at once instead of
+/// asking polkit, which would show a password dialog on the desktop that can
+/// stay open for days.
+pub(crate) fn systemctl(args: &[&str]) -> Vec<String> {
+    ["systemctl", "--no-ask-password"]
         .iter()
+        .chain(args)
         .map(|s| s.to_string())
-        .collect();
-    command.push(format!("{}@", op.as_str()));
-    command.extend(tail.iter().map(|s| s.to_string()));
-    command
+        .collect()
 }
 
-/// The restart command for `tunel-cp`, a user unit in the operator's systemd
-/// manager.
+/// A `systemctl` command for the operator's own user manager, run by the
+/// updater as root.
+fn user_manager_command(op: &Operator, tail: &[&str]) -> Vec<String> {
+    let manager = format!("{}@", op.as_str());
+    systemctl(&[&["--user", "-M", manager.as_str()], tail].concat())
+}
+
 pub(crate) fn restart_tunel_cp(op: &Operator) -> Vec<String> {
     user_manager_command(op, &["restart", "tunel-cp"])
 }
@@ -180,23 +180,20 @@ pub(crate) fn manager_probe(op: &Operator) -> Vec<String> {
 
 /// `tunneld` is a system unit, and this daemon runs as root, so a plain
 /// `systemctl` restarts it.
-pub(crate) const RESTART_TUNNELD: &[&str] =
-    &["systemctl", "--no-ask-password", "restart", "tunneld"];
+pub(crate) fn restart_tunneld() -> Vec<String> {
+    systemctl(&["restart", "tunneld"])
+}
 
 /// The default age an orphaned scratch extraction directory must reach before
-/// [`sweep_stale_install_scratch`] removes it. It matches
-/// `crate::store::ORPHANED_BUNDLE_STALE_AGE`, for the same reason: it is much
-/// longer than any real install takes between creating the directory and
-/// finishing with it.
-pub const SCRATCH_STALE_AGE: Duration = Duration::from_secs(300);
+/// [`sweep_stale_install_scratch`] removes it. It is much longer than any real
+/// install takes between creating the directory and finishing with it.
+pub const SCRATCH_STALE_AGE: Duration = crate::store::ORPHANED_BUNDLE_STALE_AGE;
 
 /// The name prefix of every scratch extraction directory in the system temp
 /// directory. [`scratch_extract_dir`] appends 128 random bits to it, and
 /// [`sweep_stale_install_scratch`] matches it.
 const SCRATCH_DIR_PREFIX: &str = "tunel-updated-install-";
 
-/// Where an install writes.
-///
 /// `bin_dir` and `pwa_dir` are public so a test can point them at a
 /// temporary directory. `quarantine_bundle` is a [`RetainedBundle`], which
 /// only `crate::store::Store` can produce, so the struct cannot be built with
@@ -213,7 +210,6 @@ pub struct InstallTargets {
     /// decides which serial the plan installs as (see [`plan_install`] for why
     /// it takes precedence over [`VerifiedDeploy::serial`]).
     pub quarantine_bundle: RetainedBundle,
-    /// The account whose user manager runs `tunel-cp`.
     pub operator: Operator,
 }
 
@@ -256,8 +252,6 @@ pub enum Operation {
         source_rel: &'static str,
         dest: PathBuf,
     },
-    /// Sync every file under the bundle's `pwa/` tree into `dest`, skipping
-    /// every name in `preserve`.
     SyncPwa {
         dest: PathBuf,
         preserve: Vec<String>,
@@ -326,7 +320,6 @@ pub struct InstallPlan {
     pub operations: Vec<Operation>,
 }
 
-/// Whether [`execute_install`] reports what it would do, or does it.
 pub enum RunMode<'a> {
     /// Changes nothing: no file is read, no directory created, no process
     /// started, no `Store` used. Each [`Operation`] is described from its own
@@ -397,7 +390,6 @@ pub fn plan_install(v: &VerifiedDeploy, targets: &InstallTargets) -> InstallPlan
     )
 }
 
-/// The plan [`plan_install`] returns, built from plain values.
 fn build_plan(
     targets: &InstallTargets,
     request_id: String,
@@ -444,15 +436,12 @@ fn build_plan(
     });
     operations.push(Operation::RestartUnit {
         label: "tunneld",
-        command: RESTART_TUNNELD.iter().map(|s| s.to_string()).collect(),
+        command: restart_tunneld(),
     });
 
     InstallPlan { operations }
 }
 
-/// The `(path inside the bundle, filename under bin_dir)` pair for a bundle
-/// target name, or `None` for a name that is not one of the three server
-/// binaries (`pwa/`, or an unknown name).
 fn binary_mapping(bundle_target_name: &str) -> Option<(&'static str, &'static str)> {
     if bundle_target_name == PREFIX_TUNNELD {
         Some((PREFIX_TUNNELD, "tunneld"))
@@ -600,15 +589,7 @@ pub fn sweep_stale_install_scratch(stale_after: Duration) -> usize {
             continue;
         }
         let path = entry.path();
-        let is_stale = fs::symlink_metadata(&path)
-            .and_then(|m| m.modified())
-            .and_then(|modified| {
-                modified
-                    .elapsed()
-                    .map_err(|e| io::Error::other(e.to_string()))
-            })
-            .is_ok_and(|age| age >= stale_after);
-        if !is_stale {
+        if !crate::store::older_than(&path, stale_after) {
             continue;
         }
         match fs::remove_dir_all(&path) {
@@ -984,14 +965,12 @@ mod tests {
         Operator::parse("alice").unwrap()
     }
 
-    /// Property: both restart commands are exactly these vectors, each carries
-    /// `--no-ask-password`, and the `tunel-cp` one names the configured
-    /// operator's manager. Without `--no-ask-password`, a `systemctl` run by a
+    /// Without `--no-ask-password`, a `systemctl` run by a
     /// user other than root from a desktop session asks polkit, which shows a
     /// password dialog on the desktop. With it, the call fails at once.
     ///
     /// Mutation: hard-code another account in `restart_tunel_cp`, or drop
-    /// `--no-ask-password` from either command. Run: an `assert_eq!` fails.
+    /// `--no-ask-password` from `systemctl()`. Run: an `assert_eq!` fails.
     #[test]
     fn the_tunel_cp_restart_names_the_configured_operator() {
         assert_eq!(
@@ -1007,13 +986,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            RESTART_TUNNELD,
-            &["systemctl", "--no-ask-password", "restart", "tunneld"]
+            restart_tunneld(),
+            ["systemctl", "--no-ask-password", "restart", "tunneld"]
         );
     }
 
-    /// Property: the probe is exactly this vector for the configured
-    /// operator and carries `--no-ask-password`.
     #[test]
     fn the_manager_probe_names_the_configured_operator() {
         assert_eq!(
@@ -1030,10 +1007,6 @@ mod tests {
         );
     }
 
-    /// Property: ordinary and unusual but legal account names parse. Names
-    /// that are empty, root, contain whitespace, a slash or an `@`, start
-    /// with `-`, or are longer than 32 bytes are refused with a message
-    /// that names `--operator`.
     #[test]
     fn operator_names() {
         for good in ["alice", "jo.doe", "ci_runner-2"] {

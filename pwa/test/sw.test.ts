@@ -2,22 +2,34 @@ import { test, expect, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { notificationFromPush, parsePushPayload, PUSH_KINDS } from '../src/push.js';
+import { notificationFromPush, parsePushPayload, PUSH_BODY, PUSH_KINDS, PUSH_TITLE } from '../src/push.js';
 
 const REPO = path.resolve(__dirname, '../..');
 const constants = JSON.parse(readFileSync(path.join(REPO, 'crates/proto/tests/constants.json'), 'utf8'));
 
+test('approval and ended notifications identify the resident by name', () => {
+  for (const kind of ['approval_requested', 'resident_exited']) {
+    expect(notificationFromPush({ kind, name: 'Garden' }).body).toContain('Garden');
+    expect(parsePushPayload({ kind, name: 'Garden', seen_at: 17 })).toEqual({ kind, name: 'Garden' });
+    for (const name of [null, 17, {}, []]) {
+      expect(parsePushPayload({ kind, name })).toEqual({ kind });
+    }
+  }
+});
+
+test('unknown and unreadable pushes use the same fallback', () => {
+  expect(notificationFromPush({ kind: 'new_kind' })).toEqual(notificationFromPush(null));
+});
+
 test('the words the server actually sends each wake the phone', () => {
-  // Keep literal push payloads independent of the app table and aligned with
-  // `crates/tunneld/tests/push.rs`. A fabricated kind such as `approval_pending`
-  // would test a word the server never sends.
-  expect(notificationFromPush(JSON.parse('{"kind":"resident_exited"}')))
-    .toEqual({ title: 'tunel', body: 'wake: resident_exited' });
-  expect(notificationFromPush(JSON.parse('{"kind":"approval_requested"}')))
-    .toEqual({ title: 'tunel', body: 'wake: approval_requested' });
-  expect(notificationFromPush(JSON.parse('{"kind":"trace_store_failed"}')))
-    .toEqual({ title: 'tunel', body: 'wake: trace_store_failed' });  expect(notificationFromPush(JSON.parse('{"kind":"deploy_requested"}')))
-    .toEqual({ title: 'tunel', body: 'wake: deploy_requested' });
+  for (const kind of PUSH_KINDS) {
+    const describe: (name?: string) => string = PUSH_BODY[kind];
+    for (const name of [undefined, 'Garden', '']) {
+      const notification = notificationFromPush({ kind, name });
+      expect(notification).toEqual({ title: PUSH_TITLE, body: describe(name) });
+      expect(notification.body).not.toContain('undefined');
+    }
+  }
 });
 
 test('this worker names exactly the push kinds the server names', () => {
@@ -37,19 +49,56 @@ test('a wake-up that does not say what it is about still wakes the phone', () =>
     {}, { kind: 5 }, { kind: null }, { kind: '' }, { kinds: ['resident_exited'] },
   ]) {
     expect(notificationFromPush(junk), `${JSON.stringify(junk)} changed the wake-up`)
-      .toEqual({ title: 'tunel', body: 'wake' });
+      .toEqual({ title: PUSH_TITLE, body: PUSH_BODY.unknown() });
     expect(parsePushPayload(junk)).toBeNull();
   }
 });
 
-test('a kind newer than this app still reaches the operator, with its word', () => {
-  // A newer server can add a kind before the app updates. The word is only
-  // displayed and grants no authority, so rejecting it would lose a notification.
+test('a kind newer than this app still reaches the operator', () => {
+  // A newer server can add a kind before the app updates. Keep the wake-up
+  // with generic text so unknown words do not cost the notification.
   expect(parsePushPayload({ kind: 'resident_disappeared' })).toEqual({ kind: 'resident_disappeared' });
   expect(notificationFromPush({ kind: 'resident_disappeared' }))
-    .toEqual({ title: 'tunel', body: 'wake: resident_disappeared' });
+    .toEqual({ title: PUSH_TITLE, body: PUSH_BODY.unknown() });
+  for (const kind of ['toString', 'constructor', '__proto__']) {
+    expect(notificationFromPush({ kind, name: 'Garden' }))
+      .toEqual({ title: PUSH_TITLE, body: PUSH_BODY.unknown() });
+  }
   // Extra notification fields also grant no authority and may be ignored.
   expect(parsePushPayload({ kind: 'resident_exited', seen_at: 17 })).toEqual({ kind: 'resident_exited' });
+});
+
+test('push events show one notification and keep unreadable events visible', async () => {
+  const handlers: Record<string, (e: unknown) => void> = {};
+  const show = vi.fn(() => Promise.resolve());
+  vi.resetModules();
+  vi.stubGlobal('self', {
+    addEventListener: (kind: string, handler: (e: unknown) => void) => { handlers[kind] = handler; },
+    registration: { showNotification: show },
+  });
+  try {
+    await import('../src/sw.js');
+    const cases = [
+      ...PUSH_KINDS.flatMap((kind) => [undefined, 'Garden'].map((name) => ({
+        data: { kind, name }, body: (PUSH_BODY[kind] as (name?: string) => string)(name),
+      }))),
+      { data: { kind: 'new_kind', name: 'Garden' }, body: PUSH_BODY.unknown() },
+      { data: null, body: PUSH_BODY.unknown() },
+    ];
+    for (const { data, body } of cases) {
+      show.mockClear();
+      let pending: Promise<unknown> | undefined;
+      handlers.push!({
+        data: { json: () => { if (data === null) throw new Error('invalid JSON'); return data; } },
+        waitUntil: (p: Promise<unknown>) => { pending = p; },
+      });
+      expect(pending).toBeInstanceOf(Promise);
+      await pending;
+      expect(show).toHaveBeenCalledExactlyOnceWith(PUSH_TITLE, { body });
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 test('a new worker takes over immediately instead of waiting behind the old one', async () => {

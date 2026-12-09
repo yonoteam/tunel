@@ -1,6 +1,7 @@
-import { el, statePill, shortDir, dismissible } from './parts.js';
+import { noteDiagnosticAction } from '../diagnostics/sources.js';
+import { el, statePill, shortDir, dismissible, message } from './parts.js';
 import { thinkingGears } from './gears.js';
-import { slideToConfirm } from './slider.js';
+import { setSlideAvailable, slideToConfirm } from './slider.js';
 import type { Handlers, StopStatus, ChatStatus } from './types.js';
 import { offersPickUp } from '../state.js';
 import {
@@ -8,6 +9,7 @@ import {
 } from './session-status.js';
 import { COMPOSER_MAX_ROWS, pathIcon, sendIcon, type SessionState } from './session-parts.js';
 import { harnessBadgeText } from './list.js';
+import { switchStatusText, switchStatusClass } from './model-sheet.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -71,6 +73,8 @@ export function composer(shell: HTMLElement, modelId: string, h: Handlers, draft
   const wrap = el('div', { className: 'composer' });
   const field = el('div', { className: 'field' });
   const input = el('textarea') as HTMLTextAreaElement;
+  input.setAttribute('autocomplete', 'off');
+  input.setAttribute('aria-label', 'Message');
   input.setAttribute('data-chat', '');
   input.rows = 1;
   if (draft) input.value = draft;
@@ -92,8 +96,10 @@ export function composer(shell: HTMLElement, modelId: string, h: Handlers, draft
       // clear after `onResume`.
       if (shell.getAttribute('data-mode') === 'stopped'
         && shell.getAttribute('data-execution-kind') !== 'native') {
-        h.onResume(modelId, text);
-        clearComposer(input);
+        if (h.onResume(modelId, text)) {
+          clearComposer(input);
+          noteDiagnosticAction(shell.ownerDocument);
+        }
         return;
       }
       clearComposer(input);
@@ -108,6 +114,7 @@ export function composer(shell: HTMLElement, modelId: string, h: Handlers, draft
             ? generation : undefined);
       }
       else h.onSend(modelId, text);
+      noteDiagnosticAction(shell.ownerDocument);
     },
   });
   send.setAttribute('data-send', '');
@@ -117,11 +124,6 @@ export function composer(shell: HTMLElement, modelId: string, h: Handlers, draft
   dictate.setAttribute('data-handler', h.onDictationTap ? 'present' : 'absent');
   dictate.setAttribute('aria-label', 'Dictate');
   dictate.title = 'Dictate';
-  // Set the 52px target dimensions inline so Dictate meets the target-size
-  // rule while a cached service-worker shell is replaced by the build
-  // containing the matching stylesheet.
-  dictate.style.width = '52px';
-  dictate.style.height = '52px';
   const mic = document.createElementNS(SVG_NS, 'svg');
   mic.setAttribute('class', 'i');
   mic.setAttribute('viewBox', '0 0 24 24');
@@ -175,8 +177,7 @@ export function refreshSendState(shell: HTMLElement): void {
   const pickUp = shell.querySelector('[data-pick-up]') as HTMLButtonElement | null;
   const blocked = input.disabled || shell.hasAttribute('data-dictation-state')
     || (pickUp?.disabled ?? false) || input.value.trim().length === 0;
-  send.setAttribute('aria-disabled', String(blocked));
-  send.classList.toggle('is-disabled', blocked);
+  setSlideAvailable(send, !blocked);
 }
 
 /** Restore undelivered text once per nonce, only into an empty field. A new
@@ -208,13 +209,11 @@ export function restoreUndeliveredDraft(shell: HTMLElement, chat: ChatStatus | n
 }
 
 /** The halt bar requires a slide because an accidental touch must not stop a
- * working resident. The caption explains that resuming remains a separate
- * action at the operator's chosen time. */
+ * working resident. */
 export function haltBar(modelId: string, h: Handlers): HTMLElement {
   const bar = el('div', { className: 'haltbar' });
   const stop = slideToConfirm({
     label: 'Stop',
-    caption: 'you can pick it up again',
     className: 'slider--halt',
     glyph: stopIcon,
     onConfirm: () => h.onStop(modelId),
@@ -238,14 +237,12 @@ export function pickUpBar(modelId: string, h: Handlers, shell: HTMLElement): HTM
   label.appendChild(playIcon());
   label.appendChild(document.createTextNode(' Pick up'));
   btn.appendChild(label);
-  btn.appendChild(el('small', {}, 'resumes where it stopped'));
   // Pick up permits an empty prompt. Clear supplied text afterward so a
   // prompt passed to `onResume` is not displayed as unsent.
   btn.addEventListener('click', () => {
     const input = shell.querySelector('[data-chat]') as HTMLTextAreaElement;
     const text = input.value.trim();
-    h.onResume(modelId, text || undefined);
-    clearComposer(input);
+    if (h.onResume(modelId, text || undefined)) clearComposer(input);
   });
   bar.appendChild(btn);
   return bar;
@@ -261,15 +258,18 @@ function nativeActionBar(modelId: string, state: SessionState, h: Handlers): HTM
   if (native.cooperativeCancelMeasured && generation !== undefined && h.onCancelNative
     && (native.controls.cancellation === 'enabled' || native.controls.cancellation === 'pending')) {
     const adapterPending = native.controls.cancellation === 'pending';
-    const cancel = el('button', { className: 'btn btn--tall btn--wide' },
-      localPending || adapterPending ? 'Cancellation pending' : 'Cancel native work') as HTMLButtonElement;
-    cancel.setAttribute('data-cancel-native', modelId);
-    cancel.setAttribute('aria-label', localPending || adapterPending
-      ? `Cancellation pending for ${modelId}` : `Cancel native work for ${modelId}`);
-    cancel.disabled = localPending || adapterPending || native.controls.cancellation !== 'enabled';
-    cancel.addEventListener('click', () => {
-      if (!cancel.disabled) h.onCancelNative!(modelId, generation);
+    const pending = localPending || adapterPending;
+    // A slide, as for Stop: an accidental touch must not cancel a sub-agent.
+    // The slider checks availability itself before confirming.
+    const cancel = slideToConfirm({
+      label: pending ? 'Cancellation pending' : 'Cancel',
+      className: 'slider--halt',
+      onConfirm: () => h.onCancelNative!(modelId, generation),
     });
+    cancel.setAttribute('data-cancel-native', modelId);
+    cancel.setAttribute('aria-label', pending
+      ? `Cancellation pending for ${modelId}` : `Cancel ${modelId}`);
+    setSlideAvailable(cancel, !pending && native.controls.cancellation === 'enabled');
     bar.appendChild(cancel);
   }
 
@@ -278,32 +278,41 @@ function nativeActionBar(modelId: string, state: SessionState, h: Handlers): HTM
     if (cancellation.state === 'pending') {
       statusText = 'Cancelling…';
     } else if (cancellation.state === 'unacknowledged') {
-      statusText = 'No answer — may still be running.';
+      statusText = 'No answer. It may still be running.';
     } else {
       // Harness acceptance confirms the cancellation request, not that the
       // work has ended.
-      statusText = `Cancel received (${cancellation.result ?? 'unknown'}). May still be running.`;
+      statusText = 'Cancel sent. May still be running.';
     }
   } else if (native.nativeState === 'cancelling') {
     statusText = 'Cancelling…';
   }
   if (statusText) {
-    const status = el('div', { className: 'native-cancel-status' }, statusText);
-    status.setAttribute('data-native-cancel-status', cancellation?.state ?? 'adapter-pending');
-    status.setAttribute('role', 'status');
-    bar.appendChild(status);
+    const state = cancellation?.state ?? 'adapter-pending';
+    if (state === 'unacknowledged') {
+      // No answer is a failure the operator should see and dismiss: the red message.
+      const red = message('halt', statusText);
+      red.setAttribute('data-native-cancel-status', state);
+      const kept = dismissible(red, `native-cancel:${generation}`);
+      if (kept) bar.appendChild(kept);
+    } else {
+      const status = el('div', { className: 'native-cancel-status' }, statusText);
+      status.setAttribute('data-native-cancel-status', state);
+      status.setAttribute('role', 'status');
+      bar.appendChild(status);
+    }
   }
 
   if (!native.owner) {
     const limitation = el('div', { className: 'native-owner-limitation' },
-      'Hard Stop is unavailable because the execution owner could not be verified. The native task may continue remotely.');
+      'Stop is not available here.');
     limitation.setAttribute('data-native-owner-stop-limitation', '');
     bar.appendChild(limitation);
     return bar;
   }
 
   const label = native.owner.scope === 'owner-unit'
-    ? `Stop ${native.owner.name} and its native agents.`
+    ? `Stop ${native.owner.name} and its sub-agents`
     : `Stop ${native.owner.name}`;
   const stop = slideToConfirm({
     label, className: 'slider--halt', glyph: stopIcon,
@@ -313,7 +322,7 @@ function nativeActionBar(modelId: string, state: SessionState, h: Handlers): HTM
   stop.setAttribute('data-stop-owner-id', native.owner.id);
   bar.appendChild(stop);
   if (native.owner.scope !== 'owner-unit') {
-    const caveat = el('small', { className: 'native-stop-caveat' }, 'The native task may continue remotely.');
+    const caveat = el('small', { className: 'native-stop-caveat' }, 'May keep running.');
     caveat.setAttribute('data-native-stop-scope', native.owner.scope);
     bar.appendChild(caveat);
   }
@@ -360,9 +369,27 @@ export function refreshResumeSlot(shell: HTMLElement, state: SessionState): void
   line.setAttribute('role', 'status');
   line.appendChild(resumeBannerIcon(resume));
   line.appendChild(el('div', { className: 's-main' }, resumeStatusText(resume)));
-  // Key a dismissed resume failure by its own nonce.
   if (resumeBannerClass(resume) === 'is-halt'
     && !dismissible(line, `resume:${resume.nonce ?? `${resume.state}:${resume.result ?? ''}`}`)) return;
+  slot.appendChild(line);
+}
+
+/** The outcome of a model switch, drawn under the resume line so it is seen
+ * without reopening the sheet. A refusal is red with a dismissal shared with
+ * the sheet's own line; busy is grey, has none, and is timed by the app. */
+export function refreshModelSwitchSlot(shell: HTMLElement, modelId: string, state: SessionState): void {
+  const slot = shell.querySelector('.model-switch-slot') as HTMLElement;
+  slot.replaceChildren();
+  const sw = state.harnessModelSwitch;
+  if (!sw) return;
+  const text = switchStatusText(sw);
+  if (text === null) return;
+  const tone = switchStatusClass(sw);
+  const line = message(tone === 'is-halt' ? 'halt' : 'pending', text);
+  line.setAttribute('data-model-switch', sw.state);
+  if (sw.result !== undefined) line.setAttribute('data-model-switch-result', sw.result);
+  if (tone === 'is-halt'
+    && !dismissible(line, `model:${modelId}:${sw.nonce ?? `${sw.state}:${sw.result ?? ''}`}`)) return;
   slot.appendChild(line);
 }
 
@@ -388,12 +415,12 @@ export function refreshActionSlot(
       slot.setAttribute('data-for', key);
       slot.replaceChildren(nativeActionBar(modelId, state, h));
     }
-    const cancel = slot.querySelector('[data-cancel-native]') as HTMLButtonElement | null;
+    const cancel = slot.querySelector('[data-cancel-native]') as HTMLElement | null;
     if (cancel) {
       const localPending = native.cancellation !== undefined
         && native.cancellation.nativeGeneration === native.nativeGeneration
         && native.cancellation.state === 'pending';
-      cancel.disabled = localPending || native.controls.cancellation !== 'enabled';
+      setSlideAvailable(cancel, !localPending && native.controls.cancellation === 'enabled');
     }
     return;
   }
@@ -421,7 +448,7 @@ export function applyMode(shell: HTMLElement, state: SessionState): void {
   input.disabled = nativeReadOnly;
   const dictate = shell.querySelector('[data-dictate]') as HTMLButtonElement | null;
   if (dictate) dictate.disabled = nativeReadOnly || dictate.getAttribute('data-handler') === 'absent';
-  input.placeholder = nativeReadOnly ? 'No measured direct-input route' : 'Message the model…';
+  input.placeholder = nativeReadOnly ? 'Read-only' : 'Message the model…';
   refreshSendState(shell);
   // Keep the Send label in every mode. Pick up already names the stopped
   // session's resume action, while Send still submits the typed text.

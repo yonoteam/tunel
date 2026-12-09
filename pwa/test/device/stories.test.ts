@@ -34,7 +34,7 @@ runIf('a running session is on screen when the app opens', async () => {
     const body = await screen.text();
     expect(body).toContain('alpha');
 
-    // Measure the workspace row control. The `[data-session]` attribute belongs
+    // The `[data-session]` attribute belongs
     // to an open session shell and is absent on this cold-open list. A positive
     // row size checks geometry that jsdom cannot measure.
     const listing = await screen.box('[data-resident-open]');
@@ -190,7 +190,7 @@ runIf('a tool call in a trace is something you can actually see', async () => {
     await screen.slide('[data-send]');
 
     // A disclosure previously rendered as a blank, zero-height strip while
-    // existence and handler tests passed. Measure its target height.
+    // existence and handler tests passed.
     const toggle = screen.page.locator('summary').first();
     await toggle.waitFor({ state: 'attached', timeout: 30_000 });
     const box = await screen.box('summary');
@@ -318,25 +318,19 @@ runIf('the trace tail stays scrollable after loading earlier records', async () 
     await stack.emitRecord(modelId, 'say-a-lot');
     await screen.open();
     await screen.tap('long');
-    // The opening tail contains the newest `OPEN_TAIL` records. Wait for
-    // `record-600` to establish arrival before using the gap control.
     await screen.waitForText('record-600', 30_000);
 
     const earliestBefore = await earliestRecordNumber(screen);
-    // Put the history marker into view before tapping. This direct positioning
-    // is setup, not a gesture measurement: WebKit exposes no touch drag here.
-    await screen.page.$eval('[data-tail]', (el) => { (el as HTMLElement).scrollTop = 0; });
     const rebuiltOnLoad = await screen.countRebuilds('[data-tail]', async () => {
-      await screen.tap('Load 100 more');
-      await expect.poll(
-        () => earliestRecordNumber(screen),
-        { timeout: 30_000, interval: 250 },
-      ).toBeLessThan(earliestBefore);
+      await screen.page.locator('[data-tail]').evaluate((node) => {
+        node.scrollTop = 0;
+        node.dispatchEvent(new Event('scroll'));
+      });
+      await screen.waitFor(async () => (await earliestRecordNumber(screen)) < earliestBefore,
+        'the earlier rows are drawn', 30_000);
     });
-    // Prepending history and changing the marker requires the full-redraw path.
-    // Measure that expensive update to verify `countRebuilds` can still record
-    // large counts before relying on a small live-arrival count.
-    expect(rebuiltOnLoad).toBeGreaterThan(100);
+    expect(rebuiltOnLoad).toBeGreaterThan(0);
+    expect(rebuiltOnLoad).toBeLessThan(110);
 
     // Count rendered rows rather than stored records. The redraw cost and
     // scroll stability depend on the roughly 200 loaded records after one page.
@@ -357,12 +351,12 @@ runIf('the trace tail stays scrollable after loading earlier records', async () 
     expect(afterScroll).toBeLessThan(beforeScroll);
 
     // Set a fresh position to separate arrival stability from keyboard-animation
-    // timing. This assumes `refreshTail` treats equal offsets identically whether
-    // reached by script or gesture: no source flag is stored and WebKit applies
-    // no scroll anchoring here. This test does not prove gesture equivalence.
-    const readingPosition = Math.round((await screen.page.$eval(
-      '[data-tail]', (el) => (el as HTMLElement).scrollHeight,
-    )) * 0.4);
+    // timing.
+    const readingPosition = await screen.page.$eval('[data-tail]', (el) => {
+      const reserve = el.querySelector('[data-history-spacer]')?.getBoundingClientRect().height ?? 0;
+      const travel = Math.max(0, el.scrollHeight - el.clientHeight - reserve);
+      return Math.round(reserve + travel * 0.4);
+    });
     await screen.page.$eval(
       '[data-tail]', (el, top) => { (el as HTMLElement).scrollTop = top; }, readingPosition,
     );
@@ -527,21 +521,20 @@ runIf('a command refused with no session to name collects at the top of the list
 
       // Wait on the entry. CSS uppercases the heading in `innerText`, so check
       // its original wording through `textContent` separately.
-      await screen.waitForText('Launch \u00b7');
+      await screen.waitForText('Launch refused \u00b7');
       expect(await screen.page.locator('[data-refusals-heading]').textContent())
         .toBe('1 command refused');
 
       // Check visible text before opening the disclosure. Hidden DOM text
       // does not establish that the operator can read it.
-      expect(await screen.text()).not.toContain('a value was of the wrong kind');
+      expect(await screen.text()).not.toContain('Launch was refused. It was not understood.');
 
       // The `summary` element is included by `assertTargets`. A generic clickable
       // `div` would be omitted unless explicitly marked for measurement.
       const target = await screen.box('[data-refusal] summary');
       expect(target.height).toBeGreaterThanOrEqual(44);
 
-      // DOM order does not establish vertical placement. Measure that the refusal
-      // appears above session rows.
+      // DOM order does not establish vertical placement.
       const row = await screen.box('[data-resident]');
       expect(target.y).toBeLessThan(row.y);
 
@@ -549,8 +542,8 @@ runIf('a command refused with no session to name collects at the top of the list
       await screen.shot('refused-collected');
 
       // Require the tap to reveal the reason, beyond existence and handler checks.
-      await screen.tap('Launch ·');
-      await screen.waitForText('a value was of the wrong kind');
+      await screen.tap('Launch refused ·');
+      await screen.waitForText('Launch was refused. It was not understood.');
       await screen.shot('refused-reason');
 
       // Activity-map updates rerender the landing. Rebuilding an open `details`
@@ -559,7 +552,7 @@ runIf('a command refused with no session to name collects at the top of the list
       await stack.waitForResidentSession(modelId);
       for (let i = 0; i < 3; i++) await stack.emitRecord(modelId, `line ${i}`);
       await screen.waitForText('beta');
-      expect(await screen.text()).toContain('a value was of the wrong kind');
+      expect(await screen.text()).toContain('Launch was refused. It was not understood.');
 
       await screen.assertNoOverflow();
       expect(await screen.text()).toContain('alpha');

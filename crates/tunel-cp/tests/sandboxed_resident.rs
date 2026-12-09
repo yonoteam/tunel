@@ -337,6 +337,28 @@ fn a_prompt_is_readable_by_its_own_resident_and_by_no_other() {
     }
 }
 
+/// The recordings sit beside the trace store, not inside it, so a resident
+/// can read what a phone recorded while the store stays hidden from it.
+#[test]
+fn a_resident_reads_diagnostics_but_not_the_trace_store() {
+    let host = Host::new();
+    let spec = host.spec("diag", PROBE_HARNESS, None);
+    fifo(&spec.dir.join("go"));
+    let diag = tunel_cp::diagnostics::diagnostics_dir(&spec.store_dir).unwrap();
+    std::fs::create_dir_all(&diag).unwrap();
+    let segment = diag.join("x.jsonl");
+    let trace = spec.store_dir.join("x");
+    std::fs::write(&segment, "segment words").unwrap();
+    std::fs::write(&trace, "trace words").unwrap();
+
+    host.launch(&spec);
+
+    assert_eq!(
+        probe(&spec, &[&segment, &trace]),
+        ["read: segment words", "denied"]
+    );
+}
+
 fn protected_private_tmp() -> anyhow::Result<String> {
     Ok(format!("x /tmp/tunel-sandbox-{}-* - - - -\n", unsafe {
         libc::geteuid()

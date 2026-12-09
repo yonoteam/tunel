@@ -1,3 +1,4 @@
+import type { Origin } from '../model/types.js';
 import type { BulkRemovalScope } from '../model/bulk-removal.js';
 import type { DictationTarget } from '../dictation.js';
 import type { RootCommand } from '../model/root.js';
@@ -38,6 +39,15 @@ export type LaunchModelsView = { readonly row: LaunchRow } & (
       readonly recent: readonly string[];
       readonly default?: string;
     });
+
+/** One model a resident offers: `id` is what a switch sends, `label` the
+ * harness's name for it, `resolved` the model id it runs when the harness
+ * says. */
+export interface HarnessModelEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly resolved?: string;
+}
 
 export interface ModelRow {
   readonly id: string; readonly state: string; readonly last_activity: number;
@@ -95,6 +105,11 @@ export interface ModelRow {
    * unreported. Offer no selection in that case, consistent with
    * control-plane refusal of an unlisted model. */
   readonly harness_models?: readonly string[];
+  /** The same offered models as `harness_models`, in the same order, each with
+   * the harness's own name for it. `id` is what a switch sends. Absent for a
+   * resident that reported no names, such as one started before they existed;
+   * show `harness_models` then. */
+  readonly harness_model_entries?: readonly HarnessModelEntry[];
   /** A display flag for a requested but unconfirmed kill, separate from the
    * persisted lifecycle state. Show `Stopping…` and retain the live grouping
    * until termination is confirmed. Missing on older servers means false. */
@@ -106,7 +121,7 @@ export interface ModelRow {
 }
 
 export interface StopStatus {
-  readonly state: 'pending' | 'acknowledged' | 'unacknowledged';
+  readonly state: 'pending' | 'acknowledged' | 'unacknowledged' | 'not-sent';
   readonly mode: 'interrupt' | 'stop';
   readonly result?: string;
   /** Key dismissal by this Stop's nonce so a later Stop is shown again. The
@@ -118,7 +133,7 @@ export interface StopStatus {
 /** Resume has no mode field. Its result string carries the outcome, including
  * success, lifecycle refusals and safety failures. */
 export interface ResumeStatus {
-  readonly state: 'pending' | 'acknowledged' | 'unacknowledged';
+  readonly state: 'pending' | 'acknowledged' | 'unacknowledged' | 'not-sent';
   readonly result?: string;
   /** Key dismissal per resume attempt, as for `StopStatus.nonce`. Optional
    * for isolated view callers. */
@@ -165,8 +180,7 @@ export interface ApprovalDecision {
 
 /** Approval status preserves unfamiliar result strings so the operator can
  * still inspect them.
- * Known results include `resolved`, `stale`, `undelivered`, `busy` and
- * `invalid`. Unacknowledged is a distinct state: a payload signed for
+ * Unacknowledged is a distinct state: a payload signed for
  * another action receives no answer, so a button tap can end without a
  * result. */
 export interface ApprovalStatus {
@@ -227,17 +241,11 @@ export interface ListView {
 
 export interface Handlers {
   onOpenModel(id: string): void;
-  /** Open a resident folder or page on a new app screen. Optional for views
-   * without an explorer. `FilesHandlers` requires it and `check:targets`
-   * supplies a stub when rendering explorer controls. */
-  onOpenApp?(modelId: string, path: string): void;
-  /** Open a tapped reply path as an app when `opensAsApp` classifies it as a
-   * page or manifest, otherwise in that resident's explorer. Without a
-   * handler, render plain code instead of an inert link. */
-  onOpenPathLink?(modelId: string, path: string): void;
-  /** Leaving the app screen stops its app. Optional here for unrelated views,
-   * required by `renderAppFrame`. */
-  onCloseApp?(): void;
+  /** Open any file: a reply link, a row, a link in rendered Markdown, the forward
+   * bracket. Without this handler, path links stay plain code. `size` is a
+   * listing row's; without it a PDF is read before it opens. */
+  onOpenFile?(modelId: string, path: string, from: Origin, size?: number): void;
+  onFileBack?(): void;
   /** Open an attributed immediate child only after validating its current
    * `parent_id` against the requested parent. */
   onOpenSpawnedChild?(parentId: string, childId: string): void;
@@ -250,12 +258,6 @@ export interface Handlers {
   /** Open the read-only conversation of a Claude Code process discovered
    * inside `ownerId`. */
   onOpenFoundProcess?(ownerId: string, foundId: string): void;
-  /** Fetch older records when the discovered conversation's reader reaches
-   * the top. */
-  onFoundEarlier?(foundId: string): void;
-  /** Follow the newest records when the discovered conversation's reader
-   * reaches the bottom. */
-  onFoundLatest?(foundId: string): void;
   onCancelNative?(modelId: string, nativeGeneration: number): void;
   onBack(): void;
   /** Native sends include the generation rendered by the stable composer at
@@ -287,11 +289,8 @@ export interface Handlers {
   // Resume at the operator's chosen time. An optional prompt becomes initial
   // input to the resumed session. Pick up with no text passes no prompt and
   // is valid.
-  onResume(modelId: string, prompt?: string): void;
-  // Fetch the newest `limit` records adjacent to the displayed gap boundary,
-  // or all missing records when omitted. Preserve that distinction so a page
-  // request does not fetch the entire conversation.
-  onExpandGap(channel: string, limit?: number): void;
+  // True when the Pick up left the phone; the composer is cleared only then.
+  onResume(modelId: string, prompt?: string): boolean;
   // Use an explicit edit mode instead of per-row destructive swipes,
   // avoiding accidental removal while scrolling.
   onToggleEdit(): void;
@@ -329,9 +328,8 @@ export interface Handlers {
   // Walkthrough and device checks exercise the wired route from a conversation.
   onOpenFiles?(modelId: string): void;
   /** Path of the last file opened from the open resident. The forward
-   * bracket shows only while this is set and `onOpenLastFile` exists. */
+   * bracket shows only while this is set and `onOpenFile` exists. */
   lastFile?: string;
-  onOpenLastFile?(modelId: string): void;
   /** Omit the context gauge when no handler is supplied instead of rendering
    * an inert control. */
   onOpenContext?(modelId: string): void;
@@ -364,10 +362,10 @@ export interface Handlers {
    * Optional for callers that never render deploy controls. A card without
    * this handler provides no approval path instead of an inert action. */
   onDeployApprove?(requestId: string, pin: string): void;
+  onDeployDecline?(requestId: string): void;
   /** Approve the frozen command and directory snapshot displayed by the root
    * card using the deploy PIN. Optional for callers without root controls. */
   onRootApprove?(command: RootCommand, pin: string): void;
-  /** Declining requires no PIN. */
   onRootDecline?(command: RootCommand): void;
   /** Persist dismissal on this device so replay cannot restore the root
    * result line. */
@@ -413,8 +411,14 @@ export interface BrowseView {
    * resident in the same folder, so the warning leaves launch available. */
   readonly occupant?: string;
   readonly error?: string;
+  readonly errorDetail?: string;
   /** Outcome text for the latest launch from this directory. */
   readonly notice?: string;
+  /** Whether the notice reports progress (neutral) or a refusal (the red message). Absent keeps today's look. */
+  readonly noticeTone?: 'progress' | 'refusal';
+  /** The server's words behind the notice's disclosure, when its line could
+   *  not carry them. */
+  readonly noticeDetail?: string;
   /** Absent until a harness row has been selected and its offers requested. */
   readonly launchModels?: LaunchModelsView;
 }

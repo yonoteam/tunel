@@ -29,7 +29,6 @@ export function limitsAsked(s: LimitsState): Transition<LimitsState> {
   return { state: { ...s, view: { state: 'checking' }, owed: false }, effects: [] };
 }
 
-/** The transition retains an unsent check for the next `live` event. */
 export function limitsAskSent(s: LimitsState, sent: boolean): Transition<LimitsState> {
   return sent ? limitsAsked(s) : { state: { ...s, owed: true }, effects: [] };
 }
@@ -51,7 +50,7 @@ export function limitsAnswered(s: LimitsState, limits: UsageLimits): Transition<
   };
 }
 
-/** Only a pending check can become refused. Other refusals still appear on
+/** Other refusals still appear on
  * the landing without replacing an existing reading. */
 export function limitsRefused(s: LimitsState, sentence: string): Transition<LimitsState> {
   if (s.view?.state !== 'checking') return { state: s, effects: [] };

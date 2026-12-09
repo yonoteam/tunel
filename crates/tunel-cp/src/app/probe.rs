@@ -324,7 +324,6 @@ fn redirect_target(current: &str, location: &str, app_origin: &str) -> Option<St
     if location.is_empty() {
         return None;
     }
-    // Relative to the directory of the current path.
     let dir = current.rsplit_once('/').map_or("", |(dir, _)| dir);
     Some(format!("{dir}/{location}"))
 }

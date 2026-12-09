@@ -14,7 +14,6 @@ function tagsOf(root: HTMLElement): string[] {
   return [root, ...root.querySelectorAll('*')].map((e) => e.tagName.toLowerCase());
 }
 
-// Check the element allowlist for every rendered input in this file.
 function render(src: string): HTMLElement {
   const root = renderMarkdown(src);
   const stray = tagsOf(root).filter((t) => !ALLOWED.has(t));
@@ -104,14 +103,12 @@ test('raw HTML in a reply is its literal text, never an element', () => {
   expect(root.querySelector('img')).toBeNull();
   expect(root.textContent).toContain('<script>');
   expect(root.textContent).toContain('<img src=x onerror=alert(1)>');
-  // Check HTML remains literal in headings, cells, list items and quotes too.
   const nested = render(
     '### <script>x</script>\n\n| a |\n| - |\n| <img src=x onerror=alert(1)> |\n\n- <b>x</b>\n\n> <iframe>',
   );
   expect(nested.querySelector('script, img, b, iframe')).toBeNull();
   expect(nested.textContent).toContain('<iframe>');
   // Code spans and fences use direct `textContent` assignment.
-  // Check both paths keep HTML literal.
   const code = render('a `<img src=x onerror=alert(1)>` b\n\n```\n<script>alert(1)</script>\n```');
   expect(code.querySelector('script, img')).toBeNull();
   expect([...code.querySelectorAll('code')].map((c) => c.textContent)).toEqual([
@@ -287,7 +284,6 @@ test('emphasis, bold, code and escapes', () => {
   expect(root.querySelector('code')?.textContent).toBe('x *not em*');
   expect(root.textContent).toContain('*lit*');
   expect(root.textContent).toContain('snake_case_name');
-  // Keep emphasis crossing a link legible without incorrect nesting.
   const crossed = render('*a [b* c](https://example.com)');
   expect(crossed.querySelector('a')?.textContent).toBe('b* c');
 });

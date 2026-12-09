@@ -23,6 +23,7 @@ pub struct App {
     /// responses. An absent updater therefore cannot leave `Effect::ToUpdater`
     /// waiting for a receiver to be created.
     pub updater_tx: mpsc::Sender<TunToUpdater>,
+    pub deploy_decisions: crate::deploy_decline::DeployDecisions,
     pub direct: Mutex<HashMap<String, mpsc::Sender<ServerMsg>>>,
     /// Route dictation results to the initiating browser connection. Device-only
     /// routing could deliver a final to a newer Safari tab instead of the installed
@@ -200,8 +201,7 @@ impl RecentRefusals {
 /// Deny resources by default and allow same-origin resources needed by the
 /// PWA, including `/app.js`, `/ws` and `/vapid-pub.txt`. The app uses no inline
 /// or evaluated script, so scripts need neither `unsafe-inline` nor
-/// `unsafe-eval`. Disallow plugins, base-URL and form-action changes, and
-/// embedding the PWA.
+/// `unsafe-eval`.
 ///
 /// The `frame-src 'self'` directive permits same-origin preview documents at
 /// `/preview/<token>` with daemon-provided headers. It excludes `blob:` and
@@ -226,8 +226,7 @@ frame-ancestors 'none'; \
 frame-src 'self'; \
 object-src 'none'";
 
-/// The policy allows the app host on any HTTPS port for framing. Build once in
-/// [`serve`]. If no host was parsed, retain the base policy.
+/// Build once in [`serve`].
 fn security_csp(app_host: Option<&str>) -> String {
     match app_host {
         Some(host) => SECURITY_CSP.replace(
@@ -259,14 +258,14 @@ async fn security_headers(
     resp
 }
 
-/// PDF previews have a separate policy from the PWA shell. The phone opens them
-/// as top-level documents in the engine's native PDF viewer.
+/// PDF previews have a separate policy from the PWA shell. The app's own viewer
+/// (`VIEWER_CSP`) fetches these bytes. A preview URL opened directly is a
+/// top-level document in the engine's native PDF viewer.
 ///
 /// The `default-src 'none'` directive denies scripts, fetches, fonts and workers.
 /// Resident-written bytes on the device-key origin must not gain access to
 /// `/ws` or app storage. Inline styles and `data:` images remain allowed:
 /// CSS cannot execute script, and a data URL makes no request to this origin.
-/// The `frame-ancestors 'self'` directive prevents external framing.
 ///
 /// Specify `form-action` and `base-uri` explicitly because neither falls back
 /// to `default-src`.
@@ -285,8 +284,7 @@ base-uri 'none'";
 
 /// The in-app PDF viewer page. The `sandbox` directive makes the document an
 /// opaque origin by its own response, so it holds even when the page is opened
-/// without the frame's `sandbox` attribute. `frame-ancestors 'self'` lets only
-/// the app frame it. Scripts come from this origin alone.
+/// without the frame's `sandbox` attribute.
 const VIEWER_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
 script-src 'self'; \
 style-src 'unsafe-inline'; \
@@ -717,7 +715,7 @@ fn preview_response(
 /// timeout, which neither daemon unit overrides. After this wait, drop
 /// unresponsive connections even though they receive a reset. A wedged client
 /// must not delay a deploy restart until systemd kills the process.
-const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Signal registration belongs to `main.rs`. Tests call [`serve`] in process,
 /// where starting a server must not install a process-wide handler. Tests
@@ -854,6 +852,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         registry_path: cfg.registry_path.clone(),
         cp_tx,
         updater_tx,
+        deploy_decisions: crate::deploy_decline::DeployDecisions::new(cfg.card_socket.as_deref()),
         direct: Mutex::new(HashMap::new()),
         dictation_direct: Mutex::new(HashMap::new()),
         answers: Default::default(),
@@ -992,7 +991,12 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         .map_err(|e| anyhow::anyhow!("binding the https listener on {https_listen_addr}: {e}"))?;
     let https_addr = https_tcp.local_addr()?;
     let https_server = axum_server::from_tcp(https_tcp.into_std()?)
-        .acceptor(axum_server::tls_openssl::OpenSSLAcceptor::new(tls_config))
+        // A reply spans several TLS records, and Nagle would hold the tail of it
+        // until the phone's delayed ACK.
+        .acceptor(
+            axum_server::tls_openssl::OpenSSLAcceptor::new(tls_config)
+                .acceptor(axum_server::accept::NoDelayAcceptor::new()),
+        )
         .handle(https_handle)
         // Supply the peer address to link enrolment with its WireGuard peer.
         // Complete device removal needs that address to remove both identities.
@@ -1083,6 +1087,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         // extractor fails at request time with HTTP 500, preventing upgrades.
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .tcp_nodelay(true)
     .with_graceful_shutdown(shutdown.clone().fired())
     .into_future();
     let ca_server = axum::serve(http_tcp, http_router)
@@ -1122,7 +1127,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<Served> {
         if !stopping {
             return;
         }
-        // Request HTTPS draining through its handle. The two axum servers were
+        // The two axum servers were
         // given shutdown futures when constructed.
         https_stop.graceful_shutdown(Some(DRAIN_DEADLINE));
         // Allow the axum-server deadline to fire before this outer timeout so
@@ -1521,7 +1526,7 @@ pub(crate) fn widen_socket_to_link_group(path: &std::path::Path, what: &str) {
     }
 }
 
-/// The function rejects NUL bytes through `CString::new`. Return `None` rather
+/// Return `None` rather
 /// than propagating a socket-permission error through server startup, matching
 /// the nonfatal permission policy.
 fn cstring_path(path: &std::path::Path) -> Option<std::ffi::CString> {

@@ -10,23 +10,48 @@ export const STATUS_PHRASE: Record<SpawnedStatus, string> = {
   unknown: 'Status unknown',
 };
 
-/** The status dot is green for measured activity, red for measured inactivity,
- * and grey when activity is unknown. Red would falsely imply confirmed
- * inactivity. Use `.status-dot.is-*` colour tokens for light and dark schemes and
+/** What the dot shows. Active is green and unknown is the grey ring. A
+ *  finished sub-agent is a filled grey dot: it is neither failed nor unknown.
+ *  Red is only for Failed. */
+export type DotKind = 'active' | 'unknown' | 'finished' | 'failed';
+
+export function dotKind(row: ActivityRow): DotKind {
+  const status = spawnedStatus(row);
+  if (status !== 'inactive') return status;
+  return row.execution_kind === 'native' && row.native_state === 'failed' ? 'failed' : 'finished';
+}
+
+/** The word the dot carries for assistive technology. */
+export function dotWord(row: ActivityRow): string {
+  switch (dotKind(row)) {
+    case 'active': return STATUS_PHRASE.active;
+    case 'unknown': return STATUS_PHRASE.unknown;
+    case 'failed': return 'Failed';
+    default:
+      if (row.execution_kind === 'native') {
+        return row.native_state === 'completed' ? 'Finished' : 'Stopped';
+      }
+      return row.state === 'handed-off' ? 'Handed off' : 'Stopped';
+  }
+}
+
+/** The status dot is green for measured activity, grey and filled when the
+ * sub-agent has finished, red for Failed, and a grey ring when activity is
+ * unknown. Use `.status-dot.is-*` colour tokens for light and dark schemes and
  * visually hidden words for accessibility without a visible label beside the
  * dot. */
 export function statusDot(row: ActivityRow): HTMLElement {
-  const status = spawnedStatus(row);
-  const dot = el('span', { className: `status-dot is-${status}` });
-  dot.setAttribute('data-status-dot', status);
-  dot.appendChild(el('span', { className: 'vh' }, STATUS_PHRASE[status]));
+  const kind = dotKind(row);
+  const dot = el('span', { className: `status-dot is-${kind}` });
+  dot.setAttribute('data-status-dot', kind);
+  dot.appendChild(el('span', { className: 'vh' }, dotWord(row)));
   return dot;
 }
 
 /** Put status before the child name so list navigation announces the state
  * first. */
 export function statusLabel(row: ActivityRow): string {
-  return `${STATUS_PHRASE[spawnedStatus(row)]}: ${spawnedName(row)}`;
+  return `${dotWord(row)}: ${spawnedName(row)}`;
 }
 
 export function spawnedName(row: ActivityRow): string {

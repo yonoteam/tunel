@@ -3,6 +3,7 @@ import { test, expect, afterEach } from 'vitest';
 import { undo as cmUndo, isolateHistory, insertNewline } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { Transaction } from '@codemirror/state';
+import './helpers/jsdom-ranges.js';
 import {
   langFor, lineEndingOf, mountEditor,
   type EditorHandle, type EditorLang,
@@ -174,7 +175,6 @@ test('a mixed file opens editable and clean, as Linux text', () => {
   h.replaceSpan(1, 1, 'X');
   expect(h.isDirty()).toBe(true);
   expect(h.text()).toBe('aX\nb\nc\nd');
-  // A typed line break is the Linux one too.
   typeAt(view, 0, 0, 'p\r\nq');
   expect(h.text()).toBe('p\nqaX\nb\nc\nd');
 });
@@ -318,4 +318,13 @@ test('restore puts a kept draft in as one undoable change, byte for byte, even w
   h.setReadOnly(true);
   h.restore('one\r\nmine\r\n');
   expect(h.text()).toBe('one\r\nmine\r\n');
+});
+
+// Mutation: holding a point marks the document saved.
+test('holding the text under a pinch leaves the text and the dirty state alone', () => {
+  const { h } = mount('hello');
+  h.replaceSpan(5, 5, '!');
+  h.holdAt({ x: 0, y: 0 })(2);
+  expect(h.text()).toBe('hello!');
+  expect(h.isDirty()).toBe(true);
 });

@@ -31,19 +31,19 @@ directory is readable from the phone wherever it is, so a session started at the
 desk with `tunel-cp start --dir <anywhere>` makes that tree readable to every
 enrolled device — see "Reading a resident's files from the phone" below.
 
-Every other variable is documented in the `Env vars:` block at the top of
-`install.sh`. `DRY_RUN=1` needs both a scratch `PREFIX` and an explicit scratch
-`SHARE_DIR` to render the files without touching the system.
+Every other variable is documented in the `Environment variables:` block at
+the top of `install.sh`. `DRY_RUN=1` needs both a scratch `PREFIX` and an
+explicit scratch `SHARE_DIR` to render the files without touching the system.
 
 For ordinary phone controls, **enrolment is the only per-device capability
 boundary**: any enrolled phone may launch, browse, chat, stop, remove a session,
-choose which sessions notify it, answer a resident's approval requests, and
-read any file inside any resident's working directory. Approving a software
-deploy has one additional boundary: the phone must hold a separate deploy key
-whose fingerprint an operator has pinned at the desk. Removal is the one action
-that cannot be undone — it deletes the session's record and transcript, and
-never touches the working directory or anything in it. Enrol a device you would
-hand the machine to.
+choose which sessions notify it, answer a resident's approval requests, read
+any file inside any resident's working directory, and save edits to an
+existing text file there. Approving a software deploy has one additional
+boundary: the phone must hold a separate deploy key whose fingerprint an
+operator has pinned at the desk. Removal cannot be undone — it deletes the
+session's record and transcript, and never touches the working directory or
+anything in it. Enrol a device you would hand the machine to.
 
 The installer then prints the steps it cannot do for you: the router
 port-forward, and adding each phone or tablet with `sudo tunneld add-device`.
@@ -219,11 +219,11 @@ records in place. Individual child removal is available from that child's
 conversation header after it is stopped or terminal. Neither operation
 removes a directory or edits ordinary files.
 
-Coordinator launches currently require a compatible Codex installation; the
-server checks its installed version before creating the requested directory
-or registering a resident, and refuses unsupported coordinator requests before
-those side effects. A resident given the coordinator capability can discover
-and contact other residents through the coordinator tools. A write-grant
+Coordinator launches require a harness the server recognises. Before
+creating the requested directory or registering a resident, the server runs
+the harness binary with `--version` and refuses the launch unless the answer
+names Codex or Claude Code. A resident given the coordinator capability can
+discover and contact other residents through the coordinator tools. A write-grant
 approval expresses desired authority only; the phone does not call it effective
 until the replacement registers with the matching policy. If the registered
 outcome is not known, the UI says so. The authenticated MCP path currently
@@ -243,16 +243,23 @@ explorer **rooted at that resident's own working directory** — not at
   relative to the session's directory; Return goes there, Escape puts the path
   of the directory on screen back. A path naming a file opens the reader, one
   naming a directory lists it — you do not have to say which it is.
-- A file opens wrapped, at the top, with no controls at its foot. The rail down
-  the side is how you move through it: drag the ball, and only the window under
-  it is fetched. A file of any size is read this way; nothing is ever sent
-  whole, and a file with no line breaks at all reads the same as any other.
-- Long listings are cut at 500 names and say how many were left out. A file that
+- A text file opens in an editor. Leaving the file saves it, and the server
+  writes it only if it still has the bytes the phone loaded: a file a resident
+  changed in the meantime is left alone, and the app offers to compare the two
+  versions, keep yours or use the one on disk. Only an existing regular file
+  that the operator's account can write is saved, and the server never creates
+  one.
+- A file larger than `EDIT_MAX_BYTES` (`crates/proto/src/write.rs`) opens
+  read-only in the reader with "This file is too large to edit." The reader
+  fetches only the window on screen, and above `RAIL_ABOVE_BYTES`
+  (`pwa/src/views/reader-limits.ts`) a rail down the side moves through the
+  file.
+- Long listings are cut at `MAX_LISTING_ENTRIES` names
+  (`crates/tunel-cp/src/read.rs`) and say how many were left out. A file that
   is not text is named but not opened, decided by what is in it rather than by
   its extension.
-- It is **read-only at every layer**: no writing, no rename, no delete, no
-  creating anything. The only thing the app can create in a resident's tree is
-  the directory a launch makes.
+- Nothing in the explorer renames, deletes or creates a file. The only thing
+  the app can create in a resident's tree is the directory a launch makes.
 - Where you were is remembered per conversation and survives force-closing the
   app.
 
@@ -275,6 +282,50 @@ Start the Ollama service with a larger `OLLAMA_CONTEXT_LENGTH`. On a systemd ins
     Environment="OLLAMA_CONTEXT_LENGTH=32768"
 
 (32768 is an example, so pick a value your memory can hold), then `sudo systemctl restart ollama`.
+
+### History length and resident limits
+
+Four `cp.toml` keys have defaults and appear commented out in
+`deploy/cp.toml.example`. Uncomment one in `PREFIX/cp.toml` to change it, then
+restart `tunel-cp` (`systemctl --user restart tunel-cp`).
+
+- `trace_cap_bytes` (default 64 MiB) is the most bytes one resident's trace
+  keeps on disk. Past it the oldest records are dropped, so this sets how far
+  back the phone can scroll. A larger value costs `tunel-cp` memory when a
+  history request scans the file. The reasoning behind the default is at
+  `DEFAULT_TRACE_CAP_BYTES` in `crates/tunel-cp/src/store.rs`.
+- `memory_max` (default `"8G"`, in systemd's syntax) is each resident's hard
+  memory wall. Past it the kernel stops the resident, and the phone shows
+  "Stopped at its memory limit." Raise it if ordinary work, such as a release
+  build, reaches it.
+- `tasks_max` (default 4096) caps a resident's processes and threads.
+- `cpu_weight` (default 50) is a relative CPU share, not a cap. It divides CPU
+  time between residents and `tunel-cp` when the machine is busy.
+
+The three resident limits apply to residents launched after the restart. A
+running resident keeps the limits it started with.
+
+### Logs and diagnostics recordings
+
+`tunel-cp` writes its log to its user unit's journal
+(`journalctl --user -u tunel-cp`). `RUST_LOG` sets the filter, in `tracing`
+directive syntax such as `info,tunel_cp=debug`. Unset or unparsable, the filter
+is `info`. To set it, run `systemctl --user edit tunel-cp`, add
+`Environment=RUST_LOG=info,tunel_cp=debug` under `[Service]`, and restart the
+unit. `tunneld` does not read `RUST_LOG` and logs at `info`.
+
+When `tunel-cp` loads `cp.toml`, it logs a warning for each top-level key it
+does not read. Such a key is usually a misspelling, and the setting it was
+meant to change is not in effect.
+
+The Settings switch "Record diagnostics" sends a record of what the app showed
+and of the text typed into it to the server, which stores it as JSON lines in a
+`diagnostics` directory beside `store_dir` (`PREFIX/state-cp/diagnostics` on a
+default install). Each file holds one segment of one device's recording.
+`Caps::SHIPPED` in `crates/tunel-cp/src/diagnostics.rs` bounds the size of a
+file, the directory's total size and its file count. Past those, the server
+deletes the oldest recordings. Residents can read the directory. See
+[security.md](security.md), "Phone diagnostics".
 
 ### Updating an existing install
 
@@ -310,9 +361,10 @@ The script sends the three server binaries and `pwa/dist` to the root updater.
 Approve the resulting card on a phone with a pinned deploy key by sliding and
 entering its PIN. `tunel-updated` keeps a copy of the running build, installs
 the bundle, and restarts `tunel-cp` and then `tunneld`. The phone shows
-"Checking the new build…". When a device reconnects running the new app, it
-confirms the build without a tap, and the phone shows "Update installed.". If
-no device does so within five minutes, the copy is restored. This route
+"Checking the new version…". When a device reconnects running the new app, it
+confirms the build without a tap, and the phone shows "Deploy installed.". If
+no device does so within `COMMIT_WINDOW` (`crates/tunel-updated/src/watchdog.rs`),
+the copy is restored. This route
 deliberately cannot update `tunel-updated` itself or carry config files (see
 the root components above).
 
@@ -326,8 +378,8 @@ stored or sent. The command runs as a transient system unit, so it is not
 confined by the updater's own sandbox.
 
 Deploy in this order. First stage the phone bundle (as above), which carries
-`tunneld`, `tunel-resident` and the app. Then run the updater install at the
-desk, because `tunel-updated` is outside the bundle on purpose:
+`tunneld`, `tunel-cp`, `tunel-resident` and the app. Then run the updater
+install at the desk, because `tunel-updated` is outside the bundle on purpose:
 
     cargo build --release -p tunel-updated
     sudo scripts/install-updater.sh
@@ -370,15 +422,16 @@ older CP may leave new-layout backing until a later new CP or boot.
 
 An existing server needs one desk update (`scripts/update-deploy.sh`) before
 its next phone deploy. A phone bundle never carries the sandbox, and
-`scripts/tunel-stage.sh` refuses until it is installed.
+`scripts/tunel-stage.sh` refuses while the installed sandbox is missing or
+answers a different interface version from the one the build expects.
 
-The app records the build it is running in its header, taken from the service
-worker's shell cache name. **That id is the only confirmation a deploy reached
-the phone.** An installed PWA can go on serving a stale bundle after the server
+The app shows the build it is running in Settings, in the Build row under
+About. The id is the service worker's shell cache name. **That id is the only
+confirmation a deploy reached the phone.** An installed PWA can go on serving a stale bundle after the server
 has been updated, and nothing else on the device shows it: "I force-closed and
 reopened it" is not observable, and what the *server* is serving — which
 `md5sum` against `pwa/dist` will tell you — is a different question from what
-*this phone* is running. Read the id off the header and compare it. Confusing a
+*this phone* is running. Read the id in Settings and compare it. Confusing a
 fix that did not work with one that never arrived has cost hours.
 
 ### Approving a deploy from the phone
@@ -397,20 +450,21 @@ The flow, once a build is staged onto `stage.sock`:
 
 1. `tunel-updated` quarantines the bundle, hashes it, and offers it to every
    enrolled phone as a `deploy_card` on the `update` channel.
-2. The operator's device — after the one-time key ceremony below — taps to
-   approve. The tap signs two things under two different keys: the outer
-   `deploy_response` frame, under the device's ordinary session key; and,
-   nested inside it, `deploy_sig`, over exactly the request id, the bundle's
-   SHA-256 and a serial, under a second key generated for this purpose alone.
+2. The operator's device — after the one-time key ceremony below — approves
+   with a slide and the deploy key's PIN. The approval signs two things under
+   two different keys: the outer `deploy_response` frame, under the device's
+   ordinary session key; and, nested inside it, `deploy_sig`, over exactly the
+   request id, the bundle's SHA-256 and a serial, under a second key generated
+   for this purpose alone.
 3. `tunel-updated` verifies both, replaces each binary and PWA file atomically,
    restarts `tunel-cp`, pushes a `deploy_result` while the phone's link is
    still alive, then restarts `tunneld`. The two restarts stay separate and in
    that order so the result can land before `tunneld` drops the link.
 
 **The one-time key ceremony, done at the desk with the phone in hand.** The
-masthead's key control (beside the build id) generates the phone's deploy
-keypair, asks for a PIN twice — a key wrapped under a mistyped PIN can never
-be recovered, only re-enrolled — and sends `deploy_enroll`. The updater
+Set up deploy key control in Settings, under Deploy key, generates the
+phone's deploy keypair, asks for a PIN twice — a key wrapped under a mistyped
+PIN can never be recovered, only re-enrolled — and sends `deploy_enroll`. The updater
 records a candidate and shows a fingerprint; `sudo tunel-updated trust
 <fingerprint>` compares it against what the phone displays before pinning it.
 **An empty set of pinned signers refuses every deploy by design** — enrolling
@@ -419,7 +473,9 @@ a key is not the same as trusting it.
 The control-plane peer check is on by default when `cp_peer_check` is absent;
 set `cp_peer_check = false` only to disable it explicitly. The current updater
 guards a phone install with the automatic rollback watchdog described above.
-An older installed updater may predate that watchdog; its deploy card says
-"No automatic rollback on this server." On such a server, a partial install or
-failed restart can require intervention at the machine, and the phone cannot
-repair a tunnel it can no longer reach.
+An older installed updater may predate that watchdog; the current app's deploy
+card then says "Restarts Tunel. No automatic rollback on this computer."
+Updating the app does not add a watchdog to the installed updater; that needs
+the separate `scripts/install-updater.sh` desk install. On such a server, a
+partial install or failed restart can require intervention at the machine,
+and the phone cannot repair a tunnel it can no longer reach.

@@ -34,7 +34,7 @@ vi.mock('../src/conn.js', () => ({
     }
     sendRenameDevice(): boolean { return mocks.linked; }
     cancelUsageDeadline(): void {}
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -49,6 +49,8 @@ vi.mock('../src/store.js', () => ({
   loadDisplayPrefs: () => Promise.resolve({ formatMessages: true, thinkingAnimation: true }),
   DEFAULT_DISPLAY_PREFS: { formatMessages: true, thinkingAnimation: true },
   saveDisplayPrefs: vi.fn(() => Promise.resolve()),
+  loadDiagnostics: async () => null,
+  saveDiagnostics: async () => {},
   loadDeployKey: vi.fn(async () => null),
   saveDeployKey: vi.fn(async () => {}),
 }));
@@ -119,7 +121,6 @@ test('a list owed to a Settings screen that was closed is not asked for', async 
   expect(mocks.listCarried).toBe(0);
 });
 
-// A failed rename send must retain the typed field and old device name.
 // Mutation: return nothing from `onRenameDevice` in `app.ts` after a failed send.
 // The editor closes, failing the editor-visibility assertion.
 test('Save with no link keeps the rename field open with the typed name', async () => {

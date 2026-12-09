@@ -92,8 +92,6 @@ export function leaveBulkSelection(state: BulkRemovalState): BulkRemovalState {
   return { ...initialBulkRemoval, scope: state.scope, outcomes: state.outcomes, request: state.request };
 }
 
-/** An independent descendant is terminal only when stopped. A native
- * descendant uses the terminal states in `nativeClosureTerminal`. */
 export function terminalDescendant(row: ActivityRow): boolean {
   if (row.execution_kind === 'independent') return row.state === 'stopped';
   if (row.execution_kind !== 'native') return false;
@@ -131,7 +129,7 @@ export function closureBlocker(
     if (native ? nativeClosureActive(word) : independentClosureActive(word)) {
       return `${descendant.name} is still active`;
     }
-    if (!native && word === 'handed-off') return `${descendant.name} is held at a keyboard`;
+    if (!native && word === 'handed-off') return `${descendant.name} is handed off`;
     return `${descendant.name} has an unknown status`;
   }
   return undefined;

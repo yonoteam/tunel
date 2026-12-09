@@ -228,7 +228,6 @@ const cardServer = createServer((sock) => {
   // but only a waiting card or a result that is still `running`: a finished
   // result is never sent again (`card.rs`, the root block of the connection
   // greeting). Sending it here would hide the very replays a story is after.
-  // A waiting card, or else a running result, never both.
   if (pendingRoot) sendCardLine(sock, { op: 'root_card', ...pendingRoot });
   else if (lastRootResult && lastRootResult.outcome === 'running') sendCardLine(sock, { op: 'root_result', ...lastRootResult });
 
@@ -567,8 +566,7 @@ function maybeReady() {
 cardServer.listen(cardSocketPath, maybeReady);
 stageServer.listen(stageSocketPath, maybeReady);
 
-/** Close both listeners and every socket still open on them, then exit.
- *  Exiting straight from the handler leaves `tunneld`'s card link, and any
+/** Exiting straight from the handler leaves `tunneld`'s card link, and any
  *  stage connection a story has in flight, to learn about it as a reset on a
  *  socket nothing is expecting one on — which fails the run that killed this
  *  process even though every assertion in it passed. The 500 ms fallback is

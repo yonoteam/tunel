@@ -263,8 +263,6 @@ fn run_trust(store_root: &Path, admin_socket: &Path, fingerprint: &str) -> anyho
     }
 }
 
-/// `untrust`, through the running daemon's `admin.sock` when it answers,
-/// otherwise against the store directly, as [`run_trust`] does.
 fn run_untrust(store_root: &Path, admin_socket: &Path, fingerprint: &str) -> anyhow::Result<()> {
     match admin::try_request(
         admin_socket,
@@ -340,7 +338,7 @@ fn open_store_for_desk_command(store_root: &Path) -> anyhow::Result<Store> {
     }
 }
 
-/// Runs the daemon until a shutdown signal arrives. The module doc describes
+/// The module doc describes
 /// the startup order and the shutdown behavior.
 async fn run(
     store_root: &Path,
@@ -764,8 +762,6 @@ mod tests {
         let _guard = UMASK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sock");
-        // `path.exists()` returns `false` for a symlink whose target does not
-        // exist.
         std::os::unix::fs::symlink(dir.path().join("nowhere"), &path).unwrap();
         assert!(
             !path.exists(),
@@ -909,15 +905,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sock");
         let _listener = UnixListener::bind(&path).unwrap();
-        // The test passes if this call returns without panicking.
         narrow_socket_group(
             &path,
             Some("a-group-that-almost-certainly-does-not-exist-xyz123"),
         );
     }
 
-    /// Property: [`lookup_group_gid`] returns `None` for a name that is not a
-    /// real group.
     #[test]
     fn lookup_group_gid_returns_none_for_a_nonexistent_group() {
         assert_eq!(

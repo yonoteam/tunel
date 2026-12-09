@@ -13,8 +13,7 @@
 // height. Supply height, scroll height and position before dispatching scroll. Momentum,
 // actual scroll height and prepend correction require the device layer.
 //
-// Separate files let vitest run stories in parallel. Helpers are copied because importing
-// a test file would run its stories twice.
+// Separate files let vitest run stories in parallel.
 import { test, expect } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -22,6 +21,7 @@ import { binariesBuilt, type Stack } from './server.js';
 import { story } from './story.js';
 import { testWindow } from '../helpers/test-window.js';
 import { Phone } from './phone.js';
+import { openTheFiles } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { EDIT_MAX_BYTES } from '../../src/model/editor-limits.js';
 
@@ -50,17 +50,6 @@ function writeFixture(stack: Stack, resident: string, name: string, body: string
   const dir = path.join(stack.dir, 'work', resident);
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, name), body);
-}
-
-
-/** This helper follows the explorer flow in `stories-files.test.ts` without importing a
- * test file. */
-async function openTheFiles(phone: Phone, modelId: string): Promise<void> {
-  await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 15000);
-  phone.openResident(modelId);
-  await phone.until('the conversation is open', () => phone.$('[data-chat]'), 10000);
-  phone.tap(`[data-open-files="${modelId}"]`);
-  await phone.until('the explorer is on screen', () => phone.$('[data-files-shell]'), 10000);
 }
 
 
@@ -106,7 +95,7 @@ runIf('a file too large to edit opens in the reader, says so, and scrolling load
     await phone.until('the first window is drawn', () => phone.$('[data-reader-window]'), 15000);
 
     expect(readerLines(phone)[0]).toBe(line(1));
-    expect(phone.$('[data-too-large-to-edit]')!.textContent).toBe('This file is too large to edit on the phone.');
+    expect(phone.$('[data-too-large-to-edit]')!.textContent).toBe('This file is too large to edit.');
     expect(phone.$('[data-editor-screen]')).toBeNull();
     expect(phone.$('[data-files-back]')!.textContent).toBe('Files');
     expect(phone.all('[data-reader-window]')).toHaveLength(1);
@@ -125,8 +114,6 @@ runIf('a file too large to edit opens in the reader, says so, and scrolling load
     await phone.until('a second window arrives',
       () => phone.all('[data-reader-window]').length >= 2, 15000);
 
-    // The text already read stays, and the second window starts where the
-    // first ended.
     expect(readerLines(phone)[0]).toBe(line(1));
     const [w1, w2] = phone.all('[data-reader-window]');
     const firstEnd = Number(w1!.getAttribute('data-reader-window')) + new TextEncoder().encode(
@@ -134,7 +121,6 @@ runIf('a file too large to edit opens in the reader, says so, and scrolling load
     expect(Number(w2!.getAttribute('data-reader-window'))).toBeGreaterThan(0);
     expect(Math.abs(Number(w2!.getAttribute('data-reader-window')) - firstEnd)).toBeLessThanOrEqual(1);
     expect(phone.$('[data-files-error]')).toBeNull();
-    // Back from it returns to the folder it was opened from.
     phone.tap('[data-files-back]');
     await phone.until('the folder is back', () => phone.$('[data-entry="long.md"]') && !phone.$('[data-reader]'), 15000);
   });
@@ -166,7 +152,7 @@ runIf('a window the server refuses leaves the text alone and is not asked for tw
     // A refused continuation must preserve the readable span and explain why loading
     // stopped. Replacing the span with a file-error screen would discard text already
     // displayed.
-    expect(phone.screen()).toContain('Either try to reload the file or the file is corrupted.');
+    expect(phone.screen()).toContain('The rest of this file couldn’t be read. Try again.');
     expect(readerLines(phone)[0]).toBe('text');
     expect(phone.all('[data-reader-window]')).toHaveLength(1);
 
@@ -175,6 +161,6 @@ runIf('a window the server refuses leaves the text alone and is not asked for tw
     for (let i = 0; i < 4; i++) sc.dispatchEvent(new Event('scroll'));
     expect(phone.$('[data-reader-loading]')).toBeNull();
     expect(phone.all('[data-reader-window]')).toHaveLength(1);
-    expect(phone.screen()).toContain('Either try to reload the file or the file is corrupted.');
+    expect(phone.screen()).toContain('The rest of this file couldn’t be read. Try again.');
   });
 }, 90000);

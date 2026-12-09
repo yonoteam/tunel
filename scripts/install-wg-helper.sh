@@ -73,8 +73,7 @@ esac
 
 # A signed request for an absent address should return `unknown-address`,
 # proving `wg show` ran under CapabilityBoundingSet, RestrictAddressFamilies
-# and ProtectSystem=strict. This script skips that probe because it needs
-# an enrolled device's signing key. An unsigned request cannot reach `wg`.
+# and ProtectSystem=strict. An unsigned request cannot reach `wg`.
 echo
 echo "-- probe: wg show must run under this unit's hardening"
 echo "   (skipped: needs an enrolled device's key to sign with. Run a real"

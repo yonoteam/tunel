@@ -8,12 +8,13 @@
 
 use crate::launch_models::LaunchModels;
 use crate::usage::UsageProbeConfig;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-/// The requests waiting on a single-flight check (the usage limits, or Codex's
-/// launch offer), and whether that check is running. At most one check of
-/// each kind runs at a time.
+/// The requests waiting on a single-flight check (the usage limits, or the
+/// launch offer of a row that starts a harness), and whether that check is
+/// running. At most one check of each kind runs at a time.
 pub(crate) struct Waiters<A> {
     pub(crate) running: bool,
     pub(crate) asks: Vec<A>,
@@ -24,6 +25,18 @@ impl<A> Default for Waiters<A> {
         Self {
             running: false,
             asks: Vec::new(),
+        }
+    }
+}
+
+/// Runs its closure when dropped during a panic: how a single-flight check's
+/// thread clears `Waiters::running` if it dies.
+pub(super) struct OnPanic<F: FnMut()>(pub(super) F);
+
+impl<F: FnMut()> Drop for OnPanic<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)();
         }
     }
 }
@@ -43,9 +56,10 @@ pub(crate) struct UsageState {
     /// What each launch-picker row offers, the offer each row last answered,
     /// and the recent models.
     launch_models: Mutex<Arc<LaunchModels>>,
-    /// The `(device, nonce)` requests waiting on Codex's launch offer. See
-    /// `launch_models::ask`.
-    launch_models_waiters: Mutex<Waiters<(String, String)>>,
+    /// The `(device, nonce)` requests waiting on the launch offer of each row
+    /// that starts a harness to answer (Claude Code and Codex), keyed by the
+    /// row's key. See `launch_models::ask`.
+    launch_models_waiters: Mutex<HashMap<String, Waiters<(String, String)>>>,
 }
 
 impl UsageState {
@@ -59,7 +73,7 @@ impl UsageState {
             usage_waiters: Mutex::new(Waiters::default()),
             usage_epoch: (Instant::now(), wall_at_start),
             launch_models: Mutex::new(launch_models),
-            launch_models_waiters: Mutex::new(Waiters::default()),
+            launch_models_waiters: Mutex::new(HashMap::new()),
         }
     }
 
@@ -76,7 +90,9 @@ impl UsageState {
         self.usage_waiters.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn launch_models_waiters(&self) -> MutexGuard<'_, Waiters<(String, String)>> {
+    pub(super) fn launch_models_waiters(
+        &self,
+    ) -> MutexGuard<'_, HashMap<String, Waiters<(String, String)>>> {
         self.launch_models_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -89,8 +105,6 @@ impl UsageState {
             .clone()
     }
 
-    /// Rebuilds the launch picker's offers from the current usage
-    /// configuration.
     #[cfg(feature = "testing")]
     pub(super) fn rebuild_launch_models(
         &self,

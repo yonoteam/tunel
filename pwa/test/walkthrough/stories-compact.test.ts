@@ -19,6 +19,9 @@ import { startStack, binariesBuilt } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
 import { walkthroughCanRun } from './prerequisites.js';
+import { COMPACTED_TITLE, NOT_COMPACTED_TITLE, compactedPreview } from '../../src/model/trace-words.js';
+import { compactStatusText } from '../../src/views/compact-sheet.js';
+import { COMPACT_SHEET_SENTENCE } from '../../src/model/server-words.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
@@ -73,7 +76,6 @@ runIf('a session reports its context and the gauge shows the number it reported'
       );
       const gauge = phone.$(`[data-context-gauge="${modelId}"]`)!;
       expect(gauge.getAttribute('data-context-pct')).toBe('62');
-      // Check rendered digits as well as the gauge's test attribute.
       expect(gauge.textContent).toContain('62');
       // Exclude the unknown branch, which renders a dash instead of the reading.
       expect(gauge.getAttribute('data-context-unknown')).toBeNull();
@@ -103,6 +105,10 @@ runIf('tapping the gauge opens the sheet, and Compact reaches the harness and co
     await phone.until('the sheet opens', () => phone.$(`[data-compact-sheet="${modelId}"]`), 5000);
 
     phone.tap('[data-compact-yes]');
+    const asked = phone.$('[data-compact-yes]') as HTMLButtonElement;
+    expect(asked.textContent).toBe(COMPACT_SHEET_SENTENCE.compacting);
+    expect(asked.disabled).toBe(true);
+    expect(phone.$('[data-compact-status]')).toBeNull();
     // Exercise signed `compact` through tunnel admission, `CpToShim::Compact`,
     // `/compact` on harness stdin, and the measured success response sequence.
     await phone.until(
@@ -111,10 +117,22 @@ runIf('tapping the gauge opens the sheet, and Compact reaches the harness and co
       20000,
     );
     expect(phone.$('[data-compact-status]')?.getAttribute('data-compact-status')).toBe('acknowledged');
-    expect(phone.screen()).toContain('Compacted. The conversation continues from a summary.');
+    expect(phone.$('[data-compact-status] .s-main')?.textContent)
+      .toBe(compactStatusText({ state: 'acknowledged', result: 'compacted' }));
+    expect((phone.$('[data-compact-yes]') as HTMLButtonElement).textContent).toBe('Compact');
+    expect((phone.$('[data-compact-yes]') as HTMLButtonElement).disabled).toBe(false);
     // Keep the outcome sheet open until the operator dismisses it with
-    // "Not now" or a backdrop tap.
+    // Cancel or a backdrop tap.
     expect(phone.$(`[data-compact-sheet="${modelId}"]`)).not.toBeNull();
+    // The harness's compaction records draw one bubble in the conversation,
+    // from its boundary, and nothing else.
+    await phone.until('the compaction bubble is drawn', () => phone.$('[data-compaction="compacted"]'), 20000);
+    expect(phone.all('[data-compaction]')).toHaveLength(1);
+    const bubble = phone.$('[data-compaction="compacted"]')!;
+    expect(bubble.querySelector('[data-record-title]')?.textContent).toBe(COMPACTED_TITLE);
+    expect(bubble.querySelector('[data-record-preview]')?.textContent).toBe(compactedPreview(41391, 3716));
+    expect(phone.$('.trace-tail [data-raw]')).toBeNull();
+    expect(phone.$('.trace-tail [data-result]')).toBeNull();
   });
 }, 60000);
 
@@ -143,6 +161,9 @@ runIf('a compaction the harness refuses shows the harness\'s own sentence', asyn
       // through shim, daemon and wire.
       expect(phone.screen()).toContain('Not enough messages to compact.');
       expect(phone.screen()).not.toContain('Compacting failed, and the server did not say why.');
+      await phone.until('the failed compaction bubble is drawn', () => phone.$('[data-compaction="failed"]'), 20000);
+      expect(phone.all('[data-compaction]')).toHaveLength(1);
+      expect(phone.$('[data-compaction="failed"] [data-record-title]')?.textContent).toBe(NOT_COMPACTED_TITLE);
     });
   } finally {
     delete process.env.FAKE_CLAUDE_COMPACT_RESULT;
@@ -174,6 +195,6 @@ runIf('a session that has reported nothing draws a dash, and the sheet gives the
     phone.tap(`[data-context-gauge="${modelId}"]`);
     await phone.until('the sheet opens', () => phone.$(`[data-compact-sheet="${modelId}"]`), 5000);
     expect(phone.$('[data-context-unknown-why]')?.getAttribute('data-context-unknown-why')).toBe('not-reported');
-    expect(phone.screen()).toContain('Unknown. Restart the session to see it.');
+    expect(phone.$('[data-context-unknown-why]')?.textContent).toMatch(/Restart the resident/);
   });
 }, 60000);

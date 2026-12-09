@@ -7,23 +7,13 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test, expect } from 'vitest';
-import { binariesBuilt } from './server.js';
+import { binariesBuilt, channelFile } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
-
-/** The helper matches the injective channel-to-filename mapping of `file_for` in
- * `crates/tunel-cp/src/store.rs`. */
-function channelFile(traceDir: string, channel: string): string {
-  const flat = [...Buffer.from(channel)].map((b) => {
-    const c = String.fromCharCode(b);
-    return /[A-Za-z0-9_-]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
-  }).join('');
-  return path.join(traceDir, `${flat}.jsonl`);
-}
 
 runIf('old refusal rows read as one line', async () => {
   await story('refusal-row', async (stack) => {
@@ -51,10 +41,10 @@ runIf('old refusal rows read as one line', async () => {
     await phone.until('the session is listed', () => phone.$(`[data-model="${ownerId}"]`), 10000);
     phone.openResident(ownerId);
     await phone.until('the stored refusal is drawn',
-      () => phone.screen().includes('A record was too large to show.')
-        || phone.screen().includes('unrecognised record'), 15000);
+      () => phone.screen().includes('Too large to show.')
+        || phone.screen().includes('Unknown record'), 15000);
     expect(phone.screen()).toContain('before the refusal');
-    expect(phone.screen()).toContain('A record was too large to show.');
-    expect(phone.screen()).not.toContain('unrecognised record');
+    expect(phone.screen()).toContain('Too large to show.');
+    expect(phone.screen()).not.toContain('Unknown record');
   });
 }, 90000);

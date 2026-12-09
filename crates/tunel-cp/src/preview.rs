@@ -10,7 +10,7 @@
 //!
 //! **Containment has one implementation.** [`crate::browse::resolve_within`]
 //! is the single interpreter of a device-supplied path, reached here through
-//! [`crate::read::resolve`], which turns a name relative to a resident's
+//! `read::resolve`, which turns a name relative to a resident's
 //! working directory into an absolute path. Nothing here re-implements
 //! containment, because a second implementation could disagree with the
 //! first.
@@ -55,21 +55,18 @@ use std::path::{Path, PathBuf};
 use crate::browse::within_root;
 use crate::read::PREVIEW_MAX_BYTES;
 
-/// The served type of a preview. A PDF is the only kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
     Pdf,
 }
 
 impl PreviewKind {
-    /// The kind's wire word.
-    ///
     /// Defined beside the code that decides the kind, not in a handler that
     /// fills the field: a handler that spelled it `PDF` would pass its own
     /// tests, and both the receiving daemon and the phone would refuse it.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Pdf => "pdf",
+            Self::Pdf => proto::payload::PREVIEW_KIND_PDF,
         }
     }
 }
@@ -216,8 +213,6 @@ pub fn verify(f: File, root: &Path) -> Result<VerifiedPreview, PreviewRefusal> {
         // whose first bytes cannot be read has no kind.
         PreviewRefusal::NotPreviewable
     })?;
-    // A file that does not begin with the PDF signature is refused whatever
-    // its name, an empty file included.
     if !head.starts_with(PDF_MAGIC) {
         return Err(PreviewRefusal::NotPreviewable);
     }
@@ -265,8 +260,6 @@ pub fn verify_contained_file(f: &File, root: &Path) -> Result<std::fs::Metadata,
     Ok(md)
 }
 
-/// Resolves, opens and verifies, in that order.
-///
 /// The caller receives the verified descriptor, not a path: opening the path
 /// again would reintroduce the symlink swap that verification excluded.
 pub fn open_preview(root: &Path, rel: &str) -> Result<VerifiedPreview, PreviewRefusal> {
@@ -295,9 +288,8 @@ fn read_head(f: &File) -> std::io::Result<Vec<u8>> {
 // --------------------------------------------------- handing it to tunneld
 
 /// The header sent with the descriptor. Defined in `proto` because it is a
-/// wire format between two daemons, and re-exported here for the senders in
-/// this module.
-pub use proto::preview::PreviewHeader;
+/// wire format between two daemons.
+use proto::preview::PreviewHeader;
 
 /// Sends one header and one open descriptor in a single `sendmsg`, then
 /// closes the connection.
@@ -356,8 +348,6 @@ fn send_header(sock: &Path, header: &PreviewHeader, file: File) -> std::io::Resu
     send_bytes_and_fd(sock, &line, file)
 }
 
-/// Performs the `sendmsg`.
-///
 /// The header and the descriptor go in the same call because ancillary data is
 /// delivered with the first byte of the message that carries it. Taking `file`
 /// by value closes this side's copy on return: the receiver's descriptor
@@ -462,7 +452,6 @@ struct OneFdCmsg([u8; ONE_FD_CMSG_BYTES]);
 
 const _: () = assert!(std::mem::align_of::<libc::cmsghdr>() <= 8);
 
-/// `CMSG_SPACE(sizeof(int))`, or an error if it exceeds the fixed buffer.
 fn one_fd_cmsg_space() -> std::io::Result<usize> {
     // SAFETY: `CMSG_SPACE` is arithmetic over its argument. It reads no memory
     // and dereferences nothing. It is `unsafe` only because libc declares the

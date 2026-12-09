@@ -306,7 +306,6 @@ impl SystemdAppLauncher {
         })
     }
 
-    /// `None` when the state could not be read.
     fn gone(&self, unit: &str) -> Option<bool> {
         let ran = self
             .systemctl(
@@ -555,8 +554,6 @@ impl ChildAppLauncher {
     }
 }
 
-/// Whether the record's leader is still the process that was recorded, and
-/// has not exited.
 fn leader_alive(r: &ChildRecord) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", r.pgid)) else {
         return false;
@@ -564,7 +561,7 @@ fn leader_alive(r: &ChildRecord) -> bool {
     parse_start_ticks(&stat) == Some(r.start_time) && parse_proc_state(&stat) != Some('Z')
 }
 
-/// Whether any process is left in the group. A zombie still counts until it
+/// A zombie still counts until it
 /// is reaped.
 fn group_exists(pgid: i32) -> bool {
     // SAFETY: signal 0 delivers no signal and only checks whether the group
@@ -579,7 +576,6 @@ fn signal_group(pgid: i32, signal: i32) {
     }
 }
 
-/// Polls until the group is empty or `within` has passed.
 fn wait_group_gone(pgid: i32, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     loop {

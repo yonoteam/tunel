@@ -5,7 +5,7 @@ import { test, expect } from 'vitest';
 import { initialState, type AppEvent } from '../../src/model/app-model.js';
 import { openBrowser } from '../../src/model/navigation.js';
 import type { AppState } from '../../src/model/types.js';
-import { foldChecked, orderings } from '../helpers/orderings.js';
+import { everyOrdering, foldChecked, orderings } from '../helpers/orderings.js';
 
 const START: AppState = { ...initialState, navigation: openBrowser(initialState.navigation).state };
 
@@ -29,22 +29,8 @@ const OUTCOMES: readonly EventNo[] = [3, 4, 5, 6, 7];
 const ASKS: readonly EventNo[] = [1, 2];
 const SEQUENCES = orderings(NUMBERS, 4);
 
-/** The helper counts checked steps so an unmet event guard cannot pass without assertions. */
-function everyOrdering(
-  across: readonly EventNo[],
-  check: (before: AppState, after: AppState, where: string, event: AppEvent) => void,
-): number {
-  let checked = 0;
-  for (const sequence of SEQUENCES) {
-    foldChecked(START, sequence.map((n) => EVENTS[n].event), (before, event, after, _effects, step) => {
-      if (!across.includes(sequence[step]!)) return;
-      checked += 1;
-      const where = `after [${sequence.slice(0, step + 1).map((n) => EVENTS[n].label).join(', ')}]`;
-      check(before, after, where, event);
-    });
-  }
-  return checked;
-}
+const eventOf = (n: EventNo): AppEvent => EVENTS[n].event;
+const labelOf = (n: EventNo): string => EVENTS[n].label;
 
 test('the sequences are every ordering of four distinct events', () => {
   expect(SEQUENCES).toHaveLength(7 * 6 * 5 * 4);
@@ -54,7 +40,7 @@ test('the sequences are every ordering of four distinct events', () => {
 test('L1: an outcome for any ask but the newest leaves the list alone', () => {
   let guarded = 0;
   let superseded = 0;
-  everyOrdering(OUTCOMES, (before, after, where, event) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, OUTCOMES, (before, after, _effects, where, event) => {
     const nonce = (event as { nonce: string }).nonce;
     if (nonce === before.launchModels?.nonce) return;
     guarded += 1;
@@ -68,24 +54,22 @@ test('L1: an outcome for any ask but the newest leaves the list alone', () => {
 
 test('L2: an ask always replaces the one before it', () => {
   let replaced = 0;
-  const checked = everyOrdering(ASKS, (before, after, where, event) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, ASKS, (before, after, _effects, where, event) => {
     const asked = event as Extract<AppEvent, { kind: 'launch-models-asked' }>;
     if (before.launchModels !== null) replaced += 1;
     expect(after.launchModels?.nonce, where).toBe(asked.nonce);
     expect(after.launchModels?.view, where).toEqual({ row: asked.row, state: 'asking' });
   });
-  expect(checked).toBeGreaterThan(0);
   expect(replaced).toBeGreaterThan(0);
 });
 
 test('L2: an ask made with no link reads as a silence at once', () => {
   let replaced = 0;
   const offline: AppEvent = { kind: 'launch-models-asked', row: { harness: 'codex' }, nonce: null };
-  const checked = everyOrdering(NUMBERS, (_before, after, where) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, NUMBERS, (_before, after, _effects, where) => {
     const next = foldChecked(after, [offline], () => {});
     if (after.launchModels !== null) replaced += 1;
     expect(next.launchModels, where).toEqual({ nonce: null, view: { row: { harness: 'codex' }, state: 'unreachable' } });
   });
-  expect(checked).toBeGreaterThan(0);
   expect(replaced).toBeGreaterThan(0);
 });

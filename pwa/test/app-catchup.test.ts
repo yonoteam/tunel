@@ -3,9 +3,6 @@
 // precedes the live sequence that exposed the gap. Applying those snapshots could
 // restore a removed session or re-enable a disabled notification. The activity map is
 // published only on changes, so another snapshot may not correct the stale display.
-//
-// Mock the connection to deliver both paths directly and inspect `renderWorkspaces`
-// calls.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -25,7 +22,6 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../src/conn.js', () => ({
   Conn: class {
     // Gap tracking is outside this connection mock.
-    noteEvicted(): void {}
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
     subscribe(): void {}
@@ -38,7 +34,7 @@ vi.mock('../src/conn.js', () => ({
     sendForget(): string { return ''; }
     hasPendingForget(): boolean { return false; }
     sendNotify(): void {}
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -77,9 +73,6 @@ function deliverLive(cache: TraceCache, frame: Frame): void {
   vi.runAllTimers();
 }
 
-/** Deliver a history event directly to test the gap catch-up path without a real
- * reconnect.
- */
 function deliverAsCatchUp(frame: Frame): void {
   mocks.onCb!({ kind: 'history', channel: frame.channel, frames: [frame] });
   vi.runAllTimers();

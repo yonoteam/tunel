@@ -300,7 +300,9 @@ async fn a_history_reply_whose_frame_channel_disagrees_with_its_outer_channel_ne
         .unwrap();
 
     match recv_frame(&mut client).await {
-        ServerMsg::History { channel, frames } => {
+        ServerMsg::History {
+            channel, frames, ..
+        } => {
             assert_eq!(channel, "trace/m1");
             assert_eq!(frames.len(), 1);
             assert_eq!(

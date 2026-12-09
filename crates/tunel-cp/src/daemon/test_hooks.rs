@@ -41,6 +41,7 @@ pub(crate) struct TestHooks {
     lost_resident_after_probe: Mutex<Option<StringHook>>,
     lost_resident_complete: Mutex<Option<StringHook>>,
     finished_children_after_snapshot: Mutex<Option<PlainHook>>,
+    reconcile_after_final_drain: Mutex<Option<PlainHook>>,
     cancel_settlement_fail_after_append: AtomicBool,
     /// An opt-in, per `TestHooks` instance, for deterministic
     /// future-compatibility tests. Production builds do not contain it.
@@ -54,12 +55,16 @@ pub(crate) struct TestHooks {
     usage_panic_next: AtomicBool,
 }
 
-/// Clones a string hook out of its lock, then calls it with `model_id`.
 fn fire_string(slot: &Mutex<Option<StringHook>>, what: &str, model_id: &str) {
     let hook = slot.lock().expect(what).clone();
     if let Some(hook) = hook {
         hook(model_id);
     }
+}
+
+/// Removes a hook from its slot before it is called, so it fires once.
+fn take_hook<H>(slot: &Mutex<Option<H>>, what: &str) -> Option<H> {
+    slot.lock().expect(what).take()
 }
 
 /// Removes the barrier pair from its slot and waits on both barriers, so the
@@ -162,14 +167,8 @@ impl TestHooks {
             .expect("retirement admission hook") = Some(hook);
     }
 
-    /// Removes the hook from its slot before calling it, so it fires once.
     pub(super) fn pause_before_retirement_admission(&self, model_id: &str) {
-        let hook = self
-            .retirement_admission
-            .lock()
-            .expect("retirement admission hook")
-            .take();
-        if let Some(hook) = hook {
+        if let Some(hook) = take_hook(&self.retirement_admission, "retirement admission hook") {
             hook(model_id);
         }
     }
@@ -263,6 +262,22 @@ impl TestHooks {
         );
     }
 
+    pub(crate) fn set_reconcile_after_final_drain(&self, hook: PlainHook) {
+        *self
+            .reconcile_after_final_drain
+            .lock()
+            .expect("reconcile final drain hook") = Some(hook);
+    }
+
+    pub(super) fn reconcile_after_final_drain(&self) {
+        if let Some(hook) = take_hook(
+            &self.reconcile_after_final_drain,
+            "reconcile final drain hook",
+        ) {
+            hook();
+        }
+    }
+
     pub(crate) fn set_finished_children_after_snapshot(&self, hook: PlainHook) {
         *self
             .finished_children_after_snapshot
@@ -270,14 +285,11 @@ impl TestHooks {
             .expect("finished children snapshot hook") = Some(hook);
     }
 
-    /// Removes the hook from its slot before calling it, so it fires once.
     pub(super) fn finished_children_after_snapshot(&self) {
-        let hook = self
-            .finished_children_after_snapshot
-            .lock()
-            .expect("finished children snapshot hook")
-            .take();
-        if let Some(hook) = hook {
+        if let Some(hook) = take_hook(
+            &self.finished_children_after_snapshot,
+            "finished children snapshot hook",
+        ) {
             hook();
         }
     }
@@ -287,7 +299,6 @@ impl TestHooks {
             .store(true, Ordering::SeqCst);
     }
 
-    /// Returns whether the injected failure is armed, and disarms it.
     pub(super) fn take_cancel_settlement_failure(&self) -> bool {
         self.cancel_settlement_fail_after_append
             .swap(false, Ordering::SeqCst)
@@ -328,7 +339,6 @@ impl TestHooks {
         self.usage_panic_next.load(Ordering::SeqCst)
     }
 
-    /// Returns whether the next usage thread is to panic, and disarms it.
     pub(super) fn take_usage_panic(&self) -> bool {
         self.usage_panic_next.swap(false, Ordering::SeqCst)
     }

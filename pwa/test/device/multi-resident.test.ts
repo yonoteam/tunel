@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
-import { FAKE_HARNESS, type Stack } from '../walkthrough/server.js';
+import { FAKE_HARNESS, channelFile, type Stack } from '../walkthrough/server.js';
 
 afterEach(async () => { await teardownLiveDeviceStory(); });
 
@@ -22,7 +22,7 @@ async function launchIntoWorkspace(screen: Screen, name: string, harness: 'claud
   await page.locator('[data-new-resident]').tap();
   await page.locator('[data-dir="alpha"] .rowhit').waitFor();
   await page.locator('[data-dir="alpha"] .rowhit').tap();
-  await page.locator('[data-occupied-warning]').waitFor();
+  await page.locator('[data-crumb][aria-current="page"]', { hasText: 'alpha' }).waitFor();
   await page.locator('[data-resident-name]').fill(name);
   await page.locator(`[data-harness="${harness}"]`).tap();
   await page.locator('[data-launch-here]').tap();
@@ -34,14 +34,6 @@ async function launchIntoWorkspace(screen: Screen, name: string, harness: 'claud
 
 function jsonRecord(pathname: string): Record<string, any> {
   return JSON.parse(readFileSync(pathname, 'utf8')) as Record<string, any>;
-}
-
-function channelFile(traceDir: string, channel: string): string {
-  const safe = [...Buffer.from(channel, 'utf8')].map((byte) =>
-    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
-      || byte === 45 || byte === 95 ? String.fromCharCode(byte) : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`,
-  ).join('');
-  return path.join(traceDir, `${safe}.jsonl`);
 }
 
 function nativeModelId(ownerId: string, harnessSessionId: string, nativeAgentId: string): string {
@@ -705,7 +697,7 @@ runIf('WebKit workspace layouts and mixed removal', async () => {
       // appear on the landing as one dismissible line naming the retained resident.
       await screen.page.locator('[data-edit-residents]').waitFor();
       await expect.poll(async () => (await screen.page.locator('[data-bulk-outcome]').textContent()) ?? '',
-        { timeout: 25_000 }).toContain('1 not removed: shared-claude is open in a terminal.');
+        { timeout: 25_000 }).toContain('1 not removed. shared-claude is open in a terminal.');
       expect(await screen.page.locator('[data-bulk-outcome] [data-dismiss]').count(), 'the refusal can be dismissed').toBe(1);
       await screen.shot('workspace-mixed-partial-failure');
       expect(stack.registryState(codexId)).toBe('absent');
@@ -737,7 +729,11 @@ runIf('typed child, grant, native fallback, and coordinator projections', async 
       card.scrollIntoView({ block: 'center' }));
     await screen.shot('write-grant-card-owner-scope');
     const cardText = await screen.page.locator('[data-approval="mr-write-request"]').innerText();
-    expect(cardText).toContain('owner-unit');
+    // The owner and revisions sit behind the heading's ▸, closed at first.
+    expect(cardText).not.toContain('owner-unit');
+    await screen.page.locator('[data-approval="mr-write-request"] [data-write-grant-facts] summary').tap();
+    expect(await screen.page.locator('[data-approval="mr-write-request"] [data-write-grant-facts] [data-unfold-text]')
+      .innerText()).toContain('owner-unit');
     expect(cardText).toContain('The owner unit will restart');
     expect(cardText).not.toContain('/var/lib/tunel');
     // Centering the tall authority card clips its heading and decision controls in

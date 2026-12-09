@@ -234,6 +234,29 @@ async fn push_message_encrypts_payload_for_the_subscriber() {
     );
 }
 
+#[test]
+fn a_named_payload_survives_encryption_for_approvals_and_ended_residents() {
+    let (sub, private, auth) = fake_subscription("https://web.push.apple.com/push");
+    let vapid = gen_vapid_pem();
+    for kind in [PushKind::ApprovalRequested, PushKind::ResidentExited] {
+        let expected = serde_json::json!({ "kind": kind.as_wire(), "name": "Garden" });
+        let payload = PushPayload::for_word(kind.as_wire(), Some("Garden"));
+        assert_eq!(
+            PushPayload::from_json(&expected.to_string()).unwrap(),
+            payload
+        );
+        let message =
+            tunneld::push::build_message(&sub, &vapid, payload.to_json().as_bytes()).unwrap();
+        let encrypted = message.payload.unwrap().content;
+        assert!(!encrypted
+            .windows(b"Garden".len())
+            .any(|part| part == b"Garden"));
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&decrypt_aes128gcm(&encrypted, &private, &auth)).unwrap();
+        assert_eq!(decoded, expected);
+    }
+}
+
 /// The fixture uses a disk-backed registry without live listeners. Keep the returned
 /// directory alive while reading `app.registry_path`. The invalid VAPID placeholder
 /// makes dispatch fail message construction before network I/O, exposing selected
@@ -248,6 +271,7 @@ fn app_for_test() -> (tunneld::App, tempfile::TempDir) {
         registry_path: dir.path().join("registry.json"),
         cp_tx,
         updater_tx,
+        deploy_decisions: Default::default(),
         direct: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         dictation_direct: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         answers: Default::default(),
@@ -300,8 +324,6 @@ fn enrol_with_push(app: &tunneld::App, name: &str) -> String {
     device.device_id
 }
 
-/// Per-session opt-in must restrict notification targets even when other devices have valid
-/// push subscriptions.
 #[tokio::test]
 async fn a_notification_reaches_only_the_devices_that_asked_about_that_session() {
     let (app, dir) = app_for_test();
@@ -338,8 +360,6 @@ async fn a_notification_with_no_model_still_reaches_everyone_subscribed() {
     let _ = (a, b);
 }
 
-/// An explicit `device_id` addresses a response to that device regardless of session
-/// opt-ins.
 #[tokio::test]
 async fn a_notification_addressed_to_one_device_ignores_the_opt_in() {
     let (app, _dir) = app_for_test();
@@ -378,6 +398,7 @@ async fn a_notification_via_cplink_is_scoped_by_the_field_it_should_be() {
         None,
         Some("m1".to_string()),
         tunneld::push::NotifyKind::from_word("test"),
+        None,
     )
     .await;
 
@@ -485,7 +506,7 @@ fn the_kinds_are_a_closed_list_and_each_word_names_its_own() {
 fn a_kind_this_daemon_does_not_name_is_still_sent_unchanged() {
     assert_eq!(PushKind::from_wire("resident_disappeared"), None);
     assert_eq!(
-        PushPayload::for_word("resident_disappeared").to_json(),
+        PushPayload::for_word("resident_disappeared", None).to_json(),
         r#"{"kind":"resident_disappeared"}"#
     );
 }

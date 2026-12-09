@@ -58,7 +58,7 @@ runIf('a new device shows a code, and the code typed at the computer pairs it', 
     await screen.open({ unpaired: true });
     await screen.resize(390, 844);
     await screen.waitForSelector('[data-pair-code]');
-    await screen.waitForText('Pair this device.');
+    await screen.waitForText('Pair this device');
     await screen.waitForText('Type this code on the computer:');
     await screen.assertNoOverflow();
     await inMargins(screen, ['[data-pair-code]', '[data-pair-fallback]']);

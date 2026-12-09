@@ -35,8 +35,7 @@ use crate::registry::{Registry, ResidentState};
 use super::shims::ShimWrite;
 use super::{Answered, Cp, CpConfig, LaunchOptions, Resolution};
 
-/// Requests a resident is blocked on, keyed by model and request id, and
-/// whether this process writes them to the on-disk mirror.
+/// Requests a resident is blocked on, keyed by model and request id.
 ///
 /// The authoritative set of requests that can still be answered. It is
 /// mirrored to disk after every change, so a control-plane restart does not
@@ -50,24 +49,13 @@ pub(crate) struct Approvals {
     /// Orders local threads before the pending mirror's cross-process file
     /// lock, as `RegistryGate`'s own mutex does for the registry.
     pending_lock: Mutex<()>,
-    /// Whether this process writes the mirror. Only the daemon does.
-    ///
-    /// Every process, a one-shot CLI included, reads the mirror when it is
-    /// constructed, but only the daemon accepts new requests, so only the
-    /// daemon's copy is current. A CLI's copy is a snapshot that goes out of
-    /// date immediately, and writing it back would erase every request the
-    /// daemon has accepted since. The reverse loss does not occur: a resident
-    /// a CLI kills is recorded in the registry, and the daemon's reload
-    /// filter reads that.
-    persist: bool,
 }
 
 impl Approvals {
-    pub(crate) fn new(cfg: &CpConfig, persist: bool) -> Self {
+    pub(crate) fn new(cfg: &CpConfig) -> Self {
         Self {
             pending: Mutex::new(reload_pending(cfg)),
             pending_lock: Mutex::new(()),
-            persist,
         }
     }
 
@@ -661,10 +649,8 @@ impl Cp {
         };
         #[cfg(feature = "testing")]
         self.test_hooks.grant_gate("grant-worker-before-gate");
-        // Only the local gate is taken. It serialises with this daemon's stops,
-        // not with a one-shot command in another process.
         let gate = self.lifecycle.gate(&initial.owner_id);
-        let owner_gate = gate.lock();
+        let owner_gate: LocalClaim<'_> = gate.lock();
         #[cfg(feature = "testing")]
         self.test_hooks.grant_gate("grant-worker-gate-acquired");
         let Some(mut operation) =
@@ -1010,10 +996,8 @@ impl Cp {
         }
         #[cfg(feature = "testing")]
         self.test_hooks.grant_gate("grant-worker-before-gate");
-        // Only the local gate is taken. It serialises with this daemon's stops,
-        // not with a one-shot command in another process.
         let gate = self.lifecycle.gate(&operation.owner_id);
-        let owner_gate = gate.lock();
+        let owner_gate: LocalClaim<'_> = gate.lock();
         #[cfg(feature = "testing")]
         self.test_hooks.grant_gate("grant-worker-gate-acquired");
         let Some(operation) =
@@ -1283,10 +1267,8 @@ impl Cp {
         #[cfg(feature = "testing")]
         self.test_hooks
             .grant_gate("write-grant-approval-before-gate");
-        // Only the local gate is taken. It serialises with this daemon's stops,
-        // not with a one-shot command in another process.
         let owner_gate = self.lifecycle.gate(model_id);
-        let _owner_gate = owner_gate.lock();
+        let _owner_gate: LocalClaim<'_> = owner_gate.lock();
         let Some((current_request, current_operation_id, current_asked_at, current_binding)) =
             self.approvals.write_grant_request(model_id, request_id)
         else {
@@ -1538,7 +1520,14 @@ impl Cp {
     }
 
     pub(super) fn save_pending_checked(&self) -> anyhow::Result<()> {
-        if !self.approvals.persist {
+        // Every process, a one-shot CLI included, reads the mirror when it is
+        // constructed, but only the daemon accepts new requests, so only the
+        // daemon's copy is current. A CLI's copy is a snapshot that goes out of
+        // date immediately, and writing it back would erase every request the
+        // daemon has accepted since. The reverse loss does not occur: a resident
+        // a CLI kills is recorded in the registry, and the daemon's reload
+        // filter reads that.
+        if self.daemon().is_err() {
             anyhow::bail!("pending approvals are not durable outside the daemon");
         }
         let path = crate::pending::path_beside(&self.cfg.registry_path);
@@ -1854,9 +1843,6 @@ impl Cp {
         Resolution::Resolved
     }
 
-    /// Resolves one device's decision and acknowledges the result to the
-    /// device.
-    ///
     /// Runs on a worker thread rather than the tunnel reader: the write to the
     /// harness is bounded but not instant, and a harness that has stopped
     /// reading blocks it for the whole write timeout.
@@ -1990,8 +1976,6 @@ impl Cp {
         found
     }
 
-    /// Publishes the result of the decision a device sent.
-    ///
     /// The body is built from [`ApprovalAck`] rather than a JSON literal, so
     /// the wire shape is defined in one place that both the Rust and the
     /// TypeScript code are written against. A field renamed or dropped here
@@ -2410,9 +2394,6 @@ fn answer_is_secret(request: &ApprovalRequest) -> bool {
         })
 }
 
-/// The resolution record for an answered, allowed, declined or expired
-/// request.
-///
 /// Takes the whole request, not only its id, because whether the reply may be
 /// recorded depends on the question rather than the decision, and this
 /// function is the only place that has both.
@@ -2649,7 +2630,6 @@ mod existing_write_grant_tests {
                 pending(binding.clone(), asked_at),
             )])),
             pending_lock: Mutex::new(()),
-            persist: false,
         };
         assert_eq!(
             approvals.existing_write_grant("owner", &binding, asked_at + expiry - 1),

@@ -141,7 +141,6 @@ pub fn resolve_within(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {
     let requested: PathBuf = Path::new(requested).components().collect();
     let requested = requested.as_path();
 
-    // Walks up to the deepest existing ancestor, collecting the missing names.
     let mut existing = requested.to_path_buf();
     let mut tail: Vec<PathBuf> = Vec::new();
     loop {
@@ -205,12 +204,11 @@ pub fn resolve_within(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {
         .into());
     }
 
-    // Every name in the tail came from `file_name`, and the request holds only
-    // plain components, so appending cannot leave the contained path.
     let mut out = existing;
     for name in tail.into_iter().rev() {
         out.push(name);
     }
+    debug_assert!(out.starts_with(&root));
     Ok(out)
 }
 

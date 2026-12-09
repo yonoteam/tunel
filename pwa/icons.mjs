@@ -89,7 +89,7 @@ function png(width, height, rgbAt) {
   ]);
 }
 
-/** The `inset` fraction applies to each canvas edge. Maskable icons
+/** Maskable icons
  * guarantee only the middle 80% against platform cropping, so draw the
  * same pipe smaller. Use nearest-neighbour scaling to preserve hard pixel
  * edges rather than smoothing them. */

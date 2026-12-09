@@ -85,6 +85,7 @@ fn unknown_is_durable_and_late_harness_success_cannot_rewrite_it() {
     let message = journal
         .append_pending(draft("exchange-opaque-4", "possibly delivered"))
         .unwrap();
+    journal.mark_dispatch_started(&message.message_id).unwrap();
     journal
         .transition_outcome(
             &message.message_id,
@@ -134,6 +135,7 @@ fn delivered_is_reachable_only_from_transport_accepted() {
             .is_err(),
         "a message never written cannot have been delivered"
     );
+    journal.mark_dispatch_started(&message.message_id).unwrap();
     journal
         .transition_outcome(
             &message.message_id,
@@ -161,6 +163,7 @@ fn delivered_is_terminal_durable_and_survives_recovery() {
     let message = journal
         .append_pending(draft("exchange-delivered-2", "written to a harness"))
         .unwrap();
+    journal.mark_dispatch_started(&message.message_id).unwrap();
     journal
         .transition_outcome(
             &message.message_id,
@@ -267,6 +270,7 @@ fn message_record_admission_reserves_every_outcome_and_projection_receipt() {
         .append_pending(draft("exchange-reserve", "reserve the full path"))
         .expect("admission reserves the complete later serialization");
     assert_eq!(admitted.message_id.len(), message.message_id.len());
+    journal.mark_dispatch_started(&admitted.message_id).unwrap();
     journal
         .transition_outcome(
             &admitted.message_id,
@@ -348,6 +352,9 @@ fn recovery_returns_only_unresolved_reconciliation_work_without_resending() {
         .append_pending(draft("exchange-opaque-6", "transport text"))
         .unwrap();
     journal
+        .mark_dispatch_started(&transport.message_id)
+        .unwrap();
+    journal
         .transition_outcome(
             &transport.message_id,
             MessageOutcome::TransportAccepted,
@@ -394,6 +401,7 @@ fn outcome_deadline_expires_at_twenty_seconds_not_before() {
     let message = journal
         .append_pending(draft("exchange-opaque-7", "deadline text"))
         .unwrap();
+    journal.mark_dispatch_started(&message.message_id).unwrap();
 
     let before = journal.reconciliation_work(20_999).unwrap();
     assert_eq!(before.len(), 1);
@@ -546,6 +554,7 @@ fn every_outcome_transition_gets_two_new_projection_stages() {
             )
             .unwrap();
     }
+    journal.mark_dispatch_started(&message.message_id).unwrap();
     journal
         .transition_outcome(
             &message.message_id,
@@ -719,6 +728,7 @@ fn harness_acknowledgements_obey_deadline_without_prior_reconciliation() {
         .append_pending(draft("exchange-deadline-after", "after"))
         .unwrap();
     for message in [&before, &exact, &after] {
+        journal.mark_dispatch_started(&message.message_id).unwrap();
         journal
             .transition_outcome(
                 &message.message_id,
@@ -771,8 +781,12 @@ fn same_nonterminal_outcome_at_deadline_cannot_bypass_expiry() {
     let pending = journal
         .append_pending(draft("exchange-idempotent-pending", "pending"))
         .unwrap();
+    journal.mark_dispatch_started(&pending.message_id).unwrap();
     let transport = journal
         .append_pending(draft("exchange-idempotent-transport", "transport"))
+        .unwrap();
+    journal
+        .mark_dispatch_started(&transport.message_id)
         .unwrap();
     journal
         .transition_outcome(
@@ -800,6 +814,9 @@ fn same_nonterminal_outcome_at_deadline_cannot_bypass_expiry() {
     );
     let explicitly_unknown = journal
         .append_pending(draft("exchange-explicit-unknown", "unknown"))
+        .unwrap();
+    journal
+        .mark_dispatch_started(&explicitly_unknown.message_id)
         .unwrap();
     assert_eq!(
         journal
@@ -830,6 +847,7 @@ fn backdated_outcome_evidence_and_decreasing_history_are_rejected() {
     let message = journal
         .append_pending(draft("exchange-backdated", "chronological"))
         .unwrap();
+    journal.mark_dispatch_started(&message.message_id).unwrap();
     journal
         .transition_outcome(
             &message.message_id,
@@ -851,4 +869,122 @@ fn backdated_outcome_evidence_and_decreasing_history_are_rejected() {
     file["messages"][0]["outcome_history"][2]["at_ms"] = serde_json::json!(1_009);
     std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     assert!(MessageJournal::open(&store_dir).is_err());
+}
+
+/// The state a crash leaves when it comes after the journal append and before
+/// the text reaches the recipient's socket, whether or not the exchange was
+/// committed: a pending entry whose dispatch never started. Recovery settles
+/// it refused, which states what is known: the text was never sent.
+#[test]
+fn an_attempt_whose_dispatch_never_started_recovers_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_dir = temp.path().join("store");
+    let mut journal = MessageJournal::open(&store_dir).unwrap();
+    let message = journal
+        .append_pending(draft("exchange-never-sent", "never written to a socket"))
+        .unwrap();
+    drop(journal);
+
+    let mut journal = MessageJournal::open(&store_dir).unwrap();
+    assert_eq!(journal.reconciliation_work(20_999).unwrap().len(), 1);
+    assert!(journal.reconciliation_work(21_000).unwrap().is_empty());
+    drop(journal);
+    let journal = MessageJournal::open(&store_dir).unwrap();
+    let recovered = journal.get(&message.message_id).unwrap().unwrap();
+    assert_eq!(recovered.outcome, MessageOutcome::Refused);
+    assert!(journal
+        .projection_work()
+        .unwrap()
+        .iter()
+        .any(|projection| projection.stage == MessageOutcome::Refused));
+}
+
+/// Once dispatch has started the text may have reached the recipient, so a
+/// crash before `transport-accepted` still recovers `unknown`. A record
+/// written before the marker existed has the same stored shape and the same
+/// outcome.
+#[test]
+fn an_attempt_whose_dispatch_started_recovers_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_dir = temp.path().join("store");
+    let mut journal = MessageJournal::open(&store_dir).unwrap();
+    let message = journal
+        .append_pending(draft("exchange-maybe-sent", "maybe written"))
+        .unwrap();
+    let path = MessageJournal::path_under_store(&store_dir);
+    let stored = |id: &str| -> serde_json::Value {
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["message_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let before = stored(&message.message_id);
+    journal.mark_dispatch_started(&message.message_id).unwrap();
+    drop(journal);
+    let after = stored(&message.message_id);
+    assert_ne!(before, after, "the marker is durable before dispatch");
+    let legacy_keys: Vec<&String> = after.as_object().unwrap().keys().collect();
+    assert!(
+        legacy_keys
+            .iter()
+            .all(|key| before.as_object().unwrap().contains_key(*key)),
+        "a started dispatch is stored in the shape an older journal has"
+    );
+
+    let mut journal = MessageJournal::open(&store_dir).unwrap();
+    assert!(journal.reconciliation_work(21_000).unwrap().is_empty());
+    assert_eq!(
+        journal.get(&message.message_id).unwrap().unwrap().outcome,
+        MessageOutcome::Unknown
+    );
+}
+
+/// The marker is the dispatch's claim: it is taken once, and never after the
+/// entry has left `pending`. A second dispatch of the same entry, or one after
+/// recovery settled it refused, fails before any byte is written.
+#[test]
+fn dispatch_starts_once_and_only_while_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut journal = MessageJournal::open(&temp.path().join("store")).unwrap();
+    let once = journal
+        .append_pending(draft("exchange-once", "send once"))
+        .unwrap();
+    journal.mark_dispatch_started(&once.message_id).unwrap();
+    assert!(journal.mark_dispatch_started(&once.message_id).is_err());
+
+    let settled = journal
+        .append_pending(draft("exchange-settled", "settled first"))
+        .unwrap();
+    journal.reconciliation_work(21_000).unwrap();
+    assert_eq!(
+        journal.get(&settled.message_id).unwrap().unwrap().outcome,
+        MessageOutcome::Refused
+    );
+    assert!(journal.mark_dispatch_started(&settled.message_id).is_err());
+}
+
+/// A refusal settled live after the deadline, for an attempt whose dispatch
+/// never started, stays a refusal rather than being widened to `unknown`.
+#[test]
+fn a_late_refusal_of_an_undispatched_attempt_is_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut journal = MessageJournal::open(&temp.path().join("store")).unwrap();
+    let message = journal
+        .append_pending(draft("exchange-late-refusal", "refused late"))
+        .unwrap();
+    assert_eq!(
+        journal
+            .transition_outcome(&message.message_id, MessageOutcome::Refused, 21_000)
+            .unwrap(),
+        OutcomeTransitionResult::Applied
+    );
+    assert_eq!(
+        journal.get(&message.message_id).unwrap().unwrap().outcome,
+        MessageOutcome::Refused
+    );
 }

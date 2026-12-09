@@ -28,7 +28,6 @@ impl Shutdown {
         }
     }
 
-    /// Sets the flag and wakes every parked thread.
     pub(super) fn request(&self) {
         {
             // The store happens under the mutex that `park` holds while it
@@ -43,7 +42,6 @@ impl Shutdown {
         self.flag.load(Ordering::SeqCst)
     }
 
-    /// Blocks for `timeout`, or until the flag is set, whichever comes first.
     pub(super) fn park(&self, timeout: Duration) {
         let guard = self.wait.lock().expect("shutdown lock");
         if self.flag.load(Ordering::SeqCst) {

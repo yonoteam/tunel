@@ -77,7 +77,6 @@ test('a message whose source is not the parent window is ignored', async () => {
   window.dispatchEvent(new MessageEvent('message', { data: { t: 'pdf', bytes: foreign }, source: stranger.contentWindow }));
   window.dispatchEvent(new MessageEvent('message', { data: { t: 'zoom', scale: 2 }, source: stranger.contentWindow }));
 
-  // The parent's own document, sent after, is the only one opened.
   const mine = new Uint8Array([9, 9]).buffer;
   fromParent({ t: 'pdf', bytes: mine });
   await next('rendered');

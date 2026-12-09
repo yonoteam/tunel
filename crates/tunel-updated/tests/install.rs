@@ -229,7 +229,7 @@ fn dry_run_ends_with_tunel_cp_then_tunneld_restart_and_preserves_vapid_pub() {
 /// all through the one `Store` the test staged with.
 ///
 /// Mutation: in `plan_install`, swap the commands of the two `RestartUnit`
-/// operations (`restart_tunel_cp` and `RESTART_TUNNELD`). The recorded units
+/// operations (`restart_tunel_cp` and `restart_tunneld`). The recorded units
 /// are reversed and the assertion on them fails. Mutation: make
 /// `execute_install` skip `RestartUnit`. The recorded list is empty and the
 /// label assertion fails.
@@ -586,7 +586,6 @@ fn a_symlink_pre_placed_at_a_temp_sibling_path_cannot_redirect_the_write() {
         b"new-binary-bytes",
         "the real destination must still receive the new bytes, through some other temp path"
     );
-    // The symlink is still in place: the install neither removed nor replaced it.
     let meta = fs::symlink_metadata(&guessable_sibling).unwrap();
     assert!(meta.file_type().is_symlink());
 }
@@ -781,7 +780,6 @@ fn an_install_that_dies_between_two_binaries_leaves_a_distinguishable_half_insta
     )
     .unwrap_err();
 
-    // (a) tunneld is replaced and tunel-cp is not.
     assert_eq!(
         fs::read(dir.path().join("bin/tunneld")).unwrap(),
         b"td-bytes"
@@ -810,7 +808,6 @@ fn an_install_that_dies_between_two_binaries_leaves_a_distinguishable_half_insta
         failure.report
     );
 
-    // (b) Installing is logged without a matching Installed.
     let entries = store.log_entries().unwrap();
     assert!(entries.iter().any(|e| {
         e.event == tunel_updated::store::LogEvent::Installing && e.serial == Some(serial)
@@ -819,7 +816,6 @@ fn an_install_that_dies_between_two_binaries_leaves_a_distinguishable_half_insta
         e.event == tunel_updated::store::LogEvent::Installed && e.serial == Some(serial)
     }));
 
-    // (c) neither restart ran.
     assert!(
         restarter.labels().is_empty(),
         "neither restart may run after a mid-install failure"

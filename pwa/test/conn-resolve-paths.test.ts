@@ -15,7 +15,6 @@ test('the_answer_is_intercepted_before_replay_and_gap_handling', () => {
   const frames = readReader(sent, serverSession, 'resolve_paths');
   conn.subscribe('control', 'live');
   serverSend(feed, serverSession, { op: 'frame', frame: controlRecord(5) });
-  const gaps = events.filter((e) => e.kind === 'gap');
   expect(conn.sendResolvePaths('a', ['README', 'none'], 'n1')).toBe(true);
   expect(frames()[0]).toMatchObject({
     channel: 'control', model_id: 'a', seq: 0, type: 'resolve_paths',
@@ -32,7 +31,6 @@ test('the_answer_is_intercepted_before_replay_and_gap_handling', () => {
   expect(events.slice(before)).toEqual([]);
   expect(cache.frames('control').map((f) => f.seq)).toEqual([5]);
   expect(cache.lastSeq('control')).toBe(5);
-  expect(events.filter((e) => e.kind === 'gap')).toEqual(gaps);
   expect(events.some((e) => e.kind === 'frame' && e.frame.type === 'resolve_paths_answer')).toBe(false);
   // Intercept only control answers. A trace record with the same type must remain a
   // trace record.

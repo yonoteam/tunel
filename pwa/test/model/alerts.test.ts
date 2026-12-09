@@ -38,7 +38,7 @@ test('an invalid snapshot preserves the previous set by reference and reports wh
   expect(r.ok).toBe(false);
   expect(r.state).toBe(seeded);
   expect(r.effects).toEqual([
-    { kind: 'report-error', message: "this device's alerts could not be read: models must be a list of session ids" },
+    { kind: 'report-error', message: "this device’s alerts could not be read: models must be a list of session ids" },
   ]);
 });
 

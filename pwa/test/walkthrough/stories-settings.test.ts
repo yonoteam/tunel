@@ -34,7 +34,6 @@ runIf('the gear opens Settings; the build id and the deploy-key control are ther
     await phone.until('the build id is on the screen', () => phone.$('[data-build-id]'), 10000);
     expect(phone.$('[data-build-id]')?.textContent).toBe('Build0.0.0-test+tunel-shell-under-test');
 
-    // Require an actionable enrolment control as well as key-status text.
     expect(phone.$('[data-deploy-enroll-slot]')).not.toBeNull();
     expect(phone.$('[data-has-deploy-key]')).not.toBeNull();
     expect(phone.screen()).toContain('No deploy key on this device.');
@@ -76,6 +75,12 @@ runIf('Weekly limits: opening Settings checks both harnesses, and Check again as
     };
     const pct = (h: string) => phone.$(`[data-limit="${h}"] [data-limit-pct]`)?.getAttribute('data-limit-pct');
     const button = () => phone.$('[data-limits-check]') as HTMLButtonElement | null;
+    // The limits line as drawn: the grey text, then Check again unless hidden.
+    const limitsLine = (): string => {
+      const again = button();
+      return [phone.$('[data-limits-when]')?.textContent ?? '', again && !again.hidden ? again.textContent : '']
+        .filter(Boolean).join(' / ');
+    };
 
     const phone = new Phone(stack);
     await phone.open();
@@ -89,23 +94,22 @@ runIf('Weekly limits: opening Settings checks both harnesses, and Check again as
     await phone.until('both readings are on the screen', () => pct('claude-code') === '86' && pct('codex') === '4', 20000);
     const claude = phone.$('[data-limit="claude-code"]')!;
     const codex = phone.$('[data-limit="codex"]')!;
-    expect(claude.textContent).toContain('Claude Code');
+    expect(claude.textContent).toContain('Claude');
     expect(claude.querySelector('[data-limit-resets]')!.textContent).toMatch(/^Resets (Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{1,2} [A-Z][a-z]{2}, \d\d:\d\d$/);
     expect(claude.querySelector('[data-limit-five-hour]')!.textContent).toBe('5-hour window: 60%');
     expect((codex.querySelector('[data-limit-five-hour]') as HTMLElement).hidden).toBe(true);
     expect(codex.querySelector('[data-limit-resets]')!.textContent).toMatch(/^Resets /);
-    expect(button()!.textContent).toBe('Checked just now · Check again');
+    expect(limitsLine()).toBe('Checked just now / Check again');
     expect([claudeAsks(), codexAsks()]).toEqual([1, 1]);
 
     // An immediate check must return cached readings without launching more harness
     // processes. It still answers, completing the button's Checking state.
     phone.tap('[data-limits-check]');
-    expect(button()!.textContent).toBe('Checking…');
-    await phone.until('the second ask is answered', () => button()?.textContent === 'Checked just now · Check again', 20000);
+    expect(limitsLine()).toBe('Checking…');
+    await phone.until('the second ask is answered', () => limitsLine() === 'Checked just now / Check again', 20000);
     expect([pct('claude-code'), pct('codex')]).toEqual(['86', '4']);
     expect([claudeAsks(), codexAsks()]).toEqual([1, 1]);
 
-    // After cache expiry, require fresh harness queries and changed readings.
     await testWindow(USAGE_CACHE_MS + 500, `longer than the ${USAGE_CACHE_MS} ms usage cache this stack configures`);
     phone.tap('[data-limits-check]');
     await phone.until('the fresh reading is on the screen', () => pct('claude-code') === '87' && pct('codex') === '5', 20000);
@@ -145,16 +149,16 @@ runIf('Format messages: flipped off, it is still off after the app is reopened, 
     expect(box().checked).toBe(true);
     expect(phone.$('[data-settings-group="conversation"]')).not.toBeNull();
 
-    const help = phone.$('[data-display-help="formatMessages"]')!;
+    const q = '[data-setting-row="formatMessages"] [data-help]';
+    const help = phone.$(q)!;
     expect(help.getAttribute('aria-expanded')).toBe('false');
-    phone.tap('[data-display-help="formatMessages"]');
-    expect(phone.$('[data-display-help="formatMessages"]')!.getAttribute('aria-expanded')).toBe('true');
-    expect(phone.screen()).toContain("Shows tables, lists and headings in the model's messages.");
+    phone.tap(q);
+    expect(phone.$(q)!.getAttribute('aria-expanded')).toBe('true');
+    expect(phone.screen()).toContain("Shows tables, lists and headings in the model’s messages.");
 
     phone.tap('input[data-display-pref="formatMessages"]');
     await phone.until('the switch reads off', () => !box().checked, 10000);
-    // A preference redraw must preserve the open help control's node and expanded state.
-    expect(phone.$('[data-display-help="formatMessages"]')).toBe(help);
+    expect(phone.$(q)).toBe(help);
     expect(help.getAttribute('aria-expanded')).toBe('true');
 
     phone.dispose();

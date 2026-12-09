@@ -14,7 +14,6 @@ function button(
 ): HTMLButtonElement {
   const result = el('button', { className }, label) as HTMLButtonElement;
   result.setAttribute(marker, '');
-  result.style.minHeight = '44px';
   if (handler) result.addEventListener('click', handler);
   else result.disabled = true;
   return result;
@@ -50,8 +49,8 @@ export function blockedReasonId(id: string): string {
 const REFUSED_PHRASE: Record<string, string> = {
   running: 'is running',
   starting: 'is starting',
-  'handing-off': 'is being handed over',
-  reconfiguring: 'is reconfiguring',
+  'handing-off': 'is not yet handed off',
+  reconfiguring: 'is starting',
   discovered: 'is still active',
   cancelling: 'is still active',
   attached: 'still has a process attached',
@@ -85,7 +84,7 @@ export function bulkOutcomeText(
   if (refused.length + unreturned.length === 0) return undefined;
   const removed = roots.some((id) => state.outcomes.get(id) === 'forgotten');
   if (!removed && unreturned.length === 0 && refused.every((id) => state.outcomes.get(id) === 'busy')) {
-    return 'Busy — nothing removed. Try again.';
+    return 'Nothing removed. Busy. Try again.';
   }
   const clauses = [
     ...refused.map((id) => {
@@ -94,7 +93,7 @@ export function bulkOutcomeText(
     }),
     ...unreturned.map((id) => `${name(id)} got no answer`),
   ];
-  return `${clauses.length} not removed: ${clauses.join('; ')}.`;
+  return `${clauses.length} not removed. ${clauses.join('. ')}.`;
 }
 
 /** Supply visible rows separately from the full activity projection:
@@ -122,15 +121,15 @@ export function renderBulkRemovalControls(
     panel.setAttribute('data-bulk-confirmation', '');
     panel.setAttribute('role', 'group');
     const count = tickedIds(state.selected, allRows).length;
-    panel.appendChild(el('p', {}, `Remove ${count} ${plural(count, 'resident')}?`));
+    // No question above the buttons: the red button already says what happens.
     if ((state.finishedCount ?? 0) > 0) {
-      const line = el('p', {}, `This also removes ${state.finishedCount} finished sub-agents.`);
+      const line = el('p', {}, `This also removes ${state.finishedCount} finished sub-agent${state.finishedCount === 1 ? '' : 's'}.`);
       line.setAttribute('data-finished-removal-count', '');
       panel.appendChild(line);
     }
     panel.appendChild(button('Cancel', 'data-bulk-cancel', () => handlers.onBulkCancel?.()));
     const commit = button(`Remove ${count} ${plural(count, 'resident')}`, 'data-bulk-confirm-send',
-      () => handlers.onBulkSend?.(), 'btn btn--sm btn--danger');
+      () => handlers.onBulkSend?.(), 'btn btn--sm btn--halt');
     commit.disabled = state.selected.size === 0 || !canCommit || state.request?.state === 'pending';
     panel.appendChild(commit);
     controls.appendChild(panel);
@@ -152,7 +151,7 @@ export function renderBulkRemovalControls(
     toolbar.appendChild(cancel);
   } else {
     const remove = button(`Remove (${tickedIds(state.selected, allRows).length})`, 'data-forget-many',
-      () => handlers.onBulkConfirm?.(), 'btn btn--sm btn--danger');
+      () => handlers.onBulkConfirm?.(), 'btn btn--sm btn--halt-outline');
     remove.disabled = !canCommit || state.request?.state === 'pending';
     toolbar.appendChild(remove);
   }

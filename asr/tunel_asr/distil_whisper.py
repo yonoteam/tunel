@@ -9,10 +9,14 @@ from pathlib import Path
 
 from .backend import BackendCapabilities, DecodeContext, Hypothesis, Segment
 
-CONTEXT_MAX_BYTES = 4_096
 VOCABULARY_MAX_BYTES = 8_192
 VOCABULARY_MAX_TERMS = 128
 VOCABULARY_TERM_MAX_BYTES = 128
+# Whisper's decoder holds this many tokens, and the conditioning shares them
+# with the transcript. Measured with this model: a prompt near half the window
+# turns speech into "I . . ." and keeps only the last sentence of a paragraph.
+WHISPER_WINDOW_TOKENS = 448
+HOTWORD_TOKEN_BUDGET = WHISPER_WINDOW_TOKENS // 4
 MODEL_REPOSITORY = "distil-whisper/distil-large-v3.5-ct2"
 MODEL_REVISION = "9793ccc07920e0f830e1dba0343efcdf0ef8c903"
 
@@ -68,6 +72,9 @@ class DistilWhisperBackend:
             str(model_path), device="cuda", compute_type="int8_float16", num_workers=1
         )
 
+    def _tokens(self, text: str) -> int:
+        return len(self._model.hf_tokenizer.encode(text, add_special_tokens=False).ids)
+
     def capabilities(self):
         return BackendCapabilities("en", True, True, True)
 
@@ -76,17 +83,21 @@ class DistilWhisperBackend:
         # float32 inference snapshot so later PCM appends cannot mutate it.
         samples = self._numpy.frombuffer(pcm, dtype="<i2").astype(self._numpy.float32, copy=True)
         samples /= 32768.0
-        prompt = _bounded_utf8(context.left_context, CONTEXT_MAX_BYTES)
+        # The text around the caret is never a prompt: given to the model it
+        # displaced the speech. Vocabulary terms are kept whole, in the order
+        # received (the operator's own list first), within a quarter of the window.
         terms = []
         used = 0
         for term in context.vocabulary[:VOCABULARY_MAX_TERMS]:
-            clean = _bounded_utf8(term, VOCABULARY_TERM_MAX_BYTES)
+            clean = _bounded_utf8(term, VOCABULARY_TERM_MAX_BYTES).strip()
+            if not clean: continue
             extra = len(clean.encode()) + (1 if terms else 0)
             if used + extra > VOCABULARY_MAX_BYTES: break
+            if self._tokens(" " + " ".join(terms + [clean])) > HOTWORD_TOKEN_BUDGET: break
             terms.append(clean); used += extra
         segments, _ = self._model.transcribe(
             samples, language="en", beam_size=5 if final else 1,
-            initial_prompt=prompt, hotwords=" ".join(terms),
+            hotwords=" ".join(terms) or None,
         )
         values = tuple(Segment(round(item.start * 1000), round(item.end * 1000), item.text)
                        for item in segments)

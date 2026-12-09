@@ -80,7 +80,6 @@ impl Spawns {
         }
     }
 
-    /// Returns the cached probe result, running `probe` on the first call.
     pub(super) fn claude_mcp_compatible(&self, probe: impl FnOnce() -> bool) -> bool {
         *self.claude_mcp_compatible.get_or_init(probe)
     }
@@ -89,7 +88,7 @@ impl Spawns {
         self.runtime.lock().expect("spawn runtime")
     }
 
-    /// Queues an operation unless it is already scheduled. A scheduled
+    /// A scheduled
     /// operation stays scheduled until its worker finishes.
     pub(super) fn enqueue(&self, operation_id: String, parent_id: String) {
         let mut runtime = self.runtime();
@@ -98,10 +97,7 @@ impl Spawns {
         }
     }
 
-    /// Removes the first queued operation whose parent has no running worker
-    /// and counts a worker for it. Returns `None` when scheduling is paused,
-    /// the worker limit is reached, or every queued parent already has a
-    /// worker. At most one worker runs per parent.
+    /// At most one worker runs per parent.
     pub(super) fn start_next(&self) -> Option<(String, String)> {
         let mut runtime = self.runtime();
         if runtime.paused || super::resident_ops::spawn_worker_limit_reached(runtime.active_workers)
@@ -121,8 +117,6 @@ impl Spawns {
         }
     }
 
-    /// Releases the worker count and parent slot of a finished worker and
-    /// unschedules its operation.
     pub(super) fn worker_finished(&self, operation_id: &str, parent_id: &str) {
         let mut runtime = self.runtime();
         runtime.active_workers = runtime.active_workers.saturating_sub(1);
@@ -130,8 +124,7 @@ impl Spawns {
         runtime.scheduled.remove(operation_id);
     }
 
-    /// Releases the worker count and parent slot of a worker that did not
-    /// start, and puts its operation back at the front of the queue. The
+    /// The
     /// operation stays scheduled.
     pub(super) fn worker_not_started(&self, operation_id: String, parent_id: String) {
         let mut runtime = self.runtime();

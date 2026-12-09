@@ -1,23 +1,23 @@
 import type { ConnEvent } from '../conn.js';
-import type { AppState, Effect, LeaveTarget, NavigationState, OpenedFrom, Transition } from './types.js';
+import type { AppState, Effect, LeaveTarget, NavigationState, Origin, Transition } from './types.js';
 import type { PreparedSave } from './editor-save.js';
 import { launchOutcome, type LaunchEvent } from './launch-outcome.js';
 import { initialLink, status as linkStatus, heartbeatLost, heartbeatOk } from './link.js';
 import { initialErrors, raise as raiseError, clear as clearError } from './errors.js';
 import { initialActivity, applySnapshot, setNotice, clearNotice } from './activity.js';
 import {
-  initialNavigation, openSession, back as navBack, openBrowser, listing, browseError, browseNotice,
+  initialNavigation, openSession, closeRemovedConversation, back as navBack, openBrowser, listing, browseError, browseNotice,
   openSpawnedPane, openSpawnedChild, showConversationPane, reconcileSpawnedNavigation, openFound,
   fileListing, fileWindow, readUnanswered, filesError, readWindow, readJump, readReleased,
-  previewReady, previewUnanswered, pdfFailed,
+  previewReady, previewRefused, previewUnanswered, pdfFailed, previewOwnsRead, previewRead, fileBack,
   editorOwnsRead, editorListing, editorWindow, askedPath, editorReadUnanswered, editorLoading, editorRetry, editorHashed, editorDirty,
-  editorResolved, editorResolveFailed, leaveEditor, resolveConflict, forward, showRendered, fileWrite, openFileInEditor,
+  editorResolved, editorResolveFailed, leaveEditor, resolveConflict, showRendered, fileWrite, openFile,
   type EditedReport,
   reopenApp, appReady, appRefused, appBoundaryRefused, appUnanswered, appOpenSent,
   openSettings, closeSettings,
 } from './navigation.js';
-import { initialTrace, gapSeen, gapClosed, clearGap, noteHarnessModel, foldProjection } from './trace.js';
-import { initialChat, ack as ackChat, receiptOverdue } from './chat.js';
+import { initialTrace, noteHarnessModel, foldProjection } from './trace.js';
+import { initialChat, ack as ackChat, receiptOverdue, forgotten as chatForgotten } from './chat.js';
 import {
   compactEvent, harnessModelEvent, initialLifecycle, stopEvent, resumeEvent, retireSuccessfulResumes,
   nativeCancellationEvent, launchRequested, launchSettled,
@@ -30,11 +30,12 @@ import {
   confirm as confirmForget, requestForget,
 } from './removal.js';
 import { initialAlerts, applyNotifyState } from './alerts.js';
-import { initialRefusals, isRefusalFrame, noteRefusal, refusalReason } from './refusals.js';
+import { initialRefusals, isRefusalFrame, noteRefusal, refusalLine, refusalSentence } from './refusals.js';
 import {
   initialDeploy, cardReceived, resultReceived, fingerprintReceived, enrollUnanswered, KEY_MISMATCH,
   KEY_NOT_CREATED, ENROLL_FINGERPRINT_TIMEOUT_MS, enrollSubmitted, resendSubmitted, enrollCurrent,
   enrollExpired, enrollProgressed, enrollKeySaved, enrollSent, enrollUnsent, enrollFailed,
+  deployDeclineFailed,
 } from './deploy.js';
 import { initialRoot, rootCardReceived, rootResultReceived, rootNotSent, rootUnanswered } from './root.js';
 import {
@@ -61,7 +62,7 @@ import {
 } from './path-links.js';
 import type { FilePathRequest } from './path-links.js';
 import {
-  foundAskOpened, foundAsked, foundHistoryWanted, foundReset, foundAnswered, foundUnanswered,
+  foundAskOpened, foundAsked, foundAnswered, foundUnanswered,
 } from './found-follow.js';
 import type { FoundCursorKind } from '../conn.js';
 import type { LaunchRow } from '../views/types.js';
@@ -77,15 +78,15 @@ export type UiEvent =
   | { kind: 'ui-open-found'; ownerId: string; foundId: string }
   | { kind: 'ui-show-conversation-pane'; ownerId: string }
   | { kind: 'ui-open-browser' }
+  | { kind: 'ui-back' }
   // With a file shown in the editor, Back carries the editor's report.
-  | { kind: 'ui-back'; edited?: EditedReport }
+  | { kind: 'ui-file-back'; edited?: EditedReport }
   // The editor. Every way out of a shown editor carries the editor's
   // report, read synchronously at the moment of leaving.
-  | { kind: 'ui-open-file'; modelId: string; path: string; from: OpenedFrom; rendered?: boolean }
+  | { kind: 'ui-open-file'; modelId: string; path: string; from: Origin; screen: string; size?: number; edited?: EditedReport }
   | { kind: 'ui-editor-dirty'; dirty: boolean }
   | { kind: 'ui-leave-editor'; to: LeaveTarget; edited?: EditedReport }
   | { kind: 'ui-resolve-conflict'; choice: 'mine' | 'disk' | 'compare'; resend?: PreparedSave }
-  | { kind: 'ui-forward'; modelId: string; rendered?: boolean }
   | { kind: 'ui-show-rendered'; on: boolean; edited?: EditedReport }
   | { kind: 'ui-editor-retry' }
   // The in-app PDF viewer could not fetch or draw the document behind this
@@ -108,10 +109,6 @@ export type UiEvent =
   // discarded and the rail would not move.
   | { kind: 'read-window'; modelId: string; path: string; offset: number }
   | { kind: 'read-jump'; modelId: string; path: string; offset: number }
-  // The found screen checks pages and refresh timing before sending
-  // these events. The model checks whether a request is pending.
-  | { kind: 'ui-found-earlier'; foundId: string }
-  | { kind: 'ui-found-latest'; foundId: string }
   // Request devices and limits on every Settings open because neither
   // answer is persisted. Closing clears requests deferred while disconnected.
   | { kind: 'ui-open-settings' }
@@ -187,7 +184,7 @@ function editorStep(s: AppState, t: Transition<NavigationState>): Transition<App
     state: {
       ...s, navigation: t.state, pathLinks,
       ...(switched ? {
-        trace: clearGap(s.trace), removal: retireFeedback(s.removal), bulkRemoval: leaveBulkSelection(s.bulkRemoval),
+        removal: retireFeedback(s.removal), bulkRemoval: leaveBulkSelection(s.bulkRemoval),
       } : {}),
     },
     effects: t.effects,
@@ -312,21 +309,22 @@ function applyLaunch(s: AppState, e: LaunchEvent): Transition<AppState> {
   // Replace the previous attempt’s browse feedback with progress.
   // Success navigates away, so no separate clearing is needed.
   if (action.progress !== undefined) {
-    n = { ...n, navigation: browseNotice(n.navigation, action.progress).state };
+    n = { ...n, navigation: browseNotice(n.navigation, action.progress, undefined, 'progress').state };
   }
   if (action.notice !== undefined) {
-    n = { ...n, activity: setNotice(n.activity, { text: action.notice, key: e.nonce }).state };
+    const { text, detail } = action.notice;
+    n = { ...n, activity: setNotice(n.activity, detail === undefined ? { text, key: e.nonce } : { text, key: e.nonce, detail }).state };
   }
   if (action.openModel) {
     // Trace frames can precede the launch acknowledgement. Subscribe
     // from the beginning when `openSession` opens the new resident.
     const t = openSession(n.navigation, action.openModel);
-    n = { ...n, navigation: t.state, trace: clearGap(n.trace) };
+    n = { ...n, navigation: t.state };
     effects.push(...t.effects);
   } else if (action.notice !== undefined) {
     // Show launch feedback on the browser too if it remains open.
     // The `browseNotice` transition ignores a closed browser.
-    n = { ...n, navigation: browseNotice(n.navigation, action.notice).state };
+    n = { ...n, navigation: browseNotice(n.navigation, action.notice.text, action.notice.detail, 'refusal').state };
   }
 
   if (action.terminal) n = { ...n, lifecycle: launchSettled(n.lifecycle) };
@@ -347,8 +345,8 @@ function snapshotError(
 
 /** Keep cross-slice event routing and rules in this module.
  * Other model modules change only their own slice. */
-export function apply(s: AppState, e: AppEvent): Transition<AppState> {
-  const t = applyEvent(s, e);
+export function apply(s: AppState, e: AppEvent, removedEditor?: EditedReport): Transition<AppState> {
+  const t = applyEvent(s, e, removedEditor);
   // Whatever closed the open file, its queued link batches go with it.
   const before = s.navigation.editor;
   const after = t.state.navigation.editor;
@@ -357,7 +355,7 @@ export function apply(s: AppState, e: AppEvent): Transition<AppState> {
   return pathLinks === t.state.pathLinks ? t : { state: { ...t.state, pathLinks }, effects: t.effects };
 }
 
-function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
+function applyEvent(s: AppState, e: AppEvent, removedEditor?: EditedReport): Transition<AppState> {
   switch (e.kind) {
     case 'chat-receipt-overdue':
       return { state: { ...s, chat: receiptOverdue(s.chat, e.nonce) }, effects: [] };
@@ -378,7 +376,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
         ? reopenApp(s.navigation) : null;
       const reconnectAsks: Effect[] = [];
       // Retry requests deferred by a lost link only while Settings is open.
-      // Clear deferred flags when Settings has closed.
       let devices = s.devices;
       let limits = s.limits;
       if (e.state === 'live') {
@@ -514,7 +511,7 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
         // Keep removal feedback through the delay between acknowledgement
         // and activity-map removal. Clear it when the authoritative row disappears.
         if (snap.ok) n = { ...n, removal: retireIfGone(n.removal, allRows(n)) };
-        const flag = snapshotError(n, snap, 'the session list could not be read');
+        const flag = snapshotError(n, snap, 'the resident list could not be read');
         n = flag.state; effects.push(...flag.effects);
       }
       // Apply notification snapshots only live: their sequence cannot
@@ -522,7 +519,7 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       if (f.channel === 'control' && f.type === 'notify_state') {
         const snap = applyNotifyState(n.alerts, f.body);
         n = { ...n, alerts: snap.state };
-        const flag = snapshotError(n, snap, "this device's alerts could not be read");
+        const flag = snapshotError(n, snap, 'this device’s alerts could not be read');
         n = flag.state; effects.push(...flag.effects);
       }
       // Commands without a session trace publish refusals on `control`.
@@ -541,11 +538,12 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
         n = { ...n, refusals: noted.state };
         const flag = snapshotError(n, noted, 'a refused command could not be read');
         n = flag.state; effects.push(...flag.effects);
-        // End the limits wait on refusal using the landing’s reason sentence.
+        // End the limits wait only on a reason this build has a sentence
+        // for, and say it in the same words as the landing's refusal line.
         const { command, because } = (f.body ?? {}) as { command?: unknown; because?: unknown };
-        const sentence = typeof because === 'string' ? refusalReason(because) : undefined;
-        if (noted.ok && command === 'usage_limits' && sentence !== undefined) {
-          const t = limitsRefused(n.limits, sentence);
+        const known = typeof because === 'string' && refusalSentence(because) !== undefined;
+        if (noted.ok && command === 'usage_limits' && known) {
+          const t = limitsRefused(n.limits, refusalLine('usage_limits', because));
           n = { ...n, limits: t.state }; effects.push(...t.effects);
         }
       }
@@ -589,6 +587,13 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
     }
     case 'deploy-enroll-unanswered':
       return { state: { ...s, deploy: enrollUnanswered(s.deploy, e.nonce) }, effects: [] };
+    case 'deploy-decline-answer': {
+      // A cancelled stage ends with the updater's `withdrawn`, which every
+      // device applies; until then the card waits. A refused or unanswered
+      // decline resets the slider and the card continues, with no new line.
+      if (e.result === 'cancelled' || s.deploy.declining !== e.requestId) return { state: s, effects: [] };
+      return { state: { ...s, deploy: deployDeclineFailed(s.deploy) }, effects: [] };
+    }
     case 'ui-deploy-enroll': {
       const deploy = enrollSubmitted(s.deploy);
       return { state: deploy === s.deploy ? s : { ...s, deploy }, effects: [] };
@@ -631,8 +636,7 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
     case 'root-unanswered':
       return { state: { ...s, root: rootUnanswered(s.root, e.requestId) }, effects: [] };
     case 'history': {
-      // Let `gap-closed` clear paginated-history markers. Apply replay-safe
-      // chat acknowledgements here while snapshots remain live-only. The shell
+      // Apply replay-safe chat acknowledgements while snapshots remain live-only. The shell
       // appends history frames to the trace cache outside the model.
       let chat = s.chat;
       let trace = s.trace;
@@ -644,12 +648,7 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       }
       return { state: { ...s, chat, trace }, effects: [] };
     }
-    case 'gap': {
-      const t = gapSeen(s.trace, { channel: e.channel, from: e.from, to: e.to, count: e.count });
-      return { state: { ...s, trace: t.state }, effects: t.effects };
-    }
-    case 'gap-closed':
-      return { state: { ...s, trace: gapClosed(s.trace, e.channel) }, effects: [] };
+    case 'history-ready': return { state: s, effects: [] };
     case 'stop':
       return { state: { ...s, lifecycle: stopEvent(s.lifecycle, e) }, effects: [] };
     case 'resume':
@@ -686,14 +685,20 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       const gone = e.state === 'acknowledged' && e.result === 'forgotten';
       // Key removal dismissals by nonce so a later refusal for the same
       // resident remains visible.
-      const removal = forgetEvent(s.removal, e);
+      const leaving = gone && (s.navigation.openModel === e.modelId
+        || s.navigation.spawnedStack.includes(e.modelId));
+      const closed = leaving ? closeRemovedConversation(s.navigation, removedEditor)
+        : { state: s.navigation, effects: [] };
+      const outcome = forgetEvent(s.removal, e);
+      const removal = leaving && outcome.forget?.modelId === e.modelId ? retireFeedback(outcome) : outcome;
       const finished = gone
         ? finishedRemoved(s.finished, [e.modelId], knownRemovalTops(s, [e.modelId]))
         : s.finished;
       return {
-        state: { ...s, finished,
+        state: { ...s, finished, chat: gone ? chatForgotten(s.chat, [e.modelId]) : s.chat,
+          navigation: closed.state,
           removal: removal.forget ? { ...removal, forget: { ...removal.forget, nonce: e.nonce } } : removal },
-        effects: gone ? [{ kind: 'forget-explorer-location', modelId: e.modelId }] : [],
+        effects: [...closed.effects, ...(gone ? [{ kind: 'forget-explorer-location' as const, modelId: e.modelId }] : [])],
       };
     }
     case 'forget-many': {
@@ -768,27 +773,38 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
         ? (e.results ?? []).filter((result) => everyExpected.has(result.model_id)
           && result.result === 'forgotten').map((result) => result.model_id)
         : [];
-      return { state: { ...s, removal, bulkRemoval, pendingBulkRemovalIds, pendingHeaderRemovalIds,
+      const leaving = forgotten.some(id => s.navigation.openModel === id
+        || s.navigation.spawnedStack.includes(id));
+      const closed = leaving ? closeRemovedConversation(s.navigation, removedEditor)
+        : { state: s.navigation, effects: [] };
+      const settledRemoval = leaving && removal.forget !== undefined
+        && forgotten.includes(removal.forget.modelId) ? retireFeedback(removal) : removal;
+      return { state: { ...s, removal: settledRemoval, bulkRemoval, pendingBulkRemovalIds, pendingHeaderRemovalIds,
+        navigation: closed.state,
+        chat: chatForgotten(s.chat, forgotten),
         finished: forgotten.length === 0 ? s.finished
-          : finishedRemoved(s.finished, forgotten, knownRemovalTops(s, forgotten)) }, effects };
+          : finishedRemoved(s.finished, forgotten, knownRemovalTops(s, forgotten)) }, effects: [...closed.effects, ...effects] };
     }
     case 'file-listing': {
       // Ignore late file listings after closing the explorer or changing
       // resident. Preserve the whole state by reference, as navigation does,
       // so the shell detects no change without deep comparison.
-      const t = editorOwnsRead(s.navigation, e.modelId, e.path)
+      const t = previewOwnsRead(s.navigation, e.modelId, e.path) ? previewRead(s.navigation, e)
+        : editorOwnsRead(s.navigation, e.modelId, e.path)
         ? editorListing(s.navigation, e) : fileListing(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
     case 'file-window': {
-      const t = editorOwnsRead(s.navigation, e.modelId, askedPath(e))
+      const t = previewOwnsRead(s.navigation, e.modelId, askedPath(e)) ? previewRead(s.navigation, e)
+        : editorOwnsRead(s.navigation, e.modelId, askedPath(e))
         ? editorWindow(s.navigation, e) : fileWindow(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
     case 'read-unanswered': {
-      const t = editorOwnsRead(s.navigation, e.modelId, e.path)
+      const t = previewOwnsRead(s.navigation, e.modelId, e.path) ? previewRead(s.navigation, e)
+        : editorOwnsRead(s.navigation, e.modelId, e.path)
         ? editorReadUnanswered(s.navigation, e.modelId, e.path) : readUnanswered(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
@@ -820,10 +836,11 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       if (t.state === s.navigation) return { state: s, effects: t.effects };
       return { state: { ...s, navigation: t.state }, effects: t.effects };
     }
-    // No `preview_refused` exists. An unavailable handoff socket, a full
-    // worker pool, an unservable path or a failed descriptor handoff all produce
-    // `preview-unanswered`, either through `request_refused` or the deadline.
-    // Apply it visibly so the preview screen cannot wait indefinitely.
+    case 'preview-refused': {
+      const t = previewRefused(s.navigation, e);
+      if (t.state === s.navigation) return {state: s, effects: t.effects};
+      return {state: {...s, navigation: t.state}, effects: t.effects};
+    }
     case 'preview-unanswered': {
       const t = previewUnanswered(s.navigation, e);
       if (t.state === s.navigation) return { state: s, effects: t.effects };
@@ -876,7 +893,7 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       const t = openSession(s.navigation, e.modelId);
       return {
         // Clear feedback tied to the previous trace route and list visit.
-        state: { ...s, navigation: t.state, trace: clearGap(s.trace), removal: retireFeedback(s.removal),
+        state: { ...s, navigation: t.state, removal: retireFeedback(s.removal),
           bulkRemoval: leaveBulkSelection(s.bulkRemoval) },
         effects: t.effects,
       };
@@ -892,8 +909,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
         && !projectionOwnerIds(s.trace).has(e.ownerId) && !corroboratedIndependent)) {
         return { state: s, effects: [] };
       }
-      // Keep gaps within the resident tree so returning to its conversation
-      // still offers the missing earlier history.
       const t = openSpawnedPane(s.navigation, e.ownerId);
       return { state: { ...s, navigation: t.state,
         bulkRemoval: leaveBulkSelection(s.bulkRemoval) }, effects: t.effects };
@@ -910,8 +925,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       const t = openSpawnedChild(s.navigation, e.parentId, e.childId);
       if (t.state === s.navigation) return { state: s, effects: [] };
       return {
-        // Keep the parent’s and child’s gap markers separately so Back
-        // restores the parent’s missing-history control.
         state: { ...s, navigation: t.state, removal: retireFeedback(s.removal),
           bulkRemoval: leaveBulkSelection(s.bulkRemoval) },
         effects: t.effects,
@@ -954,21 +967,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       const foundAsk = foundAsked(s.foundAsk, e.cursorKind, e.nonce);
       return { state: foundAsk === s.foundAsk ? s : { ...s, foundAsk }, effects: [] };
     }
-    case 'ui-found-earlier': {
-      if (s.foundAsk === null || s.foundAsk.foundId !== e.foundId || !s.foundAsk.tailLanded) {
-        return { state: s, effects: [] };
-      }
-      const t = foundHistoryWanted(s.foundAsk);
-      return {
-        state: t.state === s.foundAsk ? s : { ...s, foundAsk: t.state },
-        effects: t.sendNow ? [{ kind: 'found-history-wanted', foundId: e.foundId }] : [],
-      };
-    }
-    case 'ui-found-latest':
-      if (s.foundAsk === null || s.foundAsk.foundId !== e.foundId || !s.foundAsk.tailLanded) {
-        return { state: s, effects: [] };
-      }
-      return { state: { ...s, foundAsk: foundReset(s.foundAsk) }, effects: [] };
     case 'found-transcript':
     case 'found-transcript-unanswered': {
       const settled = e.kind === 'found-transcript'
@@ -978,7 +976,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       const effects: Effect[] = [e.kind === 'found-transcript'
         ? { kind: 'found-page', answer: { foundId: e.foundId, nonce: e.nonce, cursor: e.cursor, page: e.page } }
         : { kind: 'found-silence', foundId: e.foundId }];
-      if (settled.historyWanted) effects.push({ kind: 'found-history-wanted', foundId: e.foundId });
       return { state: { ...s, foundAsk: settled.state }, effects };
     }
 
@@ -1111,14 +1108,8 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
         bulkRemoval: leaveBulkSelection(s.bulkRemoval) }, effects: t.effects };
     }
     case 'ui-back': {
-      // Retain per-channel gaps while navigating within the resident tree
-      // (child to parent or Spawned to Conversation), preserving "Load earlier".
-      // Clear gaps on opening a session or returning to lists so a marker cannot
-      // refer to another trace.
-      if (s.navigation.editor) return editorStep(s, navBack(s.navigation, e.edited));
       const t = navBack(s.navigation);
       return { state: { ...s, navigation: t.state,
-        trace: t.state.openModel === null ? clearGap(s.trace) : s.trace,
         bulkRemoval: leaveBulkSelection(s.bulkRemoval) }, effects: t.effects };
     }
     case 'ui-confirm-forget': {
@@ -1170,7 +1161,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
         effects: t.effects,
       };
     }
-    // Request fresh device and limits readings on every Settings visit.
     case 'ui-open-settings':
       return {
         state: { ...s, navigation: openSettings(s.navigation).state },
@@ -1234,7 +1224,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       return { state: { ...s, limits: t.state }, effects: t.effects };
     }
     // The shell’s `DictationController` consumes these correlated events.
-    // They do not change the application model.
     case 'dictation-ready':
     case 'dictation-partial':
     case 'dictation-final':
@@ -1245,17 +1234,19 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
       return editorStep(s, fileWrite(s.navigation, e));
     case 'editor-hashed':
       return editorStep(s, editorHashed(s.navigation, e.modelId, e.path, e.sha256));
+    case 'diagnostics-refused':
+      return { state: s, effects: [] };
     case 'ui-open-file':
-      return editorStep(s, openFileInEditor(s.navigation, e.modelId, e.path, e.from,
-        e.rendered !== undefined ? { rendered: e.rendered } : {}));
+      return editorStep(s, openFile(s.navigation, e.modelId, e.path, e.from,
+        { screen: e.screen, ...(e.size !== undefined ? { size: e.size } : {}) }, e.edited));
+    case 'ui-file-back':
+      return editorStep(s, fileBack(s.navigation, e.edited));
     case 'ui-editor-dirty':
       return editorStep(s, editorDirty(s.navigation, e.dirty));
     case 'ui-leave-editor':
       return editorStep(s, leaveEditor(s.navigation, e.to, e.edited));
     case 'ui-resolve-conflict':
       return editorStep(s, resolveConflict(s.navigation, e.choice, e.resend));
-    case 'ui-forward':
-      return editorStep(s, forward(s.navigation, e.modelId, e.rendered !== undefined ? { rendered: e.rendered } : {}));
     case 'ui-show-rendered':
       return editorStep(s, showRendered(s.navigation, e.on, e.edited));
     case 'ui-editor-retry':
@@ -1266,7 +1257,6 @@ function applyEvent(s: AppState, e: AppEvent): Transition<AppState> {
     }
     default: {
       // The `never` binding makes missing event cases a compile error.
-      // If reached at runtime, preserve state instead of throwing.
       const _exhaustive: never = e;
       return { state: s, effects: [] };
     }

@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
-// Exercise removal through `run()` handlers and inspect the rendered `ListView`.
 // Closing confirmation on send would hide a later refusal while leaving the resident
-// listed. Mock connection events to verify confirmation remains available until the
-// outcome is known.
+// listed.
+import './helpers/jsdom-ranges.js';
 import { test, expect, vi, beforeEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -22,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   forgot: [] as string[],
   forgotMany: [] as string[][],
   launched: [] as string[],
+  closes: [] as {modelId: string; path: string; screen: string}[],
   // Model an unanswered transport request independently of the confirmation's visible
   // state.
   pending: new Set<string>(),
@@ -39,6 +39,10 @@ vi.mock('../src/conn.js', () => ({
     sendStop(): string { return ''; }
     sendResume(): string { return ''; }
     sendBrowse(): void {}
+    sendRead(): string { return 'read-1'; }
+    writeFits(): boolean { return true; }
+    sendOpenApp(): string { return 'app-1'; }
+    sendCloseApp(modelId: string, path: string, screen: string): void { mocks.closes.push({modelId, path, screen}); }
     sendLaunch(_path: string, _create: boolean, _harness: string, name: string): string {
       mocks.launched.push(name);
       return 'launch-1';
@@ -65,7 +69,7 @@ vi.mock('../src/conn.js', () => ({
       return 'bulk-1';
     }
     hasPendingForget(modelId: string): boolean { return mocks.pending.has(modelId); }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -78,6 +82,7 @@ beforeEach(() => {
   mocks.forgot = [];
   mocks.forgotMany = [];
   mocks.launched = [];
+  mocks.closes = [];
   mocks.pending.clear();
   mocks.renderWorkspaces.mockClear();
 });
@@ -88,14 +93,16 @@ function lastRender(): { h: Handlers; list: ListView } {
   return { h: call[2] as Handlers, list: (call[3] as { list: ListView }).list };
 }
 
-async function openApp(): Promise<Handlers> {
+async function openApp(withEditor = false): Promise<Handlers> {
   const { run, initialStartup } = await import('../src/app.js');
   await initialStartup;
   const root = document.createElement('div');
   appRoot = root;
   const keys = generateDeviceKeys();
   const state = { serverPubHex: 'ab'.repeat(32), deviceId: keys.deviceId, wsUrl: 'wss://10.7.0.1/ws' };
-  opened(await run(state, keys, new TraceCache(512), root));
+  opened(await run(state, keys, new TraceCache(512), root, withEditor ? {
+    loadEditor: () => import('../src/editor/editor.js'),
+  } : {}));
   return lastRender().h;
 }
 
@@ -203,8 +210,6 @@ test('a not-found after this device asked twice is carried as a repeat', async (
   mocks.onCb!({ kind: 'forget', modelId: 'm1', nonce: 'n2', state: 'acknowledged', result: 'not-found' });
   const { list } = lastRender();
   expect(list.forget?.repeat).toBe(true);
-  // Treat repeated `not-found` as completed removal and close confirmation and edit
-  // mode.
   expect(list.confirming).toBeNull();
   expect(list.editing).toBe(false);
 });
@@ -227,7 +232,6 @@ test('the activity map catching up is what retires a removal outcome', async () 
   askAbout(h, 'm1');
   mocks.onCb!({ kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result: 'forgotten' });
 
-  // Keep the outcome visible while the activity map still includes the row.
   mocks.onCb!({ kind: 'frame', frame: modelsFrame([{ id: 'm1', state: 'stopped', last_activity: 1, harness: 'claude-code' }]) });
   vi.runAllTimers();
   expect(lastRender().list.forget?.result).toBe('forgotten');
@@ -238,45 +242,26 @@ test('the activity map catching up is what retires a removal outcome', async () 
   vi.useRealTimers();
 });
 
-test('a successful direct-session removal is rendered before a same-burst row-removal snapshot', async () => {
+test('a successful direct-session removal returns to the landing with no removal line', async () => {
+  const {renderWorkspaces} = await vi.importActual<typeof import('../src/views/workspaces.js')>('../src/views/workspaces.js');
+  mocks.renderWorkspaces.mockImplementation(renderWorkspaces);
+  try {
   const h = await openApp();
   vi.useFakeTimers();
   const root = appRoot!;
-  const row: ModelRow = {
-    id: 'm1', name: 'eta', state: 'handed-off', last_activity: 1_700_000_000_000,
-    harness: 'claude-code', dir: '/work/eta', execution_kind: 'independent',
-  } as ModelRow;
-  mocks.onCb!({ kind: 'frame', frame: modelsFrame([row]) });
+  mocks.onCb!({ kind: 'frame', frame: modelsFrame([stoppedRow('m1')]) });
   vi.runAllTimers();
   h.onOpenModel('m1');
   h.onConfirmForget('m1');
   h.onForget('m1');
-
-  const seen: string[] = [];
-  const readStatus = (): void => {
-    const result = root.querySelector('[data-forget-result]')?.getAttribute('data-forget-result');
-    if (result && !seen.includes(result)) seen.push(result);
-  };
-  const observer = new MutationObserver(readStatus);
-  observer.observe(root, { subtree: true, childList: true, attributes: true });
-
-  // The connection emits the forget outcome before its generic acknowledgement frame.
-  // The app renders that outcome synchronously.
+  expect(root.querySelector('[data-session]')).not.toBeNull();
   mocks.onCb!({ kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result: 'forgotten' });
-  expect(root.querySelector('[data-session-forget][data-forget-result="forgotten"]')).not.toBeNull();
-
-  // A following models frame clears outcome state immediately but schedules its DOM
-  // update. This order lets observers receive the synchronous success render before the
-  // row disappears.
+  expect(root.querySelector('[data-session]')).toBeNull();
+  expect(lastRender().list.forget).toBeUndefined();
   mocks.onCb!({ kind: 'frame', frame: modelsFrame([]) });
-  expect(root.querySelector('[data-session-forget][data-forget-result="forgotten"]')).not.toBeNull();
-  await Promise.resolve(); // MutationObserver delivery precedes requestAnimationFrame.
-  expect(seen).toContain('forgotten');
-
   vi.runAllTimers();
-  expect(root.querySelector('[data-forget-result]')).toBeNull();
-  observer.disconnect();
-  vi.useRealTimers();
+  expect(lastRender().list.forget).toBeUndefined();
+  } finally {mocks.renderWorkspaces.mockReset(); vi.useRealTimers();}
 });
 
 test('leaving the list retires the outcome, the way a launch notice is retired', async () => {
@@ -319,7 +304,6 @@ test('a link drop clears an armed confirmation, so a returning link does not un-
   expect(lastRender().list.confirming).toBeNull();
   expect(lastRender().list.editing).toBe(false);
 
-  // Reconnect would redisplay the confirmation if link loss had only hidden its DOM.
   mocks.onCb!({ kind: 'status', state: 'live' });
   const { list } = lastRender();
   expect(list.confirming).toBeNull();
@@ -447,8 +431,6 @@ test('a header removal still out is not sent again after its confirmation is clo
   h.onForget('parent');
   expect(mocks.forgotMany).toEqual([['child', 'parent']]);
 
-  // Closing and reopening confirmation must not permit another send while the first
-  // batch is pending.
   h.onConfirmForget(null);
   h.onConfirmForget('parent');
   h.onForget('parent');
@@ -540,8 +522,6 @@ test('a header removal still out does not reach into another resident\'s confirm
   expect(lastRender().list.confirming).toBe('solo');
   expect(lastRender().list.finishedRemovalCount ?? 0).toBe(0);
 
-  // Settle the first removal without replacing feedback in another resident's open
-  // confirmation.
   mocks.onCb!({ kind: 'forget-many', modelIds: ['hidden', 'parent'], nonce: 'bulk-1',
     state: 'acknowledged', results: [{ model_id: 'hidden', result: 'forgotten' },
       { model_id: 'parent', result: 'forgotten' }] });
@@ -589,7 +569,7 @@ test('a refused launch with no name typed is reported under the name it would ha
   expect(lastNotice()).toBeUndefined();
   mocks.onCb!({ kind: 'launch', nonce: 'launch-1', state: 'acknowledged', result: 'refused',
     reason: 'folder missing' });
-  expect(lastNotice()).toEqual({ text: 'proj 2 not started: folder missing', key: 'launch-1' });
+  expect(lastNotice()).toEqual({ text: 'proj 2 not started: folder missing.', key: 'launch-1' });
 });
 
 test('a refused launch is reported under the name that was typed', async () => {
@@ -597,7 +577,7 @@ test('a refused launch is reported under the name that was typed', async () => {
   h.onLaunch('/srv/proj', false, 'claude-code', '  reporter ', false);
   mocks.onCb!({ kind: 'launch', nonce: 'launch-1', state: 'acknowledged', result: 'refused',
     reason: 'name already in use' });
-  expect(lastNotice()).toEqual({ text: 'reporter not started: name already in use', key: 'launch-1' });
+  expect(lastNotice()).toEqual({ text: 'reporter not started: name already in use.', key: 'launch-1' });
 });
 
 test('a started launch draws no line on the landing', async () => {
@@ -605,4 +585,145 @@ test('a started launch draws no line on the landing', async () => {
   h.onLaunch('/srv/proj', false, 'claude-code', 'reporter', false);
   mocks.onCb!({ kind: 'launch', nonce: 'launch-1', state: 'acknowledged', result: 'started', modelId: 'm9' });
   expect(lastNotice()).toBeUndefined();
+});
+
+test('removal closes a Spawned pane or a child only when its open conversation was forgotten', async () => {
+  const {apply, initialState} = await import('../src/model/app-model.js');
+  for (const childOpen of [false, true]) {
+    for (const result of ['forgotten', 'busy', 'failed'] as const) {
+      const navigation = {...initialState.navigation, openModel: childOpen ? 'child' : 'parent',
+        spawnedStack: childOpen ? ['parent'] : [], conversationPane: 'spawned' as const};
+      const before = {...initialState, navigation};
+      const next = apply(before, {kind: 'forget', modelId: 'parent', nonce: 'n1', state: 'acknowledged', result}).state;
+      if (result === 'forgotten') {
+        expect(next.navigation.openModel).toBeNull();
+        expect(next.navigation.spawnedStack).toEqual([]);
+        expect(next.navigation.conversationPane).toBe('conversation');
+        expect(next.removal.forget).toBeUndefined();
+      } else expect(next.navigation).toBe(navigation);
+    }
+  }
+  // Ack-time navigation wins: an unrelated conversation stays open.
+  const navigation = {...initialState.navigation, openModel: 'other'};
+  const next = apply({...initialState, navigation}, {kind: 'forget', modelId: 'parent', nonce: 'n1',
+    state: 'acknowledged', result: 'forgotten'}).state;
+  expect(next.navigation).toBe(navigation);
+});
+
+test('a correlated tree removal closes its open child and keeps a refused root open', async () => {
+  const {apply, initialState} = await import('../src/model/app-model.js');
+  for (const c of [
+    {open: 'parent', stack: [], result: 'forgotten', landing: true},
+    {open: 'parent', stack: [], result: 'busy', landing: false},
+    {open: 'child', stack: ['parent'], result: 'forgotten', landing: true},
+    {open: 'child', stack: ['parent'], result: 'busy', landing: true},
+  ]) {
+    const navigation = {...initialState.navigation, openModel: c.open,
+      spawnedStack: c.stack, conversationPane: 'spawned' as const};
+    const before = {...initialState, navigation, pendingHeaderRemovalIds: new Map([['n1', ['child', 'parent']]])};
+    const next = apply(before, {kind: 'forget-many', modelIds: ['child', 'parent'], nonce: 'n1', state: 'acknowledged',
+      results: [{model_id: 'child', result: 'forgotten'}, {model_id: 'parent', result: c.result}]}).state;
+    if (c.landing) {
+      expect(next.navigation.openModel).toBeNull();
+      expect(next.navigation.spawnedStack).toEqual([]);
+      expect(next.removal.forget).toBeUndefined();
+    } else {
+      expect(next.navigation).toBe(navigation);
+    }
+  }
+});
+
+test('offline removal guards send nothing and arm no requests', async () => {
+  const {Conn} = await vi.importActual<typeof import('../src/conn.js')>('../src/conn.js');
+  const events: ConnEvent[] = [];
+  const conn = new Conn({keys: generateDeviceKeys(), cache: new TraceCache(512),
+    connect: () => {throw new Error('offline send tried to connect');}});
+  conn.on(e => events.push(e));
+  try {
+    expect(() => conn.sendForget('m1')).not.toThrow();
+    expect(() => conn.sendForgetMany(['m1', 'm2'])).not.toThrow();
+    expect(conn.hasPendingForget('m1')).toBe(false);
+    expect(events).toEqual([]);
+  } finally {conn.dispose();}
+});
+
+
+test.each([
+  {route: 'file', bulk: false}, {route: 'app', bulk: false},
+  {route: 'file', bulk: true}, {route: 'app', bulk: true},
+] as const)('a delayed removal (bulk=$bulk) closes the $route opened while it was pending', async ({route, bulk}) => {
+  const {renderWorkspaces} = await vi.importActual<typeof import('../src/views/workspaces.js')>('../src/views/workspaces.js');
+  const {editorIn} = await import('../src/views/editor-screen.js');
+  mocks.renderWorkspaces.mockImplementation(renderWorkspaces);
+  try {
+    const h = await openApp(true);
+    const root = appRoot!;
+    document.body.append(root);
+    mocks.onCb!({kind: 'status', state: 'live'});
+    mocks.onCb!({kind: 'frame', frame: modelsFrame([stoppedRow('m1')])});
+    await vi.waitFor(() => expect(root.querySelector('[data-resident-open="m1"]')).not.toBeNull());
+    if (bulk) {
+      h.onBulkEdit!({kind: 'all'});
+      h.onBulkToggle!('m1');
+      h.onBulkConfirm!();
+      h.onBulkSend!();
+      expect(mocks.forgotMany).toEqual([['m1']]);
+      h.onOpenModel('m1');
+    } else {
+      h.onOpenModel('m1');
+      h.onConfirmForget('m1');
+      h.onForget('m1');
+      mocks.onCb!({kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'pending'});
+      h.onConfirmForget(null);
+    }
+    const path = route === 'file' ? 'notes.txt' : 'page.html';
+    h.onOpenFile!('m1', path, {kind: 'chat'}, 5);
+    if (route === 'file') {
+      mocks.onCb!({kind: 'file-window', modelId: 'm1', path, total: 5, offset: 0, length: 5, text: 'base\n'});
+      await vi.waitFor(() => expect(editorIn(root, 'm1', path)?.text()).toBe('base\n'));
+      editorIn(root, 'm1', path)!.insertAtCursor('typed ');
+    } else expect(root.querySelector('[data-app-shell]')).not.toBeNull();
+    if (bulk) mocks.onCb!({kind: 'forget-many', modelIds: ['m1'], nonce: 'bulk-1', state: 'acknowledged',
+      results: [{model_id: 'm1', result: 'forgotten'}]});
+    else mocks.onCb!({kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result: 'forgotten'});
+    expect(root.querySelector('[data-editor-screen]')).toBeNull();
+    expect(root.querySelector('[data-app-shell]')).toBeNull();
+    expect(root.querySelector('[data-session]')).toBeNull();
+    expect(root.querySelector('[data-resident-open="m1"]')).not.toBeNull();
+    if (route === 'app') expect(mocks.closes).toEqual([{modelId: 'm1', path, screen: expect.any(String)}]);
+    else {
+      // Reopening against the same disk content must recover the typed draft.
+      h.onOpenModel('m1');
+      h.onOpenFile!('m1', path, {kind: 'chat'}, 5);
+      mocks.onCb!({kind: 'file-window', modelId: 'm1', path, total: 5, offset: 0, length: 5, text: 'base\n'});
+      await vi.waitFor(() => expect(editorIn(root, 'm1', path)?.text()).toBe('typed base\n'));
+    }
+  } finally { mocks.renderWorkspaces.mockReset(); }
+});
+
+
+test.each(['saving', 'conflict'] as const)('a correlated removal closes app Source and retains its %s text', async (held) => {
+  const {apply, initialState} = await import('../src/model/app-model.js');
+  const {emptyDoc, draftKey} = await import('../src/model/editor-doc.js');
+  const save = {text: 'typed text', textSha256: 'c'.repeat(64), uploadId: 'upload', parts: ['typed text']};
+  const base = 'b'.repeat(64);
+  const editor = {...emptyDoc('m1', 'page.html', {kind: 'app'}),
+    ...(held === 'saving' ? {saving: {save, next: 0, leaveTo: {kind: 'back' as const}, base}}
+      : {conflict: {save, leaveTo: {kind: 'back' as const}, base, diskSha256: 'd'.repeat(64)}})};
+  const navigation = {...initialState.navigation, openModel: 'm1', editor,
+    app: {modelId: 'm1', path: 'page.html', screen: 'screen', openNonce: 'open', generation: 0,
+      from: {kind: 'chat' as const}}};
+  const before = {...initialState, navigation, pendingHeaderRemovalIds: new Map([['n1', ['m1']]])};
+  const result = apply(before, {kind: 'forget-many', modelIds: ['m1'], nonce: 'n1', state: 'acknowledged',
+    results: [{model_id: 'm1', result: 'forgotten'}]});
+  expect(result.state.navigation.openModel).toBeNull();
+  expect(result.state.navigation.editor).toBeUndefined();
+  expect(result.state.navigation.app).toBeUndefined();
+  expect(result.state.navigation.drafts[draftKey('m1', 'page.html')]).toEqual({
+    kind: 'whole', text: save.text, baseSha256: base, textSha256: save.textSha256,
+  });
+  expect(result.state.navigation.orphanRead).toEqual({modelId: 'm1', path: 'page.html'});
+  expect(result.effects.filter(e => e.kind === 'send-close-app')).toEqual([
+    {kind: 'send-close-app', modelId: 'm1', path: 'page.html', screen: 'screen'},
+  ]);
 });

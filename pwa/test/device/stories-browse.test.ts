@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { LAUNCH_WORDS } from '../../src/views/browse.js';
 
 // Vitest timeouts can leave `deviceStory` awaiting without running its
 // `finally`. This hook stops `tunneld`, `tunel-cp` and any residents on that
@@ -26,7 +27,7 @@ const LAUNCH_CONTROLS = [
   '[data-harness="claude-code"]',
   '[data-harness="codex"]',
   '[data-coordinator]',
-  '[data-launch-help]',
+  '[data-help="Coordinator"]',
   '[data-launch-here]',
   '[data-new-dir]',
   '[data-create-launch]',
@@ -68,8 +69,16 @@ runIf('the launch choices are reachable, finger-sized, and launch directly', asy
     // The loading picker has no launch controls.
     await screen.waitForSelector('[data-launch-here]');
     await screen.page.locator('[data-dir="alpha"] .rowhit').tap();
-    await screen.waitForSelector('[data-occupied-warning]');
+    await screen.page.locator('[data-crumb][aria-current="page"]', { hasText: 'alpha' }).waitFor();
+    expect(await screen.page.locator('[data-occupied-warning]').count(),
+      'the picker draws no warning about an occupied folder').toBe(0);
     await screen.type('[data-resident-name]', 'picker-test');
+    expect(await screen.page.locator('[data-launch-harness-hint]').innerText(),
+      'nothing is said before the tap').toBe('');
+    // force: Playwright treats aria-disabled as not actionable, but a real finger still lands.
+    await screen.page.locator('[data-launch-here]').tap({ force: true });
+    expect(await screen.page.locator('[data-launch-harness-hint]').innerText(),
+      'the tap on Launch asks for a harness').toBe(LAUNCH_WORDS.chooseHarness);
     await screen.page.locator('[data-harness="claude-code"]').tap();
     expect(await screen.page.locator('[data-resident-name-hint]').innerText(),
       'a valid resident name needs no success caption below the already visible value').toBe('');
@@ -89,7 +98,7 @@ runIf('the launch choices are reachable, finger-sized, and launch directly', asy
     expect(await screen.text()).toContain('Launch options');
     expect(await screen.page.locator('[data-harness="claude-code"]').isChecked()).toBe(true);
     expect(await screen.page.locator('[data-harness="codex"]').isDisabled()).toBe(false);
-    expect(await screen.page.locator('[data-launch-help-content]').isHidden()).toBe(true);
+    expect(await screen.page.locator('[data-help-text="Coordinator"]').isHidden()).toBe(true);
     expect(await screen.page.locator('[data-launch-consent]').count()).toBe(0);
 
     for (const colorScheme of ['light', 'dark'] as const) {
@@ -105,10 +114,10 @@ runIf('the launch choices are reachable, finger-sized, and launch directly', asy
       await screen.shot(`launch-choices-${colorScheme}`, { fullPage: false });
     }
 
-    await screen.page.locator('[data-launch-help]').tap();
-    expect(await screen.page.locator('[data-launch-help]').getAttribute('aria-expanded')).toBe('true');
-    expect(await screen.page.locator('[data-launch-help-content]').isVisible()).toBe(true);
-    await screen.page.locator('[data-launch-help]').tap();
+    await screen.page.locator('[data-help="Coordinator"]').tap();
+    expect(await screen.page.locator('[data-help="Coordinator"]').getAttribute('aria-expanded')).toBe('true');
+    expect(await screen.page.locator('[data-help-text="Coordinator"]').isVisible()).toBe(true);
+    await screen.page.locator('[data-help="Coordinator"]').tap();
     expect(await screen.page.locator('[data-launch-here]').isDisabled()).toBe(false);
     for (const colorScheme of ['light', 'dark'] as const) {
       await screen.page.emulateMedia({ colorScheme });
@@ -121,12 +130,20 @@ runIf('the launch choices are reachable, finger-sized, and launch directly', asy
 
     // The reviewed inline choices must lead directly to launch without opening a
     // second chooser.
-    await screen.page.locator('[data-launch-here]').first().tap();
+    // Every disk sample republishes the disk decision under an exclusive lock, and
+    // a launch tapped inside that window is refused. Holding the shared lease from
+    // before the tap until the session is on screen keeps the tap out of it.
+    const release = await stack.holdDiskAdmissionLease();
+    try {
+      await screen.page.locator('[data-launch-here]').first().tap();
 
-    // Wait for the launched session, not just a control state change. Starting the
-    // resident and receiving its acknowledgement can take longer than an in-page
-    // action.
-    await screen.waitForSelector('[data-chat]', 60_000);
+      // Wait for the launched session, not just a control state change. Starting the
+      // resident and receiving its acknowledgement can take longer than an in-page
+      // action.
+      await screen.waitForSelector('[data-chat]', 60_000);
+    } finally {
+      await release();
+    }
     const modelId = await screen.page.locator('[data-session]').first().getAttribute('data-session');
     expect(modelId, 'the launched session carries the id the control plane assigned it').toBeTruthy();
     const registry = JSON.parse(readFileSync(path.join(stack.dir, 'residents.json'), 'utf8')) as Record<string, { name?: string }>;

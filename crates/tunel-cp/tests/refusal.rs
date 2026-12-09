@@ -8,31 +8,15 @@ use proto::payload::ServerPayload as _;
 use std::sync::Arc;
 use tunel_cp::daemon::refusal::RefusalOutcome;
 use tunel_cp::daemon::Cp;
-use tunel_cp::launcher::{LaunchSpec, Liveness, Peer, ResidentLauncher, StopOutcome};
 use tunel_cp::registry::{Registry, ResidentState};
 use tunel_cp::testing::{register_resident_with_session as register_at, CpBuilder};
 
+#[path = "support/gone_launcher.rs"]
+mod gone_launcher;
+use gone_launcher::GoneLauncher;
+
 #[path = "../../proto/tests/common/signed_payloads.rs"]
 mod signed_payloads;
-
-/// The launcher reports all units gone so reconciliation cannot restore a live
-/// state during refusal tests.
-struct GoneLauncher;
-
-impl ResidentLauncher for GoneLauncher {
-    fn launch(&self, _spec: &LaunchSpec) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
-        Ok(StopOutcome::Stopped)
-    }
-    fn liveness(&self, _unit: &str) -> Liveness {
-        Liveness::Gone
-    }
-    fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
 
 /// Read actual frame sequences so tests can verify refusal order in the trace.
 fn trace_frames(link: &tunel_cp::testing::CollectedLink) -> Vec<(String, u64, serde_json::Value)> {

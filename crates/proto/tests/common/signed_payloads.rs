@@ -45,8 +45,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// A minimal payload for `action` that parses as that action.
-///
 /// Panics on a word that is not a signed action, so a caller iterating a list
 /// of its own finds out which word it got wrong.
 pub fn minimal(action: &str) -> serde_json::Value {

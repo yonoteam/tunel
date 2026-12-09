@@ -12,11 +12,10 @@
 // Web Push and the real iOS keyboard are outside this harness. See
 // `README.md`.
 import { test, expect, afterEach } from 'vitest';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, ACTION_TIMEOUT, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 import { testWindow } from '../helpers/test-window.js';
+import { openFiles, seed } from './reader-fixtures.js';
 
 // Vitest timeouts can leave `deviceStory` awaiting without running its
 // `finally`. This hook stops `tunneld`, `tunel-cp` and residents on that path.
@@ -49,27 +48,6 @@ function ledgerText(): string {
     out += `L${String(i).padStart(6, '0')}`.padEnd(LINE_BYTES - 1, ' ') + '\n';
   }
   return out;
-}
-
-/** Seed after launch because `startResident` creates the directory. The
- * explorer reads files on demand, so launch-time capture is unnecessary. */
-function seed(stackDir: string, resident: string, files: Record<string, string>): void {
-  const work = path.join(stackDir, 'work', resident);
-  for (const [rel, body] of Object.entries(files)) {
-    const full = path.join(work, rel);
-    mkdirSync(path.dirname(full), { recursive: true });
-    writeFileSync(full, body);
-  }
-}
-
-
-/** The helper uses locator `.tap()` because the folder button contains only an
- * SVG glyph and `Screen.tap` searches visible text. The locator also checks that
- * the button receives the event, rejecting controls blocked by another element. */
-async function openFiles(screen: Screen): Promise<void> {
-  await screen.waitForSelector('[data-open-files]');
-  await screen.page.locator('[data-open-files]').first().tap();
-  await screen.waitForSelector('[data-files-shell]');
 }
 
 interface ReaderState {
@@ -289,7 +267,6 @@ runIf('the rail is carried by a real pointer and moves through the file', async 
       + `but the window on screen starts at line ${back.firstLine} — byte ${landed}`,
     ).toBeLessThanOrEqual(tolerance);
 
-    // The second row is a whole numbered line of the fixture.
     expect(back.second).not.toBeNull();
     expect(back.second!.text).toBe(`L${String(back.second!.gutter).padStart(6, '0')}`);
 

@@ -50,27 +50,33 @@ fn a_compact_reaches_the_resident_as_its_own_verb_and_not_as_a_message() {
 fn a_compact_for_a_resident_with_no_shim_is_acked_failed_rather_than_left_pending() {
     // Without a shim connection, failure is known immediately and should not wait for
     // `COMPACT_OUTCOME_DEADLINE`.
-    let cp = CpBuilder::new_temp_collecting();
-    let id = cp.register_running("tunel-aaaa");
-    cp.deliver(inbound_compact(&id, "n1")).unwrap();
-    assert!(cp.wait_for_inbound_workers());
-    let ack = cp
-        .last_compact_ack()
-        .expect("an undeliverable compact is acked");
-    assert_eq!(ack.result, CompactResult::Failed);
-    assert_eq!(
-        ack.detail.as_deref(),
-        Some("Session not connected. Try again."),
-        "a failure with nothing useful to say about itself"
-    );
-    cp.expire_pending_compacts(COMPACT_OUTCOME_DEADLINE + std::time::Duration::from_secs(1));
-    assert_eq!(
-        cp.last_compact_ack()
-            .expect("the immediate failure remains the last outcome")
-            .result,
-        CompactResult::Failed,
-        "an undeliverable compact is removed from the pending set"
-    );
+    for closed_socket in [false, true] {
+        let cp = CpBuilder::new_temp_collecting();
+        let id = cp.register_running("tunel-aaaa");
+        if closed_socket {
+            let shim = cp.connect_shim(&id);
+            drop(shim);
+        }
+        cp.deliver(inbound_compact(&id, "n1")).unwrap();
+        assert!(cp.wait_for_inbound_workers());
+        let ack = cp
+            .last_compact_ack()
+            .expect("an undeliverable compact is acked");
+        assert_eq!(ack.result, CompactResult::Failed);
+        assert_eq!(
+            ack.detail.as_deref(),
+            tunel_cp::testing::phone_sentences()["compact_delivery_failure"].as_str(),
+            "a failure with nothing useful to say about itself"
+        );
+        cp.expire_pending_compacts(COMPACT_OUTCOME_DEADLINE + std::time::Duration::from_secs(1));
+        assert_eq!(
+            cp.last_compact_ack()
+                .expect("the immediate failure remains the last outcome")
+                .result,
+            CompactResult::Failed,
+            "an undeliverable compact is removed from the pending set"
+        );
+    }
 }
 
 #[test]
@@ -89,6 +95,70 @@ fn a_shim_that_never_answers_is_acked_unanswered_rather_than_left_silent() {
         .expect("an unanswered compact is acked");
     assert_eq!(ack.result, CompactResult::Unanswered);
     assert_eq!(ack.nonce, "n1");
+}
+
+#[test]
+fn a_compaction_that_outlasts_the_deadline_still_reaches_the_phone_once() {
+    // A compaction can run past the deadline. The phone keeps the button on
+    // Compacting… after `Unanswered`, so the harness's late outcome must still
+    // be acked, and only once.
+    let cp = CpBuilder::new_temp_collecting();
+    let id = cp.register_running("tunel-aaaa");
+    let _shim = cp.connect_shim(&id);
+    cp.deliver(inbound_compact(&id, "n1")).unwrap();
+    assert!(cp.wait_for_inbound_workers());
+    cp.expire_pending_compacts(COMPACT_OUTCOME_DEADLINE + std::time::Duration::from_secs(1));
+    assert_eq!(
+        cp.last_compact_ack().expect("unanswered").result,
+        CompactResult::Unanswered
+    );
+    let late = |busy: bool| ShimToCp::CompactOutcome {
+        model_id: id.clone(),
+        nonce: "n1".into(),
+        ok: !busy,
+        busy,
+        detail: None,
+    };
+    cp.deliver_shim_message(late(false)).unwrap();
+    let ack = cp.last_compact_ack().expect("the late outcome is acked");
+    assert_eq!(
+        (ack.nonce.as_str(), ack.result),
+        ("n1", CompactResult::Compacted)
+    );
+    cp.deliver_shim_message(late(true)).unwrap();
+    assert_eq!(
+        cp.last_compact_ack()
+            .expect("still the late outcome")
+            .result,
+        CompactResult::Compacted,
+        "a second outcome for the same compaction is not acked again"
+    );
+}
+
+#[test]
+fn a_new_compaction_replaces_the_late_one_it_follows() {
+    // At most one late compaction is remembered per resident.
+    let cp = CpBuilder::new_temp_collecting();
+    let id = cp.register_running("tunel-aaaa");
+    let _shim = cp.connect_shim(&id);
+    cp.deliver(inbound_compact(&id, "n1")).unwrap();
+    assert!(cp.wait_for_inbound_workers());
+    cp.expire_pending_compacts(COMPACT_OUTCOME_DEADLINE + std::time::Duration::from_secs(1));
+    cp.deliver(inbound_compact(&id, "n2")).unwrap();
+    assert!(cp.wait_for_inbound_workers());
+    cp.deliver_shim_message(ShimToCp::CompactOutcome {
+        model_id: id.clone(),
+        nonce: "n1".into(),
+        ok: true,
+        busy: false,
+        detail: None,
+    })
+    .unwrap();
+    assert_eq!(
+        cp.last_compact_ack().expect("the unanswered ack").result,
+        CompactResult::Unanswered,
+        "an outcome for the replaced compaction is not acked"
+    );
 }
 
 #[test]

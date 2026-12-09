@@ -97,14 +97,13 @@ export class ConnLifecycle {
     return nonce;
   }
 
-  /** The launch handler ignores answers whose nonce is not pending on this device. */
   noteLaunchAck(frame: Frame): void {
     const parsed = parseAck(frame.body);
     if (!parsed.ok) return;
     const { nonce, result, model_id } = parsed.value;
     if (this.pendingLaunches.take(nonce) === undefined) return;
     // Read optional free-text `reason` only for display, outside the
-    // shared `parseAck` shape. Include it only when it is a string.
+    // shared `parseAck` shape.
     const reason = (frame.body as { reason?: unknown } | undefined)?.reason;
     this.core.emit({
       kind: 'launch', nonce, state: 'acknowledged',
@@ -117,7 +116,13 @@ export class ConnLifecycle {
   /** Sign resume's resident id and optional first prompt because it
    * starts a process with directory write authority. Track pending and
    * unanswered outcomes as for launch, so a missing reply is visible. */
-  sendResume(modelId: string, prompt?: string): string {
+  sendResume(modelId: string, prompt?: string): string | null {
+    // With no link nothing leaves the phone. Say so with a nonce of its own,
+    // so this attempt has its own dismissal, and return null.
+    if (!this.core.transport || !this.core.session) {
+      this.core.emit({ kind: 'resume', modelId, nonce: hex(crypto.getRandomValues(new Uint8Array(8))), state: 'not-sent' });
+      return null;
+    }
     const nonce = hex(crypto.getRandomValues(new Uint8Array(8)));
     const body = signedBody(this.core.keys, {
       action: 'resume', model_id: modelId, prompt, nonce, issued_at: Date.now(),
@@ -135,7 +140,6 @@ export class ConnLifecycle {
     return nonce;
   }
 
-  /** The resume handler ignores answers whose nonce is not pending on this device. */
   noteResumeAck(frame: Frame): void {
     const parsed = parseAck(frame.body);
     if (!parsed.ok) return;
@@ -149,11 +153,18 @@ export class ConnLifecycle {
   }
 
   sendStop(modelId: string): string {
+    const mode: StopMode = 'stop';
+    // As for resume: with no link nothing leaves the phone. The nonce returned
+    // is the local one that names the not-sent line; no timer is armed.
+    if (!this.core.transport || !this.core.session) {
+      const local = hex(crypto.getRandomValues(new Uint8Array(8)));
+      this.core.emit({ kind: 'stop', modelId, nonce: local, mode, state: 'not-sent' });
+      return local;
+    }
     const nonce = hex(crypto.getRandomValues(new Uint8Array(8)));
     // Sign mode so it cannot be escalated or downgraded in transit. The
     // app always requests stop, but the field remains required because
     // the CLI's interrupt mode shares this protocol.
-    const mode: StopMode = 'stop';
     const body = signedBody(this.core.keys, {
       action: 'stop', model_id: modelId, mode, nonce, issued_at: Date.now(),
     });
@@ -177,6 +188,7 @@ export class ConnLifecycle {
    * or capacity refusal, so silence leaves removal unconfirmed and must not
    * spin over a session the operator believes is already gone. */
   sendForget(modelId: string): string {
+    if (!this.core.transport || !this.core.session) return '';
     const nonce = hex(crypto.getRandomValues(new Uint8Array(8)));
     const body = signedBody(this.core.keys, {
       action: 'forget', model_id: modelId, nonce, issued_at: Date.now(),
@@ -192,13 +204,13 @@ export class ConnLifecycle {
     return nonce;
   }
 
-  /** Deduplicate ids in first-seen order and batch at `MAX_IDS_PER_REQUEST`.
-   * Send the next batch only after the previous answer. Callers order
+  /** Send the next batch only after the previous answer. Callers order
    * children deepest first so parent removal follows children across
    * batch boundaries. Expose one logical pending event under the first
    * nonce, then aggregate results or report one unanswered outcome and
    * stop sending that operation's remaining batches. */
   sendForgetMany(modelIds: readonly string[]): string {
+    if (!this.core.transport || !this.core.session) return '';
     const ids = [...new Set(modelIds)];
     if (ids.length === 0) return '';
     const batches: string[][] = [];
@@ -284,7 +296,6 @@ export class ConnLifecycle {
     return false;
   }
 
-  /** The removal handler ignores answers whose nonce is not pending on this device. */
   noteForgetAck(frame: Frame): void {
     const parsed = parseAck(frame.body);
     if (!parsed.ok) return;
@@ -297,9 +308,7 @@ export class ConnLifecycle {
     });
   }
 
-  /** Correlate before publishing the raw frame to app state. Ignore
-   * foreign and duplicate result ids, accepting only the first result
-   * for each id in the requested batch. */
+  /** Correlate before publishing the raw frame to app state. */
   noteForgetManyAck(frame: Frame): void {
     const parsed = parseForgetManyAck(frame.body);
     if (!parsed.ok) return;
@@ -469,8 +478,6 @@ export class ConnLifecycle {
     return true;
   }
 
-  /** The expiry handler matches the wire batch nonce, but settles the logical
-   * removal under its operation nonce before starting the next queued removal. */
   expireForgetMany(nonce: string): boolean {
     const entry = this.pendingForgetMany.get(nonce);
     if (!entry) return false;

@@ -20,7 +20,7 @@ const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
 
 /** The parser requires display and control fields. A missing name would draw an
  * empty line. Guessing `revocable` could either offer an unusable slider or
- * hide a working one. Skip invalid rows but keep the remaining listing.
+ * hide a working one.
  * An invalid body leaves the previous listing intact.
  *
  * The server sends `note`, including null. Also accept absence for older
@@ -76,22 +76,36 @@ export function parseRevokeAck(
   };
 }
 
-/** Translate known server refusal reasons into next steps. Keep root
- * helper reasons as raw words via the fallback, because they describe
- * WireGuard failures separately from server identity failures. The fallback
- * also keeps newer-server reasons visible without inventing explanations. */
+/** Translate each refusal word the root helper or the control plane can
+ * send into what happened and what to do. A word this build does not know,
+ * or no word at all, gets the generic sentence; an unknown non-empty word is
+ * returned beside it so the view can keep it behind the disclosure. */
+const NOT_FROM_HERE = 'Can’t remove this device from here. Do it on the computer.';
 const REFUSAL_SENTENCES: Record<string, string> = {
-  self: 'A phone cannot revoke itself.',
-  'unknown-device': 'Phone not found — it may already be gone.',
-  registry: 'Can’t revoke this phone from here. Do it at the desk.',
-  'peer-shared': 'This phone shares a tunnel address with another, so revoking it would cut off both. Do it at the desk.',
-  'helper-unavailable': 'Revoking isn’t available here. Nothing was taken away.',
-  'identity-not-removed': 'Off the tunnel, but still paired. Finish this at the desk.',
+  self: 'A device cannot remove itself.',
+  'unknown-device': 'Device not found. It may already be gone.',
+  registry: NOT_FROM_HERE,
+  'peer-shared': 'This device shares an address with another. Remove it on the computer.',
+  'helper-unavailable': 'Removing isn’t available here. Nothing changed.',
+  'identity-not-removed': 'Removed from the network, but still paired. Finish on the computer.',
+  'bad-signature': NOT_FROM_HERE,
+  'not-this-device': NOT_FROM_HERE,
+  'unknown-address': NOT_FROM_HERE,
+  'server-address': NOT_FROM_HERE,
+  'peer-enrolled-after-record': NOT_FROM_HERE,
+  'wg-failed': 'Couldn’t remove this device. Nothing changed.',
+  'conf-failed': 'Couldn’t finish removing this device. Finish on the computer.',
 };
+const GENERIC_REFUSAL = 'Couldn’t remove this device.';
+
+export function revokeRefusal(reason: string | null): { sentence: string; word?: string } {
+  if (reason === null || reason === '') return { sentence: GENERIC_REFUSAL };
+  const known = Object.hasOwn(REFUSAL_SENTENCES, reason) ? REFUSAL_SENTENCES[reason] : undefined;
+  return known === undefined ? { sentence: GENERIC_REFUSAL, word: reason } : { sentence: known };
+}
 
 export function revokeRefusalSentence(reason: string | null): string {
-  if (reason === null || reason === '') return 'Revoke refused.';
-  return REFUSAL_SENTENCES[reason] ?? `Revoke refused (${reason}).`;
+  return revokeRefusal(reason).sentence;
 }
 
 export interface DevicesState {
@@ -103,6 +117,8 @@ export interface DevicesState {
    * row id so a stale acknowledgement cannot settle another revoke. */
   readonly pendingNonce: string | null;
   readonly lastError: string | null;
+  /** The unknown refusal word behind `lastError`, set and cleared with it. */
+  readonly lastErrorWord: string | null;
   /** Key error dismissal by request nonce so the next revoke’s
    * answer is still visible. */
   readonly lastErrorKey: string | null;
@@ -116,7 +132,7 @@ export interface DevicesState {
 }
 
 export const initialDevices: DevicesState = {
-  rows: [], pending: null, pendingNonce: null, lastError: null, lastErrorKey: null,
+  rows: [], pending: null, pendingNonce: null, lastError: null, lastErrorWord: null, lastErrorKey: null,
   renameError: null, renameRefusals: 0, owed: false,
 };
 
@@ -127,10 +143,9 @@ export function devicesAskSent(s: DevicesState, sent: boolean): DevicesState {
 /** Local validation and server refusals use the same rename sentences. */
 export const RENAME_SENTENCE = {
   blank: 'Enter a name.',
-  too_long: 'Use at most 32 characters.',
+  too_long: 'That name is too long.',
 } as const;
 
-/** The transition clears the previous name’s refusal when a new rename starts. */
 export function renameAsked(s: DevicesState): Transition<DevicesState> {
   return { state: { ...s, renameError: null }, effects: [] };
 }
@@ -151,7 +166,7 @@ export function devicesListed(s: DevicesState, rows: readonly DeviceRow[]): Tran
 }
 
 export function revokeAsked(s: DevicesState, deviceId: string, nonce: string): Transition<DevicesState> {
-  return { state: { ...s, pending: deviceId, pendingNonce: nonce, lastError: null, lastErrorKey: null }, effects: [] };
+  return { state: { ...s, pending: deviceId, pendingNonce: nonce, lastError: null, lastErrorWord: null, lastErrorKey: null }, effects: [] };
 }
 
 /** Check the model’s pending nonce as well as the connection’s
@@ -161,12 +176,14 @@ export function revokeAcked(
   s: DevicesState, ack: { nonce: string; ok: boolean; reason: string | null },
 ): Transition<DevicesState> {
   if (s.pendingNonce !== ack.nonce) return { state: s, effects: [] };
+  const refusal = ack.ok ? null : revokeRefusal(ack.reason);
   return {
     state: {
       ...s,
       pending: null,
       pendingNonce: null,
-      lastError: ack.ok ? null : revokeRefusalSentence(ack.reason),
+      lastError: refusal === null ? null : refusal.sentence,
+      lastErrorWord: refusal?.word ?? null,
       lastErrorKey: ack.ok ? null : ack.nonce,
     },
     effects: [],
@@ -183,7 +200,8 @@ export function revokeUnanswered(s: DevicesState, nonce: string): Transition<Dev
       ...s,
       pending: null,
       pendingNonce: null,
-      lastError: 'No answer. Open Settings again to see whether the phone is gone.',
+      lastError: 'No answer. Open Settings again to see whether the device is gone.',
+      lastErrorWord: null,
       lastErrorKey: nonce,
     },
     effects: [],

@@ -9,7 +9,7 @@ import { test, expect } from 'vitest';
 import { apply, initialState, type AppEvent } from '../../src/model/app-model.js';
 import { deployKeyRestored } from '../../src/model/deploy.js';
 import type { AppState } from '../../src/model/types.js';
-import { foldChecked, orderings } from '../helpers/orderings.js';
+import { everyOrdering, orderings } from '../helpers/orderings.js';
 
 const OLD_KEY = { public_hex: 'aa'.repeat(32), fingerprint: 'FP-OLD', sent: false };
 const NEW_PUB = 'bb'.repeat(32);
@@ -36,22 +36,8 @@ const NUMBERS: readonly EventNo[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 const ATTEMPT_STEPS: readonly EventNo[] = [1, 2, 4, 5, 8, 9];
 const SEQUENCES = orderings(NUMBERS, 4);
 
-/** The helper counts checked steps so an unmet event guard cannot pass without assertions. */
-function everyOrdering(
-  across: readonly EventNo[],
-  check: (before: AppState, after: AppState, where: string, event: AppEvent, effects: readonly unknown[]) => void,
-): number {
-  let checked = 0;
-  for (const sequence of SEQUENCES) {
-    foldChecked(START, sequence.map((n) => EVENTS[n].event), (before, event, after, effects, step) => {
-      if (!across.includes(sequence[step]!)) return;
-      checked += 1;
-      const where = `after [${sequence.slice(0, step + 1).map((n) => EVENTS[n].label).join(', ')}]`;
-      check(before, after, where, event, effects);
-    });
-  }
-  return checked;
-}
+const eventOf = (n: EventNo): AppEvent => EVENTS[n].event;
+const labelOf = (n: EventNo): string => EVENTS[n].label;
 
 test('the start is attempt 1 in flight, and the sequences are every ordering of four distinct events', () => {
   expect(START.deploy.enrollAttempt).toBe(1);
@@ -64,7 +50,7 @@ test('E1: a step for an attempt that is not the current one leaves the ceremony 
   let guarded = 0;
   // Require coverage of attempt 1 expiring while attempt 2 awaits its echo.
   let leftoverWhileWaiting = 0;
-  everyOrdering(ATTEMPT_STEPS, (before, after, where, event, effects) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, ATTEMPT_STEPS, (before, after, effects, where, event) => {
     const attempt = (event as { attempt: number }).attempt;
     if (attempt === before.deploy.enrollAttempt) return;
     guarded += 1;
@@ -79,7 +65,7 @@ test('E1: a step for an attempt that is not the current one leaves the ceremony 
 test('E2: once an attempt has ended, a later step for it, its deadline included, changes nothing', () => {
   let afterEnd = 0;
   let expiriesAfterEnd = 0;
-  everyOrdering(ATTEMPT_STEPS, (before, after, where, event, effects) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, ATTEMPT_STEPS, (before, after, effects, where, event) => {
     if (before.deploy.enrollBusy) return;
     afterEnd += 1;
     if (event.kind === 'enroll-expired') expiriesAfterEnd += 1;
@@ -93,7 +79,7 @@ test('E2: once an attempt has ended, a later step for it, its deadline included,
 test('E3: a resend while an attempt is in flight changes nothing and sends nothing', () => {
   let busy = 0;
   let started = 0;
-  everyOrdering([3], (before, after, where, _event, effects) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, [3], (before, after, effects, where) => {
     if (!before.deploy.enrollBusy) {
       if (after.deploy.enrollAttempt === before.deploy.enrollAttempt + 1) started += 1;
       return;

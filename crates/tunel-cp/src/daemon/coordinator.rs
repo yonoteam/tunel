@@ -70,7 +70,12 @@ pub(super) fn handle_request(
             true
         }
         McpRequest::ListResidents => {
-            let response = list_residents(cp, caller_id, epoch);
+            let response = list_residents(cp, caller_id, epoch, None);
+            send_response(cp, caller_id, epoch, request_id, response);
+            true
+        }
+        McpRequest::ListResidentsAfter { after } => {
+            let response = list_residents(cp, caller_id, epoch, Some(&after));
             send_response(cp, caller_id, epoch, request_id, response);
             true
         }
@@ -276,6 +281,7 @@ fn route_and_wait(
                 {
                     anyhow::bail!("injected pre-dispatch failure");
                 }
+                mark_dispatch_started(cp, &record.message_id)?;
                 let message = cp_to_resident_message(&record);
                 match recipient_lease.send_authorized_with_hook(
                     &message,
@@ -422,6 +428,7 @@ fn route_and_wait(
                 {
                     anyhow::bail!("injected pre-dispatch failure");
                 }
+                mark_dispatch_started(cp, &record.message_id)?;
                 let message = cp_to_resident_message(&record);
                 match recipient_lease.send_authorized_with_hook(
                     &message,
@@ -540,32 +547,97 @@ fn route_and_wait(
     }
 }
 
-fn list_residents(cp: &super::Cp, caller_id: &str, epoch: Option<u64>) -> McpResponse {
+/// The residents a coordinator may address, in resident-id order: the whole
+/// list when it fits one answer, and otherwise one page of it.
+///
+/// The whole list carries no `next`, so its response is exactly the shape a
+/// shim built before pages existed reads. That shim rejects an unknown `next`,
+/// so a page is sent only when the list is beyond the byte bound, where the
+/// same list could not reach that shim at all.
+///
+/// The id is the registry's key and never changes for a record, so the order
+/// is fixed. The cursor is the last id a page carried, and the next page
+/// starts at the first id after it, whether or not that record still exists:
+/// a removed or added resident never makes a walk skip or repeat a resident
+/// that was there throughout. The cursor grants nothing, because every tool
+/// addresses a resident by name and takes the caller's identity from its
+/// connection. An id holds only ASCII letters, digits, `_`, `.` and `-`, so it
+/// passes through a tool argument unchanged.
+fn list_residents(
+    cp: &super::Cp,
+    caller_id: &str,
+    epoch: Option<u64>,
+    after: Option<&str>,
+) -> McpResponse {
     if let Err(error) = authenticated_coordinator(cp, caller_id, epoch) {
         return refused(error.to_string());
     }
-    let residents = cp.registry.with(|registry| {
-        Ok(registry
+    if after.is_some_and(|after| !valid_resident_cursor(after)) {
+        return refused(
+            "the after cursor is not one list_residents returned; list again without after",
+        );
+    }
+    let page = cp.registry.with(|registry| {
+        let mut rows: Vec<(String, ResidentSummary)> = registry
             .list()
             .into_iter()
-            .map(|record| ResidentSummary {
-                name: record.name.clone(),
-                harness: record.harness,
-                workspace_label: record
-                    .dir
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("workspace"))
-                    .to_string_lossy()
-                    .into_owned(),
-                lifecycle: record.state.as_wire().into(),
-                spawned: record.parent_id.is_some(),
-            })
-            .collect())
+            .filter(|record| after.is_none_or(|after| record.model_id.as_str() > after))
+            .map(|record| (record.model_id.clone(), resident_summary(record)))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(resident_page(rows))
     });
-    match residents {
-        Ok(residents) => McpResponse::Residents { residents },
+    match page {
+        Ok((residents, next)) => McpResponse::Residents { residents, next },
         Err(error) => refused(error.to_string()),
     }
+}
+
+fn resident_summary(record: &ResidentRecord) -> ResidentSummary {
+    ResidentSummary {
+        name: record.name.clone(),
+        harness: record.harness,
+        workspace_label: record
+            .dir
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("workspace"))
+            .to_string_lossy()
+            .into_owned(),
+        lifecycle: record.state.as_wire().into(),
+        spawned: record.parent_id.is_some(),
+    }
+}
+
+/// Returns every row in `rows`, already in id order, with no cursor when they
+/// all fit the byte bound. Otherwise takes rows from the front while the page
+/// and its cursor fit. The first row is always taken so that a walk makes
+/// progress; names and workspace labels are bounded, so one row is far below
+/// the bound.
+fn resident_page(rows: Vec<(String, ResidentSummary)>) -> (Vec<ResidentSummary>, Option<String>) {
+    let fits = |page: &[ResidentSummary], next: Option<&str>| {
+        let text = crate::mcp::resident_page_text(page, next);
+        serde_json::to_string(&text).map_or(usize::MAX, |encoded| encoded.len())
+            <= crate::adapter::MAX_RESIDENT_PAGE_BYTES
+    };
+    let (ids, all): (Vec<String>, Vec<ResidentSummary>) = rows.into_iter().unzip();
+    if fits(&all, None) {
+        return (all, None);
+    }
+    let mut taken = 1;
+    while taken < all.len() && fits(&all[..=taken], Some(&ids[taken])) {
+        taken += 1;
+    }
+    let mut page = all;
+    page.truncate(taken);
+    (page, Some(ids[taken - 1].clone()))
+}
+
+/// A cursor is a resident id, so anything an id cannot be is refused.
+fn valid_resident_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
 fn authenticated_coordinator(
@@ -760,6 +832,24 @@ fn transition(
     Ok(result)
 }
 
+/// Records durably that the text may be about to reach the recipient, just
+/// before the first socket write and outside the shim writer, which ranks
+/// after admission. Until this succeeds a crash leaves an entry recovery can
+/// settle `refused`; after it, a crash leaves `unknown`. A failure here sends
+/// nothing, and a second call for the same entry fails, so the marker also
+/// refuses a second dispatch.
+fn mark_dispatch_started(cp: &super::Cp, message_id: &str) -> anyhow::Result<()> {
+    let messaging = cp
+        .daemon()
+        .map_err(|not| not.saying("message journal unavailable"))?
+        .messaging();
+    let admission = messaging.admit();
+    messaging
+        .lock_journal()
+        .expect("message journal")
+        .mark_dispatch_started(&admission, message_id)
+}
+
 fn settle_before_dispatch_failure(
     cp: &super::Cp,
     record: &MessageRecord,
@@ -818,8 +908,7 @@ fn project_message(cp: &super::Cp, record: &MessageRecord) -> anyhow::Result<()>
     project_message_gated(cp, &projection, record)
 }
 
-/// The caller already holds the message projection gate, as the
-/// `projection_gate` argument requires. A separate function lets retirement
+/// A separate function lets retirement
 /// serialize projection repair and trace unlink without recursively taking
 /// the same mutex.
 fn project_message_gated(
@@ -878,9 +967,8 @@ fn project_message_gated(
     Ok(())
 }
 
-/// Completes every missing stage for exchanges involving `retired_id`. The
-/// caller holds the message projection gate, as the `projection` argument
-/// requires. The journal's retirement tombstone excludes the retired side, so
+/// Completes every missing stage for exchanges involving `retired_id`.
+/// The journal's retirement tombstone excludes the retired side, so
 /// only the surviving participant's work is projected and receipted.
 pub(super) fn project_retired_survivors_gated(
     cp: &super::Cp,
@@ -1022,10 +1110,8 @@ pub(super) fn accept_outcome(
     // that transition keeps a valid fast result from being dropped as an
     // illegal Pending -> HarnessAccepted jump. This does not wait on the
     // harness, it runs only after the harness has produced its result.
-    // Only the local gate is taken. It serialises with this daemon's stops,
-    // not with a one-shot command in another process.
     let gate = cp.lifecycle.gate(model_id);
-    let _guard = gate.lock();
+    let _guard: super::LocalClaim<'_> = gate.lock();
     let epoch = epoch.ok_or_else(|| anyhow::anyhow!("message outcome has no shim epoch"))?;
     if cp.shims.registered_at(model_id, epoch).is_none() {
         anyhow::bail!("message outcome came from a stale shim epoch");
@@ -1240,6 +1326,7 @@ mod tests {
         });
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         std::thread::sleep(Duration::from_millis(30));
+        mark_dispatch_started(&cp, &message.message_id).unwrap();
         transition(&cp, &message.message_id, MessageOutcome::TransportAccepted).unwrap();
         drop(guard);
 

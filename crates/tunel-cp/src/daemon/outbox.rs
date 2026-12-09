@@ -71,7 +71,7 @@ impl Outbox {
         }
     }
 
-    /// Appends the frame to the store, then queues it for delivery. The queue
+    /// The queue
     /// lock is held across sequence assignment and the enqueue, so live frames
     /// reach the link in sequence order.
     pub(crate) fn publish(&self, store: &TraceStore, f: Frame) -> anyhow::Result<()> {
@@ -124,7 +124,7 @@ impl Outbox {
         Ok(())
     }
 
-    /// Appends a record to the store and queues nothing. It is the same append
+    /// It is the same append
     /// as `publish`, under the same lock and sequence assignment, without the
     /// enqueue. It returns the stamped frame, so the caller learns the
     /// record's sequence without reading the channel back.
@@ -281,12 +281,9 @@ impl Outbox {
             let recoverable = if stop_ack {
                 queue.iter().position(|m| matches!(m, CpToTun::Direct { frame, .. } if frame.kind == proto::dictation::DICTATION_PARTIAL))
             } else { None }.or_else(|| queue.iter().position(|m| !Self::must_keep(m)));
-            // A new droppable message must not evict a must-keep one.
             if recoverable.is_none() && !Self::must_keep(&msg) {
                 return false;
             }
-            // Index 0, the oldest message, is evicted only when no droppable
-            // message is left.
             let victim = recoverable.unwrap_or(0);
             queue.remove(victim);
             let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
@@ -366,7 +363,7 @@ impl Outbox {
         self.ready.notify_all();
     }
 
-    /// The number of messages waiting in the outbox. It is test-only, because
+    /// It is test-only, because
     /// production code uses the outbox through `publish` and `queue` and
     /// never reads its length.
     #[cfg(feature = "testing")]
@@ -405,8 +402,7 @@ mod tests {
         }
     }
 
-    /// Takes everything the outbox holds for the link and returns each
-    /// frame's sequence. Asserting on the sequences rather than a count makes
+    /// Asserting on the sequences rather than a count makes
     /// "not delivered" identify *which* record was not delivered. A test that
     /// only counted messages would pass against an outbox that delivered the
     /// imported record and dropped a live one.
@@ -465,7 +461,7 @@ mod tests {
         );
         assert_eq!(text_of(&held[0]), "imported");
 
-        // The channel reads back in order, including the silent record. This
+        // This
         // is what the phone receives when the operator expands the gap
         // marker.
         let whole: Vec<String> = store
@@ -480,7 +476,7 @@ mod tests {
             delivered_seqs(&outbox),
             vec![1, 3],
             "the imported record was pushed to the link; the phone would see \
-             a conversation it did not ask for instead of a gap marker"
+             a conversation it did not ask for instead of older history"
         );
         assert_eq!(
             outbox.delivered_target(),
@@ -494,7 +490,7 @@ mod tests {
     /// appended record is read back later by a history page, which splits it
     /// then. If the silent path stored a record for which `split_record` and
     /// `joined_body` are no longer inverses, the damage would appear only when
-    /// the operator taps the gap marker.
+    /// the operator scrolls up to it.
     #[test]
     fn a_silently_appended_oversize_record_still_splits_and_rejoins_at_one_sequence() {
         let dir = tempfile::tempdir().unwrap();
@@ -607,6 +603,7 @@ mod tests {
             name: "Notes".into(),
             port: 8601,
             started: true,
+            manifest: Some(true),
         }));
         assert!(!Outbox::must_keep(&CpToTun::AppRefused {
             device_id: "phone".into(),

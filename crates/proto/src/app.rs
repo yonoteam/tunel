@@ -10,15 +10,13 @@ use std::ops::RangeInclusive;
 /// a security boundary.
 pub const APP_PORTS: RangeInclusive<u16> = 8600..=8799;
 
-/// Offset from the public port to the app's loopback listener. Both compiled
-/// ranges are below the kernel's ephemeral range.
+/// Both compiled ranges are below the kernel's ephemeral range.
 pub const APP_LOOPBACK_OFFSET: u16 = 10000;
 
 /// Debug builds accept `"<lo>-<hi>"` to let tests isolate their port range.
 /// Release builds never read this override.
 pub const TEST_ONLY_APP_PORTS_ENV: &str = "TUNEL_TEST_APP_PORTS";
 
-/// Debug builds may override [`APP_PORTS`] through [`TEST_ONLY_APP_PORTS_ENV`].
 /// Ignore invalid overrides so they cannot widen the range.
 pub fn app_ports() -> RangeInclusive<u16> {
     if cfg!(debug_assertions) {
@@ -45,8 +43,6 @@ pub fn loopback_port(public: u16) -> u16 {
     public + APP_LOOPBACK_OFFSET
 }
 
-/// The app origin uses the tunnel's HTTPS host with the app's public port.
-/// The result is `None` for a non-HTTPS origin or a missing host.
 pub fn app_origin(tunel_origin: &str, public: u16) -> Option<String> {
     let rest = tunel_origin.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?;

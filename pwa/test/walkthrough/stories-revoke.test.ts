@@ -131,15 +131,12 @@ runIf('a phone revokes another phone, and what goes is the peer, the identity an
     ).includes('unknown device key; refusing resume'), 15000);
     await linkLost(b);
 
-    // Revocation must add no sentence, stop-retrying control or other element beyond the
-    // ordinary outage screen.
     const afterRevoke = elementSignatures(b);
     const gained = [...afterRevoke].filter((sig) => !ordinaryOutage.has(sig));
     expect(gained, 'the revoked phone gained something an ordinary outage does not show').toEqual([]);
     // Compare elements rather than forbidden words: displayed working-directory names
     // such as `revoke-full` can match a word search without being a revocation message.
 
-    // Revoking another phone must preserve this phone's connection.
     expect(a.$('[data-link-lost]')).toBeNull();
     expect(a.all('[data-device]').length).toBe(1);
   }, revocable);
@@ -184,7 +181,6 @@ runIf('a record with no tunnel address shows no slider and no desk note', async 
     expect(row.textContent).not.toContain('tunneld revoke');
     expect(row.querySelector('[data-enrolled]')?.textContent).toContain(oldId.slice(0, 16));
     expect(row.querySelector('[data-last-connected]')?.textContent).toBe('Last connection unknown');
-    // An unavailable action must send no helper request.
     expect(stack.helperRequests()).toEqual([]);
   }, {
     ...revocable,

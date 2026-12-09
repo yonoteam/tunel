@@ -1,19 +1,20 @@
-import { backLabel, el, dismissible, wordSwitch } from './parts.js';
+import { backLabel, el, dismissible, message, wordSwitch, unfold, withToneIcon } from './parts.js';
 import {
-  APP_MANIFEST, clearReader, renderReaderInto, tooLargeLine, type FileSpanView, type ReaderHandlers,
+  clearReader, renderReaderInto, tooLargeLine, type FileSpanView, type ReaderHandlers,
 } from './files.js';
 import {
   clearEditor, editorIn, renderEditorBody, syncRightSlot,
   type EditorScreenHandlers, type EditorScreenView,
 } from './editor-screen.js';
-import { APP_REFUSAL_SENTENCE, commandWord, refusalReason } from '../model/refusals.js';
+import { appRefusal } from '../model/refusals.js';
 import type { AppScreenState, AppSourceState } from '../model/types.js';
+import { APP_MANIFEST, originLabel } from '../model/file-view.js';
 import type { Handlers } from './types.js';
 
 /** The App switch reports through `onEditorSwitch`: on shows the app, off
  *  shows its file in the editor. */
 export type AppFrameHandlers =
-  Required<Pick<Handlers, 'onCloseApp'>> & ReaderHandlers & EditorScreenHandlers;
+  Required<Pick<Handlers, 'onFileBack'>> & ReaderHandlers & EditorScreenHandlers;
 
 /** The app port range equals `proto::app::APP_PORTS` in
  *  `crates/proto/src/app.rs`. A test compares the two ranges. */
@@ -29,8 +30,8 @@ export const APP_SANDBOX =
 /** Show the App switch only for files that can open as apps. */
 const APP_SWITCH = 'App';
 
-const NOT_FRAMABLE = "This app's address is not one tunel opens.";
-const UNANSWERED = 'The app did not answer. Try again.';
+const NOT_FRAMABLE = 'This app can’t be shown here.';
+const UNANSWERED = 'No answer. Try again.';
 
 /** The origin check rejects tunel's own origin: `allow-same-origin` would expose the device keys.
  *  Require an origin without a path or query so an answer cannot select an
@@ -74,30 +75,23 @@ let sourceErrorAttempts = 0;
 /** The line key identifies an appearance for dismissal and DOM reuse. */
 type BodyState =
   | { readonly kind: 'frame'; readonly origin: string }
-  | { readonly kind: 'line'; readonly state: string; readonly key: string; readonly text: string; readonly halt: boolean }
+  | { readonly kind: 'line'; readonly state: string; readonly key: string; readonly text: string; readonly unfold?: { lead: string; detail: string }; readonly halt: boolean }
   | { readonly kind: 'nothing' };
 
 function bodyState(view: AppScreenState, here: string): BodyState {
   const label = view.name ?? appLabel(view.path);
   if (view.refused !== undefined) {
     if (view.refused.reason === 'superseded') return { kind: 'nothing' };
-    const template = APP_REFUSAL_SENTENCE[view.refused.reason];
-    const detail = view.refused.detail ?? '';
-    // The `start-failed` template has no placeholder. Append its detail instead.
-    const sentence = template.includes('{detail}')
-      ? template.replace('{detail}', detail)
-      : detail === '' ? template : `${template} ${detail}`;
+    const refusal = appRefusal(view.refused.reason, view.refused.detail);
     return {
-      kind: 'line', state: 'refused', halt: true, text: sentence,
+      kind: 'line', state: 'refused', halt: true, text: refusal.line, unfold: refusal.unfold,
       key: `app-refused:${view.screen}:${view.openNonce}:${view.refused.reason}`,
     };
   }
   if (view.boundary !== undefined) {
-    // Refusal sentences are written to follow "the command was refused because…".
-    const why = refusalReason(view.boundary) ?? 'it could not be read at all';
     return {
       kind: 'line', state: 'boundary', halt: true,
-      text: `${commandWord('open_app') ?? 'Open app'} was refused because ${why}.`,
+      text: 'Couldn’t open the app. Try again.',
       key: `app-boundary:${view.screen}:${view.openNonce}:${view.boundary}`,
     };
   }
@@ -150,7 +144,6 @@ export function renderAppFrame(
     const nav = el('div', { className: 'filesnav' });
     nav.setAttribute('data-app-bar', '');
     const back = el('button', { className: 'back-btn' });
-    back.replaceChildren(backLabel('Back'));
     back.setAttribute('type', 'button');
     back.setAttribute('data-app-back', '');
     nav.appendChild(back);
@@ -178,7 +171,9 @@ export function renderAppFrame(
     sourceShown ? leaf(view.path) : view.name ?? appLabel(view.path);
   // Assignment replaces the handler on redraw. Back stops the app and returns
   // to its opener from both the app and source views.
-  (bar.querySelector('[data-app-back]') as HTMLElement).onclick = () => h.onCloseApp();
+  const back = bar.querySelector('[data-app-back]') as HTMLElement;
+  back.replaceChildren(backLabel(originLabel(view.from)));
+  back.onclick = () => h.onFileBack();
   // The checked state follows the model, never the tap. While the source
   // has changes, Undo takes the switch's place.
   const slot = bar.querySelector('.source-slot') as HTMLElement;
@@ -232,10 +227,13 @@ function drawBody(body: HTMLElement, view: AppScreenState, here: string): void {
   body.replaceChildren();
   body.setAttribute('data-app-drawn', want.key);
   const line = el('div', { className: `statusbanner app-status ${want.halt ? 'is-halt' : 'is-pending'}` });
+  withToneIcon(line);
   line.setAttribute('data-app-status', '');
   line.setAttribute('data-app-state', want.state);
   line.setAttribute('role', 'status');
-  const words = el('span', { className: 's-main' }, want.text);
+  const words = el('div', { className: 's-main' });
+  if (want.unfold) words.appendChild(unfold({ key: want.key, message: want.text, ...want.unfold }));
+  else words.textContent = want.text;
   line.appendChild(words);
   if (!want.halt) {
     body.appendChild(line);
@@ -317,15 +315,10 @@ function drawSource(
     if (hint.getAttribute('data-drawn') !== key) {
       hint.replaceChildren();
       hint.setAttribute('data-drawn', key);
-      const line = el('div', { className: 'hint is-halt' });
-      line.setAttribute('data-app-source-error', '');
-      line.setAttribute('role', 'status');
-      line.style.display = 'flex';
-      line.style.alignItems = 'flex-start';
-      const words = el('span', {}, reader.error);
-      words.style.flex = '1';
-      line.appendChild(words);
-      if (dismissible(line, key)) hint.appendChild(line);
+      // The explorer's read error, for the same read failing over an app.
+      const line = message('halt', reader.error, 'data-app-source-error');
+      const kept = dismissible(line, key);
+      if (kept) hint.appendChild(kept);
     }
   }
   const notice = pane.querySelector('.notice-slot') as HTMLElement;

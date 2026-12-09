@@ -96,17 +96,17 @@ runIf('Settings: the "?" beside each Conversation switch opens its line', async 
     await screen.page.locator('[data-open-settings]').first().tap();
     await screen.waitForSelector('[data-settings-group="conversation"]');
     const lines: Record<string, string> = {
-      formatMessages: "Shows tables, lists and headings in the model's messages.",
-      thinkingAnimation: 'Turning gears above the message box while the model thinks.',
+      formatMessages: "Shows tables, lists and headings in the model’s messages.",
+      thinkingAnimation: 'Shows turning gears above the message box while the model thinks.',
     };
     // Close each help line after measuring at 320px so the 390px check starts closed.
     // Leave the lines open at 390px for the screenshot.
     for (const width of [320, 390]) {
       await screen.resize(width, 844);
       for (const [key, words] of Object.entries(lines)) {
-        const line = screen.page.locator(`[data-display-help-line="${key}"]`);
+        const line = screen.page.locator(`[data-setting-row="${key}"] [data-help-text]`);
         expect(await line.isVisible(), `${key} at ${width}: closed to start`).toBe(false);
-        const q = screen.page.locator(`[data-display-help="${key}"]`);
+        const q = screen.page.locator(`[data-setting-row="${key}"] [data-help]`);
         expect((await q.boundingBox())!.height, `${key} at ${width}: the ? is a 44px target`).toBeGreaterThanOrEqual(44);
         await q.tap();
         expect(await line.isVisible(), `${key} at ${width}: the tap opens its line`).toBe(true);

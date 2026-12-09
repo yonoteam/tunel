@@ -197,6 +197,391 @@ async fn a_card_reaches_a_subscribed_device_on_the_update_channel() {
     served.handle.abort();
 }
 
+fn deploy_command(kind: &str, body: serde_json::Value) -> ClientMsg {
+    ClientMsg::SendFrame {
+        frame: proto::frame::Frame {
+            v: proto::frame::PROTO_V,
+            channel: UPDATE.into(),
+            model_id: None,
+            seq: 0,
+            ts: proto::frame::now_ms(),
+            kind: kind.into(),
+            content_type: "application/json".into(),
+            body: Some(body),
+            blob_ref: None,
+            part: None,
+            parts: None,
+        },
+    }
+}
+
+async fn subscribe_deploy(client: &mut client_core::Client) {
+    client
+        .send(&ClientMsg::Subscribe {
+            channel: UPDATE.into(),
+            after_seq: 0,
+            tail: 0,
+        })
+        .await
+        .unwrap();
+}
+
+async fn expect_deploy_kind(client: &mut client_core::Client, kind: &str) -> serde_json::Value {
+    let ServerMsg::Frame { frame } = recv_frame(client).await else {
+        panic!("expected a deploy frame");
+    };
+    assert_eq!(frame.channel, UPDATE);
+    assert_eq!(frame.kind, kind);
+    frame.body.unwrap()
+}
+
+#[tokio::test]
+async fn a_second_device_declines_twice_then_reload_and_tunnel_restart_cannot_restore_the_stage() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let card_socket = dir.path().join("card.sock");
+    let listener = bind_card_socket(&card_socket);
+    let stage = UnixListener::bind(dir.path().join("stage.sock")).unwrap();
+    let cfg = test_config(dir.path(), Some(card_socket));
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let url = format!("ws://{}/ws", served.addr);
+    let (_read, mut write) = accept_updater(&listener).await;
+    write_updater_line(&mut write, &UpdaterToTun::Card(card("req-1"))).await;
+    wait_for_update_frames(&served.app, 1).await;
+    let (_keys, mut first) = pair_device(&cfg, "first", &url).await;
+    let (keys, mut second) = pair_device(&cfg, "second", &url).await;
+    for client in [&mut first, &mut second] {
+        subscribe_deploy(client).await;
+        expect_deploy_kind(client, DEPLOY_CARD).await;
+    }
+    for (nonce, cleared) in [("first-decline", true), ("repeat-decline", false)] {
+        second
+            .send(&deploy_command(
+                "deploy_decline",
+                serde_json::json!({ "request_id": "req-1", "nonce": nonce }),
+            ))
+            .await
+            .unwrap();
+        let (stream, _) = tokio::time::timeout(WAIT, stage.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (read, mut stage_write) = stream.into_split();
+        let mut line = String::new();
+        BufReader::new(read).read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({ "verb": "cancel", "request_id": "req-1" })
+        );
+        stage_write
+            .write_all(if cleared {
+                b"{\"ok\":true,\"cleared\":true}\n"
+            } else {
+                b"{\"ok\":true,\"cleared\":false}\n"
+            })
+            .await
+            .unwrap();
+        let answer = expect_deploy_kind(&mut second, "deploy_decline_answer").await;
+        assert_eq!(answer["nonce"], nonce);
+        assert_eq!(answer["request_id"], "req-1");
+        assert_eq!(
+            answer["result"],
+            if cleared { "cancelled" } else { "refused" }
+        );
+    }
+    let mut withdrawn = result("req-1", 1);
+    withdrawn.outcome = DeployOutcome::Withdrawn;
+    write_updater_line(&mut write, &UpdaterToTun::Result(withdrawn)).await;
+    for client in [&mut first, &mut second] {
+        assert_eq!(
+            expect_deploy_kind(client, DEPLOY_RESULT).await["outcome"],
+            "withdrawn"
+        );
+    }
+    drop(second);
+    let server_pub = Keys::load(&cfg.keys_path).unwrap().noise_pub;
+    let mut reloaded = client_core::resume(&url, &keys, &server_pub).await.unwrap();
+    subscribe_deploy(&mut reloaded).await;
+    expect_deploy_kind(&mut reloaded, DEPLOY_CARD).await;
+    assert_eq!(
+        expect_deploy_kind(&mut reloaded, DEPLOY_RESULT).await["outcome"],
+        "withdrawn"
+    );
+    drop(first);
+    drop(reloaded);
+    served.shutdown.trigger();
+    served.handle.await.unwrap();
+    drop(served.app);
+    drop(write);
+    let restarted = tunneld::serve(cfg.clone()).await.unwrap();
+    let (_read, _write) = accept_updater(&listener).await;
+    let mut phone = client_core::resume(&format!("ws://{}/ws", restarted.addr), &keys, &server_pub)
+        .await
+        .unwrap();
+    subscribe_deploy(&mut phone).await;
+    phone
+        .send(&deploy_command(
+            "deploy_decline",
+            serde_json::json!({ "request_id": "req-1", "nonce": "after-restart" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_deploy_kind(&mut phone, "deploy_decline_answer").await["result"],
+        "refused"
+    );
+    drop(phone);
+    restarted.shutdown.trigger();
+    restarted.handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_approval_from_another_device_is_forwarded_before_decline_is_refused() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.sock");
+    let listener = bind_card_socket(&path);
+    let stage = UnixListener::bind(dir.path().join("stage.sock")).unwrap();
+    // If the tunnel mistakenly forwards the cancel after approval, an older
+    // updater can answer success. The tunnel must refuse before this exchange.
+    tokio::spawn(async move {
+        let (socket, _) = stage.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut line = String::new();
+        BufReader::new(read).read_line(&mut line).await.unwrap();
+        write
+            .write_all(b"{\"ok\":true,\"cleared\":true}\n")
+            .await
+            .unwrap();
+    });
+    let cfg = test_config(dir.path(), Some(path));
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let url = format!("ws://{}/ws", served.addr);
+    let (read, mut write) = accept_updater(&listener).await;
+    write_updater_line(&mut write, &UpdaterToTun::Card(card("req-1"))).await;
+    wait_for_update_frames(&served.app, 1).await;
+    let (keys, mut approver) = pair_device(&cfg, "approve", &url).await;
+    let (_keys, mut decliner) = pair_device(&cfg, "decline", &url).await;
+    let payload = serde_json::json!({ "action": "deploy", "request_id": "req-1", "bundle_sha256": "a".repeat(64),
+        "serial": 1, "deploy_sig": "inner-sig", "nonce": "approve-once", "issued_at": proto::frame::now_ms() });
+    approver
+        .send(&deploy_command(
+            "deploy_response",
+            proto::identity::signed_body(&keys, &payload),
+        ))
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(WAIT, BufReader::new(read).read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let forwarded: TunToUpdater = serde_json::from_str(&line).unwrap();
+    assert!(
+        matches!(forwarded, TunToUpdater::Response { device_id, payload: p } if device_id == keys.device_id() && p == payload)
+    );
+    decliner
+        .send(&deploy_command(
+            "deploy_decline",
+            serde_json::json!({ "request_id": "req-1", "nonce": "decline-late" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_deploy_kind(&mut decliner, "deploy_decline_answer").await["result"],
+        "refused"
+    );
+    drop(approver);
+    drop(decliner);
+    served.shutdown.trigger();
+    served.handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pending_decline_keeps_its_connection_responsive_through_shutdown() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.sock");
+    let listener = bind_card_socket(&path);
+    let stage = UnixListener::bind(dir.path().join("stage.sock")).unwrap();
+    let cfg = test_config(dir.path(), Some(path));
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let (_read, mut write) = accept_updater(&listener).await;
+    write_updater_line(&mut write, &UpdaterToTun::Card(card("req-1"))).await;
+    wait_for_update_frames(&served.app, 1).await;
+    let (_keys, mut client) = pair_device(&cfg, "phone", &format!("ws://{}/ws", served.addr)).await;
+    subscribe_deploy(&mut client).await;
+    expect_deploy_kind(&mut client, DEPLOY_CARD).await;
+    client
+        .send(&deploy_command(
+            "deploy_decline",
+            serde_json::json!({
+                "request_id": "req-1", "nonce": "held-decline",
+            }),
+        ))
+        .await
+        .unwrap();
+    let (socket, _) = tokio::time::timeout(WAIT, stage.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut held_stage = BufReader::new(socket);
+    let mut request = String::new();
+    held_stage.read_line(&mut request).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&request).unwrap()["request_id"],
+        "req-1"
+    );
+
+    client
+        .send(&deploy_command("list_devices", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert!(matches!(recv_frame(&mut client).await,
+        ServerMsg::Frame { frame } if frame.kind == proto::payload::DEVICE_LIST));
+    let mut withdrawn = result("req-1", 1);
+    withdrawn.outcome = DeployOutcome::Withdrawn;
+    write_updater_line(&mut write, &UpdaterToTun::Result(withdrawn)).await;
+    assert_eq!(
+        expect_deploy_kind(&mut client, DEPLOY_RESULT).await["outcome"],
+        "withdrawn"
+    );
+    // Keep the stage exchange unanswered until this same connection closes.
+    served.shutdown.trigger();
+    assert!(tokio::time::timeout(WAIT, client.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none());
+    tokio::time::timeout(WAIT, served.handle)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut remaining = String::new();
+    assert_eq!(
+        tokio::time::timeout(WAIT, held_stage.read_line(&mut remaining))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "the closed connection drops its pending stage exchange"
+    );
+    drop(held_stage);
+}
+
+#[tokio::test]
+async fn an_approval_waiting_for_cancel_keeps_its_connection_responsive_through_shutdown() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.sock");
+    let listener = bind_card_socket(&path);
+    let stage = UnixListener::bind(dir.path().join("stage.sock")).unwrap();
+    let cfg = test_config(dir.path(), Some(path));
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let (read, mut write) = accept_updater(&listener).await;
+    write_updater_line(&mut write, &UpdaterToTun::Card(card("req-1"))).await;
+    wait_for_update_frames(&served.app, 1).await;
+    let (keys, mut client) = pair_device(&cfg, "phone", &format!("ws://{}/ws", served.addr)).await;
+    let app = served.app.clone();
+    let cancel = tokio::spawn(async move { app.deploy_decisions.decline("req-1").await });
+    let (socket, _) = tokio::time::timeout(WAIT, stage.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut held_stage = BufReader::new(socket);
+    let mut request = String::new();
+    held_stage.read_line(&mut request).await.unwrap();
+    let payload = serde_json::json!({ "action": "deploy", "request_id": "req-1", "bundle_sha256": "a".repeat(64),
+        "serial": 1, "deploy_sig": "inner-sig", "nonce": "held-approval", "issued_at": proto::frame::now_ms() });
+    client
+        .send(&deploy_command(
+            "deploy_response",
+            proto::identity::signed_body(&keys, &payload),
+        ))
+        .await
+        .unwrap();
+    client
+        .send(&deploy_command("list_devices", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert!(matches!(recv_frame(&mut client).await,
+        ServerMsg::Frame { frame } if frame.kind == proto::payload::DEVICE_LIST));
+    let mut updater = BufReader::new(read);
+    let mut line = String::new();
+    assert!(matches!(
+        futures_util::poll!(std::pin::pin!(updater.read_line(&mut line))),
+        std::task::Poll::Pending
+    ));
+    served.shutdown.trigger();
+    assert!(tokio::time::timeout(WAIT, client.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none());
+    tokio::time::timeout(WAIT, served.handle)
+        .await
+        .unwrap()
+        .unwrap();
+    held_stage
+        .get_mut()
+        .write_all(b"{\"ok\":true,\"cleared\":true}\n")
+        .await
+        .unwrap();
+    assert!(cancel.await.unwrap());
+}
+
+#[tokio::test]
+async fn one_connection_forwards_approval_before_a_following_decline() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.sock");
+    let listener = bind_card_socket(&path);
+    let stage = UnixListener::bind(dir.path().join("stage.sock")).unwrap();
+    let cfg = test_config(dir.path(), Some(path));
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let (read, mut write) = accept_updater(&listener).await;
+    write_updater_line(&mut write, &UpdaterToTun::Card(card("req-1"))).await;
+    wait_for_update_frames(&served.app, 1).await;
+    let (keys, mut client) = pair_device(&cfg, "phone", &format!("ws://{}/ws", served.addr)).await;
+    let payload = serde_json::json!({ "action": "deploy", "request_id": "req-1", "bundle_sha256": "a".repeat(64),
+        "serial": 1, "deploy_sig": "inner-sig", "nonce": "ordered-approval", "issued_at": proto::frame::now_ms() });
+    client
+        .send(&deploy_command(
+            "deploy_response",
+            proto::identity::signed_body(&keys, &payload),
+        ))
+        .await
+        .unwrap();
+    client
+        .send(&deploy_command(
+            "deploy_decline",
+            serde_json::json!({ "request_id": "req-1", "nonce": "ordered-decline" }),
+        ))
+        .await
+        .unwrap();
+    let answer = tokio::select! {
+        answer = expect_deploy_kind(&mut client, "deploy_decline_answer") => answer,
+        _ = stage.accept() => panic!("approval-first must not send a cancellation"),
+    };
+    assert_eq!(answer["nonce"], "ordered-decline");
+    assert_eq!(answer["result"], "refused");
+    let mut line = String::new();
+    tokio::time::timeout(WAIT, BufReader::new(read).read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(serde_json::from_str::<TunToUpdater>(&line).unwrap(), TunToUpdater::Response { payload: p, .. } if p == payload)
+    );
+    assert!(matches!(
+        futures_util::poll!(std::pin::pin!(stage.accept())),
+        std::task::Poll::Pending
+    ));
+    drop(client);
+    served.shutdown.trigger();
+    served.handle.await.unwrap();
+}
+
 /// Check delivery to the named device and absence on the other connection. Either assertion
 /// alone would admit dropping or broadcasting the fingerprint. Neither device subscribes to
 /// `update`: replacing `deliver_direct` with hub ingestion was measured to time out on the
@@ -369,9 +754,9 @@ async fn a_response_with_no_updater_configured_is_answered_with_a_refusal() {
 }
 
 /// A connected updater that sends no replies must not prevent traffic from another device.
-/// This does not test arbitrary load: enough `Response` effects fill both `updater_tx` and
-/// the socket buffer, blocking the sending device’s handler. The test covers a silent
-/// connection, separately from disconnect and parse failures.
+/// This covers updater silence before a decision, separately from disconnect and
+/// parse failures. The held-decision tests above exercise the requesting connection
+/// while its decline or approval waits for the stage gate.
 ///
 /// The device pairs while the updater is silent, and that pairing is not bounded here:
 /// it syncs the registry to disk for the token, its redemption and the enrolment. Beside

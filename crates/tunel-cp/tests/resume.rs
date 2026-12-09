@@ -127,38 +127,15 @@ fn register_with_harness(
     session_id: Option<&str>,
     harness: proto::harness::Harness,
 ) {
-    let mut registry = Registry::load_or_create(&cp.cfg.registry_path).unwrap();
-    let mut rec = ResidentRecord {
-        model_id: model_id.to_string(),
-        unit: unit_for(model_id),
-        dir: PathBuf::from(format!("/nonexistent/{model_id}")),
-        mandate_path: PathBuf::from(format!("/nonexistent/{model_id}/agents/mandate.md")),
-        session_id: session_id.map(String::from),
-        state,
-        last_trace_ts: 0,
-        disk_bytes: 0,
-        reason: None,
-        created_at: 0,
-        state_since: 0,
-        legacy_declared_at: None,
-        marks_owed: Vec::new(),
-        imported_through: None,
-        import_owed: None,
-        harness: proto::harness::Harness::ClaudeCode,
-        last_seen_turn_id: None,
-        harness_model: None,
-        provider: None,
-        name: String::new(),
-        parent_id: None,
-        origin: proto::payload::ResidentOrigin::Operator,
-        capabilities: proto::payload::ResidentCapabilities {
-            coordinator: false,
-            can_spawn: false,
-        },
-        execution: Default::default(),
-    };
-    rec.harness = harness;
-    registry.insert(rec).unwrap();
+    let registry = &cp.cfg.registry_path;
+    tunel_cp::testing::register_resident_with(registry, model_id, state, |record| {
+        record.mandate_path = record.dir.join("agents/mandate.md");
+        record.session_id = session_id.map(String::from);
+        record.last_trace_ts = 0;
+        record.created_at = 0;
+        record.state_since = 0;
+        record.harness = harness;
+    });
 }
 
 fn register_running(cp: &TestCp, model_id: &str, session_id: Option<&str>) {
@@ -273,8 +250,6 @@ fn a_pick_up_leaves_its_mark_owed_on_the_record_for_the_daemon_to_write() {
     );
 }
 
-/// A launch from `Stopped` queues `MarkKind::Resumed`, distinguishing it
-/// from pick-up after a terminal handoff.
 #[test]
 fn a_resume_from_a_plain_stop_owes_the_trace_a_resume_and_not_a_pick_up() {
     let (cp, _launcher) = harness();
@@ -559,8 +534,6 @@ fn a_body_signed_for_a_launch_is_refused_as_a_resume() {
         })),
     );
 
-    // A cross-action payload receives no `resume_ack` because it is not an
-    // authorized resume request.
     assert_eq!(
         link.bodies("resume_ack"),
         Vec::<serde_json::Value>::new(),

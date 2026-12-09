@@ -148,8 +148,6 @@ impl TestSession {
         self.requests_sent().pop().expect("something was sent")
     }
 
-    /// Removes and returns the queued trace records, leaving every other
-    /// queued message in place.
     pub fn drain_traces(&self) -> Vec<Value> {
         self.with(|inner| {
             let mut traces = Vec::new();
@@ -169,11 +167,16 @@ impl TestSession {
     }
 
     pub fn on_reply_error(&self, code: i64, message: &str) {
+        self.on_reply_error_with(code, message, Value::Null);
+    }
+
+    pub fn on_reply_error_with(&self, code: i64, message: &str, data: Value) {
         let id = self.with(|inner| inner.last_id.expect("something was sent"));
         self.on_incoming(Incoming::Failure {
             id: json!(id),
             code,
             message: message.to_string(),
+            data,
         });
     }
 
@@ -226,15 +229,22 @@ impl TestSession {
 
     /// Sets `active_turn` directly, so a test can start from a running turn
     /// without replaying the notifications that would set it.
-    fn force_active_turn(&self, turn_id: &str, owner: TurnOwner) {
-        self.with(|inner| inner.active_turn = Some((turn_id.to_string(), owner)));
+    fn force_active_turn(&self, turn_id: &str) {
+        self.with(|inner| inner.active_turn = Some(turn_id.to_string()));
     }
 
-    /// Sets `compact_nonce` as if `thread/compact/start` had been sent, so a
-    /// test can begin at the notification that identifies the compaction
-    /// turn.
+    /// Sets a pending compaction as if `thread/compact/start` had been sent
+    /// and answered, so a test can begin at the compaction's turn.
     fn force_pending_compact(&self, nonce: &str) {
-        self.with(|inner| inner.compact_nonce = Some(nonce.to_string()));
+        self.with(|inner| {
+            inner.compact = Some(CompactOp {
+                nonce: nonce.to_string(),
+                error: None,
+                request: None,
+                turn: None,
+                start_by: None,
+            })
+        });
     }
 }
 
@@ -253,8 +263,6 @@ fn a_session_with_no_running_turn(thread: &str) -> TestSession {
     s
 }
 
-/// Returns the `harness_version_unmeasured` records traced after an
-/// `initialize` reply naming `user_agent`.
 fn unmeasured_notes_after_initialize(user_agent: &str) -> Vec<Value> {
     let s = a_session();
     let id = s
@@ -283,6 +291,12 @@ fn a_measured_app_server_version_is_not_reported_unmeasured() {
 }
 
 #[test]
+fn the_0_172_0_app_server_writes_no_unmeasured_record() {
+    let notes = unmeasured_notes_after_initialize("tunel/0.172.0 (Ubuntu 24.4.0; x86_64)");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
 fn an_unseen_app_server_version_is_reported_unmeasured_once() {
     let notes = unmeasured_notes_after_initialize("tunel/0.164.0 (Ubuntu)");
     assert_eq!(notes.len(), 1);
@@ -298,24 +312,18 @@ fn a_session_with_a_running_turn(thread: &str, turn: &str) -> TestSession {
     s
 }
 
-/// Returns a session with `active_turn` set directly to `turn_id` and
-/// `owner`, without the notifications that would normally set it.
-fn test_session_with_active_turn(turn_id: &str, owner: TurnOwner) -> TestSession {
+fn test_session_with_active_turn(turn_id: &str) -> TestSession {
     let s = a_session_with_no_running_turn("t-1");
-    s.force_active_turn(turn_id, owner);
+    s.force_active_turn(turn_id);
     s
 }
 
-/// Returns a session with a `compact` outstanding (nonce `nonce-1`) whose
-/// compaction turn is not yet identified.
 fn test_session_after_compact_requested() -> TestSession {
     let s = a_session_with_no_running_turn("t-1");
     s.force_pending_compact("nonce-1");
     s
 }
 
-/// Builds a `contextCompaction` item notification's params, with `turnId`
-/// beside `item` as in `item_json`.
 fn compaction_item_json(turn_id: &str) -> Value {
     json!({ "threadId":"t-1", "turnId": turn_id, "item": { "type": "contextCompaction", "id": "comp-1" } })
 }
@@ -435,6 +443,22 @@ fn the_handshake_declares_only_capabilities_this_client_can_honour() {
 }
 
 #[test]
+fn initialize_declares_required_human_approval_only_with_the_experimental_api() {
+    // Without this capability Codex 0.172.0 never sends a `humanCommand`
+    // request, and the command a managed rule holds for a person fails with
+    // no card on the phone. The server ignores it without `experimentalApi`,
+    // so it is declared only beside that.
+    assert_eq!(
+        initialize_params(true)["capabilities"]["requiredHumanApproval"],
+        true
+    );
+    assert_eq!(
+        initialize_params(false)["capabilities"].get("requiredHumanApproval"),
+        None
+    );
+}
+
+#[test]
 fn a_command_is_traced_when_it_starts_and_again_when_it_finishes() {
     // Two records, deliberately: a Claude tool call also produces a row for
     // the call and a row for its result, so a Codex command is displayed the
@@ -531,7 +555,7 @@ fn native_raw_collaboration_is_quarantined_from_parent_trace() {
     // channel. The notification's `threadId` names the parent, but the raw response item
     // is an inter-agent message rather than an ordinary `agentMessage`.
     let s = a_session_with_no_running_turn("owner");
-    s.force_active_turn("owner-turn", TurnOwner::Operator);
+    s.force_active_turn("owner-turn");
     s.force_pending_compact("owner-compact");
     s.on_notification("rawResponseItem/completed", json!({
         "threadId":"owner", "turnId":"owner-turn", "item":{
@@ -550,9 +574,12 @@ fn native_raw_collaboration_is_quarantined_from_parent_trace() {
         )),
         "{messages:?}"
     );
-    assert!(messages
-        .iter()
-        .any(|m| matches!(m, ShimToCp::NativeEvent { .. })));
+    assert!(
+        !messages
+            .iter()
+            .any(|m| matches!(m, ShimToCp::Trace { .. } | ShimToCp::NativeEvent { .. })),
+        "a raw response item is dropped, not traced to any channel: {messages:?}"
+    );
 }
 
 #[test]
@@ -592,17 +619,12 @@ fn native_thread_affine_notifications_never_mutate_owner_state() {
         ),
     ] {
         let s = a_session_with_no_running_turn("owner");
-        s.force_active_turn("owner-turn", TurnOwner::Operator);
+        s.force_active_turn("owner-turn");
         s.force_pending_compact("owner-compact");
         s.on_notification(method, params);
         assert_eq!(
             s.active_turn_id().as_deref(),
             Some("owner-turn"),
-            "{method}"
-        );
-        assert_eq!(
-            s.turn_owner("owner-turn"),
-            Some(TurnOwner::Operator),
             "{method}"
         );
         let messages = s.drain_messages();
@@ -720,8 +742,8 @@ fn a_real_app_server_process_keeps_children_nested_and_unknowns_unidentified() {
     };
     assert!(has("child", "\"child only\""), "{records:?}");
     assert!(
-        has("child", "1\\n2"),
-        "the inter-agent message belongs to its author: {records:?}"
+        !records.values().flatten().any(|r| r.contains("1\\n2")),
+        "a raw inter-agent item is dropped: {records:?}"
     );
     assert!(has("grandchild", "grandchild only"), "{records:?}");
     assert!(
@@ -984,6 +1006,7 @@ fn a_steer_that_landed_is_not_resent_when_something_else_fails() {
         id: json!(steer),
         code: -32600,
         message: "too late".into(),
+        data: Value::Null,
     });
     assert!(
         !s.requests_sent().iter().any(|(m, _)| m == "turn/start"),
@@ -1020,6 +1043,47 @@ fn the_operators_own_words_are_not_traced_twice() {
         s.drain_traces().is_empty(),
         "the server's echo of the operator's own message reached the trace"
     );
+}
+
+/// The ids are `tunel-<pid>-<n>` with `n` counting up, so past message 100
+/// their text order is not the order they were made in. Every one of the
+/// most recent `MAX_REMEMBERED_CLIENT_IDS` ids must still be recognised,
+/// including the one sent just before the newest, which is the echo still
+/// outstanding when the operator steers a running turn.
+#[test]
+fn the_most_recent_message_ids_are_remembered_past_message_one_hundred() {
+    let s = a_session_with_no_running_turn("t-1");
+    let mut ids = Vec::new();
+    for n in 0..(MAX_REMEMBERED_CLIENT_IDS + 120) {
+        s.steer_or_start(&format!("message {n}"))
+            .expect("delivered");
+        ids.push(
+            s.last_request().1["clientUserMessageId"]
+                .as_str()
+                .expect("a turn names the message it carries")
+                .to_string(),
+        );
+        // One operator message is outstanding at a time.
+        s.on_reply_to_last(json!({}));
+    }
+    s.drain_traces();
+    for ours in &ids[ids.len() - MAX_REMEMBERED_CLIENT_IDS..] {
+        s.on_notification(
+            "item/completed",
+            json!({ "threadId":"t-1", "item": { "type": "userMessage", "id": "item-1",
+                              "clientId": ours, "content": [] } }),
+        );
+        assert!(
+            s.drain_traces().is_empty(),
+            "the echo of recent message {ours} reached the trace"
+        );
+    }
+    s.on_notification(
+        "item/completed",
+        json!({ "threadId":"t-1", "item": { "type": "userMessage", "id": "item-1",
+                          "clientId": ids[0], "content": [] } }),
+    );
+    assert_eq!(s.drain_traces().len(), 1, "the oldest id was still kept");
 }
 
 /// A user message whose `clientId` the shim did not send was injected by
@@ -1154,6 +1218,7 @@ fn a_failed_request_says_what_failed_and_why() {
         id: json!(id),
         code: -32600,
         message: "no such thread".into(),
+        data: Value::Null,
     });
     let traced = s.drain_traces();
     assert_eq!(traced[0]["subtype"], "harness_request_failed");

@@ -26,6 +26,7 @@
 //! launch record beside the adapter socket and confirms the stop by reading
 //! `/proc`, because only the spawning process can reap the child.
 
+pub use proto::cgroup::cgroup_names_unit;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::os::unix::net::UnixStream;
@@ -536,29 +537,20 @@ fn start_ticks(pid: i32) -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("no start time in /proc/{pid}/stat: {stat:?}"))
 }
 
-/// Reads field 22 after the final `)` because the executable name in field 2
-/// is unescaped and may itself contain spaces or parentheses.
-pub fn parse_start_ticks(stat: &str) -> Option<u64> {
-    let after = stat.rsplit_once(')')?.1;
-    after.split_whitespace().nth(19)?.parse().ok()
-}
-
-/// The process state field of `/proc/<pid>/stat`, read past the final `)` for
-/// the same reason `parse_start_ticks` is: the executable name in field 2 is
+/// Field `field` of a `/proc/<pid>/stat` line, numbered from 1 as in proc(5),
+/// counted after the final `)` because the executable name in field 2 is
 /// unescaped and may itself contain spaces or parentheses.
-pub fn parse_proc_state(stat: &str) -> Option<char> {
+pub(crate) fn stat_field(stat: &str, field: usize) -> Option<&str> {
     let after = stat.rsplit_once(')')?.1;
-    after.split_whitespace().next()?.chars().next()
+    after.split_whitespace().nth(field.checked_sub(3)?)
 }
 
-/// Checks the kernel's unit-membership record. `ProtectControlGroups=` makes
-/// that record read-only to the resident so it cannot assume another unit's
-/// identity.
-pub fn cgroup_names_unit(cgroup: &str, unit: &str) -> bool {
-    cgroup.lines().any(|line| {
-        let path = line.rsplit_once(':').map_or(line, |(_, path)| path);
-        path.split('/').any(|segment| segment == unit)
-    })
+pub fn parse_start_ticks(stat: &str) -> Option<u64> {
+    stat_field(stat, 22)?.parse().ok()
+}
+
+pub fn parse_proc_state(stat: &str) -> Option<char> {
+    stat_field(stat, 3)?.chars().next()
 }
 
 /// `MainPID=` out of `systemctl show`. `0` is systemd's answer for a unit with
@@ -591,7 +583,6 @@ pub fn parse_unit_processes(show_output: &str) -> Option<(i32, String)> {
     sound.then(|| (main, group.to_string()))
 }
 
-/// The pids in a `cgroup.procs` file. A line that is not a pid is skipped.
 fn parse_cgroup_procs(text: &str) -> Vec<i32> {
     text.lines()
         .filter_map(|line| line.trim().parse().ok())
@@ -599,11 +590,8 @@ fn parse_cgroup_procs(text: &str) -> Vec<i32> {
         .collect()
 }
 
-/// The parent pid out of a `/proc/<pid>/stat`, field 4, read past the final
-/// `)` for `parse_start_ticks`'s reason.
 fn parse_ppid(stat: &str) -> Option<i32> {
-    let after = stat.rsplit_once(')')?.1;
-    after.split_whitespace().nth(1)?.parse().ok()
+    stat_field(stat, 4)?.parse().ok()
 }
 
 /// `root` and every process descended from it, found by walking each
@@ -1143,7 +1131,6 @@ pub fn oom_journal_argv(unit: &str, since_ms: u64) -> Vec<String> {
     ]
 }
 
-/// Whether this journal contains systemd's oom-kill result for the unit.
 pub fn parse_oom_kill(journal: &str) -> bool {
     journal.contains(OOM_KILL_VERDICT)
 }

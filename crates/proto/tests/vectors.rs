@@ -75,8 +75,8 @@ use proto::payload::{
     Activity, ApprovalAck, CancelNativeAck, ChatAck, CommandAck, DeviceList, DeviceRow, Entry,
     ExecutionKind, FileEntry, FileListing, FileWindow, ForgetManyAck, ForgetManyResult,
     FoundTranscript, Heartbeat, LaunchAck, Listing, ModelRow, NativeCapabilities,
-    NativeExecutionScope, NativeState, NotifyState, PayloadError, PreviewReady, Refused,
-    ResidentExited, ResidentOrigin, RevokeAck, ServerPayload, FOUND_TRANSCRIPT_REFUSALS,
+    NativeExecutionScope, NativeState, NotifyState, PayloadError, PreviewReady, PreviewRefused,
+    Refused, ResidentExited, ResidentOrigin, RevokeAck, ServerPayload, FOUND_TRANSCRIPT_REFUSALS,
 };
 use proto::payload::{
     AppReady, AppRefused, CloseApp, RenameDevice, RenameRefusal, RenameRefused, RequestRefused,
@@ -242,8 +242,6 @@ fn reject(fault: &'static str) -> Verdict {
 /// closed vocabulary.
 type Probe = Box<dyn Fn(&Input) -> Option<&'static str>>;
 
-// A shape: how to build one, how to read one, and which frame kinds carry
-// its bytes on the wire.
 struct ShapeSpec {
     name: &'static str,
     kinds: Vec<&'static str>,
@@ -686,6 +684,105 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         ],
                     )),
                 ),
+                // Rows that set every field the device reads. The two
+                // exemplars above omit most of them, and a field no exemplar
+                // sets gets no generated mutation.
+                (
+                    "list_full_independent",
+                    body_of(FinishedChildrenAnswer::list(
+                        "n-finished-full-a".into(),
+                        "".into(),
+                        vec![FinishedChildRow { row: serde_json::from_value(json!({
+                                "id": "child-full", "state": "completed", "last_activity": 8,
+                                "dir": "/srv/work/e", "created_at": 6, "name": "reviewer",
+                                "reason": "finished its task", "pending_approvals": 1,
+                                "finished_children": 3, "failed_children": 1,
+                                "finished_generation": "f6d5fb11486a88949b4074e13abcb94a",
+                                "harness": "codex", "provider": "ollama",
+                                "context_pct": 42, "context_used": 84_000, "context_window": 200_000,
+                                "context_threshold_pct": 92,
+                                "harness_model": "qwen3:0.6b", "harness_models": ["qwen3:0.6b"],
+                                "harness_model_entries": [{"id": "qwen3:0.6b", "label": "qwen3:0.6b",
+                                                           "resolved": "qwen3:0.6b"}],
+                                "stopping": true, "stopping_note": "waiting for a child process to exit",
+                                "workspace_id": "workspace-a1b2", "workspace_label": "work",
+                                "parent_id": "owner", "origin": "tunel-spawned",
+                                "capabilities": { "can_spawn": true, "coordinator": false }
+                            })).unwrap(), slim: false }],
+                        1,
+                        None,
+                    )),
+                ),
+                (
+                    "list_full_native",
+                    body_of(FinishedChildrenAnswer::list(
+                        "n-finished-full-b".into(),
+                        "".into(),
+                        vec![FinishedChildRow { row: serde_json::from_value(json!({
+                                "id": "native-0123456789abcdef", "state": "completed",
+                                "last_activity": 9, "dir": "", "created_at": 7,
+                                "name": "claude-code \u{b7} 0123",
+                                "parent_id": "owner", "origin": "native", "execution_kind": "native",
+                                "execution_owner_id": "owner", "authority_owner_id": "owner",
+                                "execution_scope": "remote", "native_state": "completed",
+                                "native_generation": 4, "native_task_label": "astra_pwa_correction",
+                                "native_capabilities": {
+                                    "compaction": false, "context_usage": false,
+                                    "cooperative_cancel": false, "direct_input": true,
+                                    "file_root": false, "model_selection": false
+                                },
+                                "workspace_id": "workspace-a1b2", "workspace_label": "work"
+                            })).unwrap(), slim: false }],
+                        1,
+                        None,
+                    )),
+                ),
+                (
+                    "ids_full_independent",
+                    body_of(FinishedChildrenAnswer::ids(
+                        "n-finished-ids-full-a".into(),
+                        "opaque".into(),
+                        vec![FinishedChildEntry::row(FinishedChildRow { row: serde_json::from_value(json!({
+                                "id": "child-full", "state": "completed", "last_activity": 8,
+                                "dir": "/srv/work/e", "created_at": 6, "name": "reviewer",
+                                "reason": "finished its task", "pending_approvals": 1,
+                                "finished_children": 3, "failed_children": 1,
+                                "finished_generation": "f6d5fb11486a88949b4074e13abcb94a",
+                                "harness": "codex", "provider": "ollama",
+                                "context_pct": 42, "context_used": 84_000, "context_window": 200_000,
+                                "context_threshold_pct": 92,
+                                "harness_model": "qwen3:0.6b", "harness_models": ["qwen3:0.6b"],
+                                "harness_model_entries": [{"id": "qwen3:0.6b", "label": "qwen3:0.6b",
+                                                           "resolved": "qwen3:0.6b"}],
+                                "stopping": true, "stopping_note": "waiting for a child process to exit",
+                                "workspace_id": "workspace-a1b2", "workspace_label": "work",
+                                "parent_id": "owner", "origin": "tunel-spawned",
+                                "capabilities": { "can_spawn": true, "coordinator": false }
+                            })).unwrap(), slim: false })],
+                    )),
+                ),
+                (
+                    "ids_full_native",
+                    body_of(FinishedChildrenAnswer::ids(
+                        "n-finished-ids-full-b".into(),
+                        "opaque".into(),
+                        vec![FinishedChildEntry::row(FinishedChildRow { row: serde_json::from_value(json!({
+                                "id": "native-0123456789abcdef", "state": "completed",
+                                "last_activity": 9, "dir": "", "created_at": 7,
+                                "name": "claude-code \u{b7} 0123",
+                                "parent_id": "owner", "origin": "native", "execution_kind": "native",
+                                "execution_owner_id": "owner", "authority_owner_id": "owner",
+                                "execution_scope": "remote", "native_state": "completed",
+                                "native_generation": 4, "native_task_label": "astra_pwa_correction",
+                                "native_capabilities": {
+                                    "compaction": false, "context_usage": false,
+                                    "cooperative_cancel": false, "direct_input": true,
+                                    "file_root": false, "model_selection": false
+                                },
+                                "workspace_id": "workspace-a1b2", "workspace_label": "work"
+                            })).unwrap(), slim: true })],
+                    )),
+                ),
             ],
             probe: payload_probe::<FinishedChildrenAnswer>(),
             structural: vec![
@@ -796,6 +893,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             modified: 1_700_000_000_000,
                         }],
                         error: None,
+                        reason: None,
                         nonce: Some("n1".into()),
                     }),
                 ),
@@ -811,6 +909,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         here_sessions: Some(0),
                         entries: vec![],
                         error: None,
+                        reason: None,
                         nonce: Some("n1".into()),
                     }),
                 ),
@@ -825,10 +924,22 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         here_sessions: None,
                         entries: vec![],
                         error: Some("no such directory".into()),
+                        reason: None,
                         nonce: Some("n1".into()),
                     }),
                 ),
-            ],
+            ].into_iter().chain(proto::payload::browse_refusal::ALL.iter().map(|&reason| {
+                (reason, body_of(Listing {
+                    path: "/srv/work/gone".into(),
+                    parent: None,
+                    root: None,
+                    here_sessions: None,
+                    entries: vec![],
+                    error: Some("browse refused".into()),
+                    reason: Some(reason.into()),
+                    nonce: Some("n1".into()),
+                }))
+            })).collect(),
             probe: payload_probe::<Listing>(),
             structural: vec![],
         },
@@ -886,6 +997,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                                 context_threshold_pct: None,
                                 harness_model: None,
                                 harness_models: None,
+                                harness_model_entries: None,
                                 provider: None,
                                 stopping: false,
                                 stopping_note: None,
@@ -922,6 +1034,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                                 context_threshold_pct: None,
                                 harness_model: None,
                                 harness_models: None,
+                                harness_model_entries: None,
                                 provider: None,
                                 // A stop the control plane ordered that has
                                 // not completed, with the note naming what
@@ -974,6 +1087,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                                 context_threshold_pct: None,
                                 harness_model: None,
                                 harness_models: None,
+                                harness_model_entries: None,
                                 provider: None,
                                 stopping: false,
                                 stopping_note: None,
@@ -1032,6 +1146,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             context_threshold_pct: None,
                             harness_model: None,
                             harness_models: None,
+                            harness_model_entries: None,
                             provider: None,
                             stopping: false,
                             stopping_note: None,
@@ -1074,6 +1189,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             context_threshold_pct: None,
                             harness_model: Some("qwen3:0.6b".into()),
                             harness_models: None,
+                            harness_model_entries: None,
                             provider: Some(proto::harness::Provider::Ollama),
                             stopping: false,
                             stopping_note: None,
@@ -1081,6 +1197,28 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             failed_children: 0,
                             finished_generation: None,
                         }],
+                    }),
+                ),
+                // The context gauge and the model wheel read these fields, which
+                // every other exemplar omits, so without this row no mutation
+                // of them would be generated.
+                (
+                    "context_and_models",
+                    body_of(Activity {
+                        warnings: vec![],
+                        models: vec![serde_json::from_value(json!({
+                            "id": "tunel-g7h8", "state": "running",
+                            "last_activity": 1_700_000_000_005_u64, "dir": "/srv/work/d",
+                            "created_at": 1_699_000_000_005_u64,
+                            "context_pct": 42, "context_used": 84_000, "context_window": 200_000,
+                            "context_threshold_pct": 92,
+                            "harness_model": "sonnet", "harness_models": ["sonnet", "opus"],
+                            "harness_model_entries": [
+                                {"id": "sonnet", "label": "Sonnet 5.5",
+                                 "resolved": "claude-sonnet-5-5"},
+                                {"id": "opus", "label": "Opus 5.5"}
+                            ]
+                        })).unwrap()],
                     }),
                 ),
                 (
@@ -1326,6 +1464,17 @@ fn payload_shapes() -> Vec<ShapeSpec> {
             structural: vec![],
         },
         ShapeSpec {
+            name: "preview_refused",
+            kinds: PreviewRefused::KINDS.to_vec(),
+            note: "a nonce-correlated refusal before a preview capability is minted; unknown reason words use the client's fallback sentence",
+            exemplars: ["not_found", "not_a_file", "too_large", "not_previewable", "unavailable"]
+                .into_iter().map(|reason| (reason, body_of(PreviewRefused {
+                    nonce: "n1".into(), reason: reason.into(),
+                }))).collect(),
+            probe: payload_probe::<PreviewRefused>(),
+            structural: vec![],
+        },
+        ShapeSpec {
             name: "preview_ready",
             kinds: PreviewReady::KINDS.to_vec(),
             note: "a minted preview capability for a PDF, redeemable more than once inside \
@@ -1372,6 +1521,7 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         name: "Notes".into(),
                         origin: "https://10.7.0.1:8601".into(),
                         started: true,
+                        manifest: Some(true),
                         nonce: Some("n1".into()),
                     }),
                 ),
@@ -1383,6 +1533,19 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                         name: "Notes".into(),
                         origin: "https://10.7.0.1:8601".into(),
                         started: false,
+                        manifest: Some(false),
+                        nonce: None,
+                    }),
+                ),
+                (
+                    "from an older control plane",
+                    body_of(AppReady {
+                        model_id: "tunel-a1b2".into(),
+                        path: "site".into(),
+                        name: "Notes".into(),
+                        origin: "https://10.7.0.1:8601".into(),
+                        started: true,
+                        manifest: None,
                         nonce: None,
                     }),
                 ),
@@ -1635,6 +1798,31 @@ fn payload_shapes() -> Vec<ShapeSpec> {
                             weekly: None,
                             five_hour: None,
                             error: Some("Codex isn't installed.".into()),
+                            checked_at_ms: 1_792_500_000_100,
+                        },
+                    }),
+                ),
+                // The other way round, so each harness's error and five-hour
+                // window is set in at least one exemplar.
+                (
+                    "other_failed",
+                    body_of(UsageLimitsBody {
+                        claude_code: HarnessLimits {
+                            weekly: None,
+                            five_hour: None,
+                            error: Some("Claude Code isn't signed in.".into()),
+                            checked_at_ms: 1_792_500_000_000,
+                        },
+                        codex: HarnessLimits {
+                            weekly: Some(Window {
+                                pct: 4,
+                                resets_at_ms: 1_793_350_000_000,
+                            }),
+                            five_hour: Some(Window {
+                                pct: 12,
+                                resets_at_ms: 1_792_516_000_000,
+                            }),
+                            error: None,
                             checked_at_ms: 1_792_500_000_100,
                         },
                     }),
@@ -2311,8 +2499,6 @@ struct Leniency {
 /// member named `*`.
 const PATH_PREFIX: &str = "/*";
 
-/// Whether an entry's path covers a case's.
-///
 /// `*` is the whole shape and matches every case of it, including cases with
 /// no path. A prefix covers everything below the pointer it names, so
 /// `/devices/*` covers `/devices/0` and `/devices/0/name` but not `/devices`
@@ -2421,7 +2607,6 @@ struct SuiteSpec {
     shapes: Vec<ShapeSpec>,
     /// Faults of the artefact itself that belong to no shape.
     structural: Vec<(&'static str, Input)>,
-    /// The probe for the structural faults, when there are any.
     probe: Option<Probe>,
 }
 
@@ -3071,6 +3256,28 @@ fn the_checked_in_vectors_are_what_the_types_generate() {
     );
 }
 
+#[test]
+fn listing_reason_words_survive_the_wire_and_older_listings_stay_absent() {
+    for reason in [
+        "outside",
+        "missing",
+        "not_a_folder",
+        "unreadable",
+        "not_set_up",
+        "busy",
+    ] {
+        let body = json!({ "path": "/x", "parent": null, "entries": [], "error": "raw", "reason": reason });
+        assert_eq!(Listing::from_body(&body).unwrap().to_body(), body);
+    }
+    let old = json!({ "path": "/x", "parent": null, "entries": [], "error": "raw" });
+    assert_eq!(Listing::from_body(&old).unwrap().to_body(), old);
+    for reason in [json!(null), json!(1), json!(false), json!([]), json!({})] {
+        let mut bad = old.clone();
+        bad["reason"] = reason;
+        assert!(Listing::from_body(&bad).is_err());
+    }
+}
+
 // --------------------------------------------- what the vectors have to say
 
 /// The two refusal vocabularies are closed here, and each `ALL` must list
@@ -3249,8 +3456,6 @@ fn every_shape_carries_both_an_accepted_and_a_refused_exemplar() {
     }
 }
 
-/// An id names one case.
-///
 /// Readers report failures by id and reviews cite cases by id, so two cases
 /// with one name would make a report point at the wrong bytes. Deduplication
 /// is by artefact and cannot catch this, because two different artefacts can
@@ -3269,8 +3474,6 @@ fn no_two_cases_answer_to_the_same_name() {
     }
 }
 
-/// Every shape the writer builds is a case of its own.
-///
 /// A derived mutant can produce the same artefact as an exemplar (a resident
 /// that ended with no exit code is the `coded` exemplar with its code nulled),
 /// and only one of the two is kept. If the mutant were kept, a shape this

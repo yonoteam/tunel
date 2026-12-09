@@ -806,6 +806,44 @@ fn a_read_forwards_unsigned_with_the_sessions_device_identity() {
     }
 }
 
+#[test]
+fn a_diagnostics_frame_goes_to_the_control_plane_as_the_session_device() {
+    let keys = Keys::generate();
+    let mut hub = Hub::new(16);
+    let mut s = SessionState::new(device(&keys), nonces());
+    let sent = frame(
+        "diagnostics",
+        serde_json::json!({"recording": "x", "device_id": "someone-else"}),
+    );
+    let effects = send(&mut s, &mut hub, sent.clone());
+    assert_eq!(
+        effects.len(),
+        1,
+        "nothing is sent to the client: {effects:?}"
+    );
+    match &effects[0] {
+        Effect::ToCpDroppable(TunToCp::Inbound { device_id, frame }) => {
+            assert_eq!(device_id, &keys.device_id());
+            assert_eq!(frame, &sent);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn an_unknown_kind_is_refused_with_the_text_older_servers_send() {
+    let keys = Keys::generate();
+    let mut hub = Hub::new(16);
+    let mut s = SessionState::new(device(&keys), nonces());
+    let effects = send(&mut s, &mut hub, frame("later_kind", serde_json::json!({})));
+    let expected =
+        proto::diagnostics::DIAG_OLDER_SERVER_REFUSAL.replace("diagnostics", "later_kind");
+    match &effects[..] {
+        [Effect::ToClient(ServerMsg::Error { message })] => assert_eq!(message, &expected),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 /// The session uses the Noise session’s device id for unsigned read replies. Taking a
 /// recipient from the body would let one phone send file contents to another phone’s
 /// session.
@@ -919,7 +957,6 @@ fn a_resolve_paths_frame_reaches_the_control_plane_unsigned() {
 
 #[test]
 fn a_too_wide_resolve_paths_nonce_is_refused() {
-    // Pin the shared protocol budget to the reader’s measured nonce width.
     assert_eq!(proto::payload::MAX_NONCE_BYTES, MEASURED_NONCE_BOUND);
     let keys = Keys::generate();
     let mut hub = Hub::new(16);
@@ -1526,15 +1563,19 @@ fn range_request_carries_device_id() {
             from_seq: 3,
             to_seq: 7,
             from_part: 0,
+            rid: Some(5),
         },
     );
     assert!(matches!(
         &effects[..],
-        [Effect::ToCp(TunToCp::RangeRequest {
-            from_seq: 3,
-            to_seq: 7,
-            ..
-        })]
+        [Effect::RangeToCp {
+            msg: TunToCp::RangeRequest {
+                from_seq: 3,
+                to_seq: 7,
+                ..
+            },
+            rid: Some(5),
+        }]
     ));
 }
 
@@ -3102,7 +3143,6 @@ fn a_notify_whose_on_is_not_a_boolean_is_refused_and_never_read_as_off() {
     }
 }
 
-/// A missing `on` field must not invent a false preference. Report `MissingField` instead.
 #[test]
 fn a_notify_with_no_on_at_all_is_refused_rather_than_read_as_off() {
     let keys = Keys::generate();
@@ -3358,7 +3398,6 @@ fn a_signed_revoke_is_not_forwarded_to_the_control_plane() {
     );
 }
 
-/// The session never defaults the device whose access a signed revoke removes.
 #[test]
 fn a_revoke_naming_no_target_is_refused_rather_than_acted_on() {
     let keys = Keys::generate();
@@ -3708,8 +3747,6 @@ fn commit_frame(body: serde_json::Value) -> Frame {
     }
 }
 
-/// Forward unsigned `deploy_commit` with the session device and body request id.
-///
 /// Mutation: build the `Commit` from `body["device_id"]` when present — the
 /// `assert_eq!(device_id, &keys.device_id())` below fails against the
 /// victim's id. Mutation: make `deploy_commit` a signed kind in `proto::command` — the match
@@ -3744,8 +3781,6 @@ fn an_unsigned_deploy_commit_reaches_the_updater_as_the_sessions_device() {
     }
 }
 
-/// The session requires a nonempty string request id before commit dispatch.
-///
 /// Mutation: default a missing `request_id` to `""` and forward anyway — the
 /// `ToUpdater` this test forbids appears.
 #[test]
@@ -3766,8 +3801,6 @@ fn a_deploy_commit_naming_no_request_goes_nowhere() {
     }
 }
 
-/// Unsigned renames must target the authenticated session device. A claimed body device id
-/// cannot authorize renaming another enrolment.
 #[test]
 fn a_rename_targets_the_sessions_device_and_ignores_a_device_id_in_the_body() {
     let asker = Keys::generate();
@@ -4272,10 +4305,13 @@ fn destination(effects: &[Effect]) -> proto::command::Route {
         panic!("expected exactly one effect: {effects:?}");
     };
     match effect {
-        Effect::ToCp(TunToCp::Inbound { .. }) => Route::ControlPlane,
+        Effect::ToCp(TunToCp::Inbound { .. }) | Effect::ToCpDroppable(TunToCp::Inbound { .. }) => {
+            Route::ControlPlane
+        }
         Effect::ToCp(TunToCp::OpenApp { .. }) => Route::AppOpen,
         Effect::ToCp(TunToCp::CloseApp { .. }) => Route::AppClose,
         Effect::ToUpdater(_) => Route::Updater,
+        Effect::DeployDecline { .. } => Route::Updater,
         Effect::Revoke { .. } => Route::WgHelper,
         Effect::DictateBegin { .. } => Route::Dictation,
         Effect::ListDevices { .. } | Effect::Rename { .. } | Effect::SetNotify { .. } => {
@@ -4313,6 +4349,9 @@ fn every_kind_goes_where_its_spec_routes_it() {
                     CommandKind::RenameDevice => serde_json::json!({ "name": "pocket" }),
                     CommandKind::Notify => serde_json::json!({ "model_id": "m1", "on": true }),
                     CommandKind::DeployCommit => serde_json::json!({ "request_id": "r1" }),
+                    CommandKind::DeployDecline => {
+                        serde_json::json!({ "request_id": "r1", "nonce": "n1" })
+                    }
                     _ => serde_json::json!({ "nonce": format!("route-{word}"), "path": "a" }),
                 };
                 frame(word, body)

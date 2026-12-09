@@ -64,7 +64,7 @@ for (const [label, suffix, device] of [
     await desk.waitFor('Step 5 of 6. Pairing.');
 
     await screen.open({ unpaired: true });
-    await screen.waitForText('Pair this device.');
+    await screen.waitForText('Pair this device');
     await screen.waitForText('Type this code on the computer:');
     expect(await shownCode(screen)).toMatch(/^\d{6}$/);
     expect(await screen.page.locator('[data-pair-fallback]').first().innerText()).toBe('Paste from the computer instead');
@@ -99,7 +99,6 @@ for (const [label, suffix, device] of [
     await screen.waitForSelector('[data-device] [data-this-one]', 20_000);
     await screen.page.locator(DEVICES).first().scrollIntoViewIfNeeded();
     const list = await screen.page.locator(DEVICES).first().innerText();
-    expect(list).toContain('Devices paired with this server.');
     expect(list).toContain('iPad');
     expect(list).toContain('This device');
     await screen.assertNoOverflow();

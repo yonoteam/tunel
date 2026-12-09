@@ -12,12 +12,14 @@
  *
  * Reuse the previous card node when its identity is unchanged. Activity-map
  * redraws must preserve typed PIN digits and the iOS keyboard, as well as the
- * slide's armed state and expanded technical details.
+ * slide's armed state. An opened disclosure is kept by its own key, so it
+ * also survives a rebuilt card.
  */
 
-import { dismissible, el, clockTime } from './parts.js';
+import { dismissible, el, clockTime, pinInputEl, unfold, withToneIcon } from './parts.js';
 import { fileSize } from './files.js';
-import { slideToConfirm } from './slider.js';
+import { EXPLAIN_LEAD } from '../model/trace-words.js';
+import { setSlideAvailable, slideToConfirm } from './slider.js';
 import type { Handlers } from './types.js';
 import type { DeployTarget } from '../frame-body.js';
 
@@ -26,7 +28,6 @@ import type { DeployTarget } from '../frame-body.js';
 export interface DeployCardView {
   request_id: string;
   bundle_sha256: string;
-  short_hash: string;
   serial: number;
   targets: DeployTarget[];
   staged_at: number;
@@ -50,15 +51,55 @@ export interface DeployResultView {
   outcome: string;
   message: string;
   candidate_build?: string;
-  /** Open text, passed through from the updater. */
+  /** One closed word naming the cause, passed through from the updater as
+   *  open text. A word this build has no sentence for reads as no word. */
   reason?: string;
   /** Stored separately by the updater and included on every result until a
    *  confirmed install resolves the failed rollback. */
   outstanding_rollback_failure?: boolean;
 }
 
-export const REASON_NO_DEVICE_REACHED = 'no_device_reached';
-export const REASON_INSTALL_FAILED = 'install_failed';
+/** The updater's commit window (`COMMIT_WINDOW` in
+ *  `crates/tunel-updated/src/watchdog.rs`), in the minutes both sentences
+ *  that name it use. */
+export const COMMIT_WINDOW_MINUTES = 5;
+
+/** The sentence after "Not installed." for each closed word a `refused`
+ *  result carries (`proto::update::deploy_reason::REFUSED`). */
+export const DEPLOY_REFUSED_SENTENCE: Readonly<Record<string, string>> = {
+  no_updater: 'Deploys are not set up on this computer.',
+  expired: 'The approval came too late.',
+  already_used: 'This deploy was already approved.',
+  not_waiting: 'This deploy is no longer waiting.',
+  key_not_trusted: 'This device’s deploy key is not trusted.',
+  invalid: 'The approval could not be checked.',
+  mismatch: 'The approval does not match this deploy.',
+  internal: 'Something went wrong on the computer.',
+  root_running: 'A root command is running.',
+  previous_pending: 'The previous deploy is still being checked. Approve this one after its result appears.',
+  not_copied: 'The running version could not be saved.',
+  record_unsaved: 'The install record could not be saved.',
+  not_unpacked: 'The deploy could not be unpacked.',
+};
+
+/** The cause line beneath a `rolled_back` or `rollback_failed` sentence for
+ *  each closed word (`proto::update::deploy_reason::ROLLBACK`).
+ *  `install_failed` is the catch-all every older updater sends. */
+export const DEPLOY_ROLLBACK_CAUSE: Readonly<Record<string, string>> = {
+  no_device_reached: `No device opened the new version within ${COMMIT_WINDOW_MINUTES} minutes.`,
+  install_failed: 'The deploy did not finish installing.',
+  files_not_written: 'The new version could not be installed.',
+  restart_failed: 'Tunel did not restart in time.',
+  install_interrupted: 'The install stopped before it finished.',
+  record_unsaved: 'The install record could not be saved.',
+  record_unreadable: 'The install record could not be read.',
+};
+
+/** The table's entry for `word`, never an inherited property such as
+ *  `constructor`. */
+function lookup(table: Readonly<Record<string, string>>, word: string | undefined): string | undefined {
+  return word !== undefined && Object.prototype.hasOwnProperty.call(table, word) ? table[word] : undefined;
+}
 
 export interface DeployContext {
   result?: DeployResultView;
@@ -70,6 +111,10 @@ export interface DeployContext {
   /** After local approval with watchdog support, replace approval controls
    *  with the pending checking line until a result arrives. */
   checking?: boolean;
+  /** This device sent a decline and waits for the card to be withdrawn. */
+  declining?: boolean;
+  /** This device's PIN was accepted and its approval sent. */
+  approved?: boolean;
   now: number;
   /** Pass the previous card node to preserve PIN entry and expanded details.
    *  Use `null` on first render or when changing cards. */
@@ -83,30 +128,60 @@ export interface DeployOverlayView {
   verifying?: boolean;
   pinError?: boolean;
   checking?: boolean;
+  declining?: boolean;
+  approved?: boolean;
 }
 
 const SENTENCE = {
-  checking: 'Checking the new build…',
-  installed: 'Update installed.',
-  rolledBack: 'Update rolled back. The previous build is restored.',
-  rollbackFailed: 'Rollback failed. The previous build could not be restored.',
+  checking: 'Checking the new version…',
+  installed: 'Deploy installed.',
+  rolledBack: 'Deploy rolled back. The previous version is restored.',
+  rollbackFailed: 'Rollback failed. The previous version could not be restored.',
   lastRollbackFailed: 'The last rollback failed.',
-  refused: 'Refused.',
-  withWatchdog: 'Restarts Tunel. If no device reconnects to the new build within 5 minutes, the previous build is restored.',
-  withoutWatchdog: 'Restarts Tunel. No automatic rollback on this server.',
+  refused: 'Not installed.',
+  failed: 'Deploy failed.',
+  noSummary: 'No summary was given.',
+  withWatchdog: `Restarts Tunel. Rolls back if no device opens the new version within ${COMMIT_WINDOW_MINUTES} minutes.`,
+  withoutWatchdog: 'Restarts Tunel. No automatic rollback on this computer.',
   slide: 'Slide to approve',
+  caption: 'Then enter the deploy PIN.',
+  submit: 'Confirm PIN and install',
+  decline: 'Slide to decline',
 };
 
-/** Display unknown outcomes as failures with the updater's message. */
+/** The updater's free text is
+ *  never part of this line. */
 function resultSentence(r: DeployResultView): string {
   switch (r.outcome) {
     case 'awaiting_commit': return SENTENCE.checking;
     case 'installed': return SENTENCE.installed;
     case 'rollback_failed': return SENTENCE.rollbackFailed;
-    case 'rolled_back':
-      return SENTENCE.rolledBack;
-    case 'refused': return r.message ? `${SENTENCE.refused} ${r.message}` : SENTENCE.refused;
-    default: return r.message ? `Failed (${r.outcome}). ${r.message}` : `Failed (${r.outcome}).`;
+    case 'rolled_back': return SENTENCE.rolledBack;
+    case 'refused': {
+      const why = lookup(DEPLOY_REFUSED_SENTENCE, r.reason);
+      return why ? `${SENTENCE.refused} ${why}` : SENTENCE.refused;
+    }
+    default: return SENTENCE.failed;
+  }
+}
+
+/** The cause line beneath a rollback sentence, from its word only. */
+function rollbackCause(r: DeployResultView): string | undefined {
+  if (r.outcome !== 'rolled_back' && r.outcome !== 'rollback_failed') return undefined;
+  return lookup(DEPLOY_ROLLBACK_CAUSE, r.reason);
+}
+
+/** The first line of the explanation behind a result's disclosure, written
+ *  for the resident the operator may paste it to. Outcomes with no lead
+ *  (`installed`, `awaiting_commit`) draw no disclosure: their sentence is the
+ *  whole account. */
+function resultLead(outcome: string): string | undefined {
+  switch (outcome) {
+    case 'awaiting_commit': case 'installed': return undefined;
+    case 'refused': return EXPLAIN_LEAD['deploy-refused'];
+    case 'rolled_back': return EXPLAIN_LEAD['deploy-rolled-back'];
+    case 'rollback_failed': return EXPLAIN_LEAD['deploy-rollback-failed'];
+    default: return EXPLAIN_LEAD['deploy-unknown-outcome'];
   }
 }
 
@@ -123,6 +198,7 @@ function outcomeClass(outcome: string): string {
  *  confirmed. Do not add a dismissal control. */
 function rollbackWarning(text: string = SENTENCE.rollbackFailed): HTMLElement {
   const line = el('div', { className: 'statusbanner is-halt' }, text);
+  withToneIcon(line);
   line.setAttribute('data-deploy-rollback-warning', '');
   line.setAttribute('role', 'status');
   return line;
@@ -134,21 +210,37 @@ function rollbackWarning(text: string = SENTENCE.rollbackFailed): HTMLElement {
 function resultLines(r: DeployResultView, cardLeadsWithWarning = false): HTMLElement[] {
   const lines: HTMLElement[] = [];
   const banner = el('div', { className: `statusbanner ${outcomeClass(r.outcome)}` });
+  withToneIcon(banner);
   banner.setAttribute('data-deploy-result', r.outcome);
   banner.setAttribute('role', 'status');
-  const main = el('div', { className: 's-main' }, resultSentence(r));
+  const main = el('div', { className: 's-main' });
+  // The cause sits below the fixed outcome sentence so the operator can
+  // assess each rollback separately.
+  const cause = rollbackCause(r);
+  let message: string | Node = resultSentence(r);
+  if (cause) {
+    const said = document.createDocumentFragment();
+    const line = el('div', { className: 'deploycard-cause' }, cause);
+    line.setAttribute('data-deploy-cause', '');
+    said.append(message, line);
+    message = said;
+  }
+  // The updater's own text is never on the main line. It sits behind the
+  // disclosure, with the outcome and word, for the resident to read.
+  const lead = resultLead(r.outcome);
+  if (r.message && lead !== undefined) {
+    main.appendChild(unfold({
+      key: `deploy-result:${r.request_id}:${r.serial}:${r.outcome}`, message, lead,
+      detail: `outcome: ${r.outcome}\nreason: ${r.reason || 'none'}\nmessage: ${r.message}`,
+    }));
+  } else {
+    main.append(message);
+  }
   banner.appendChild(main);
   const red = outcomeClass(r.outcome) === 'is-halt' && r.outcome !== 'rollback_failed';
   if (!red || dismissible(banner, `deploy:${r.request_id}:${r.serial}:${r.outcome}`)) lines.push(banner);
   if (r.outstanding_rollback_failure && r.outcome !== 'rollback_failed' && !cardLeadsWithWarning) {
     lines.push(rollbackWarning());
-  }
-  // Keep the updater's cause below the fixed outcome sentence so the operator
-  // can assess each rollback failure separately.
-  if (r.message && (r.outcome === 'rolled_back' || r.outcome === 'rollback_failed')) {
-    const cause = el('div', { className: 'deploycard-cause' }, r.message);
-    cause.setAttribute('data-deploy-cause', '');
-    main.appendChild(cause);
   }
   return lines;
 }
@@ -157,6 +249,7 @@ function resultLines(r: DeployResultView, cardLeadsWithWarning = false): HTMLEle
  *  instead of continuing to offer the slider. */
 function checkingLine(): HTMLElement {
   const banner = el('div', { className: 'statusbanner is-pending' });
+  withToneIcon(banner);
   banner.setAttribute('data-deploy-checking', '');
   banner.setAttribute('role', 'status');
   banner.appendChild(el('div', { className: 's-main' }, SENTENCE.checking));
@@ -175,13 +268,13 @@ export function renderDeployStatus(r: DeployResultView): HTMLElement | null {
 }
 
 /** Whole seconds are sufficient for judging whether time remains to read the card. */
-function countdown(expiresAt: number, now: number): string {
+function expiresText(expiresAt: number, now: number): string {
   const ms = expiresAt - now;
-  if (ms <= 0) return 'expired';
+  if (ms <= 0) return 'Expired.';
   const totalSec = Math.floor(ms / 1000);
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
-  return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+  return `Expires in ${mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`}`;
 }
 
 /** The card key includes the request id so cancelling and restaging at the same serial
@@ -200,26 +293,136 @@ function deployCardKey(card: DeployCardView, result?: DeployResultView, checking
   ].join(':');
 }
 
-/** Build once per card to preserve the slider and PIN entry across redraws. */
-function approveSection(card: DeployCardView, h: Handlers): HTMLElement {
-  const section = el('div', { className: 'deploycard-approve' });
-  section.setAttribute('data-deploy-approve-section', '');
+/** A right arrow, the PIN box's confirm glyph. */
+function arrowIcon(): SVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'i');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M5 12h13M13 6l6 6-6 6');
+  svg.appendChild(path);
+  return svg;
+}
 
-  const pinField = el('div', { className: 'field deploycard-pin-field' });
-  const pinInput = el('input') as HTMLInputElement;
-  pinInput.type = 'text';
-  pinInput.autocomplete = 'off';
+/** The PIN box that replaces the approve slider once it is slid: a numeric
+ *  field with its confirm arrow inside. Shared by the deploy and root cards.
+ *  The arrow keeps the confirm action's full name for assistive technology. */
+export function pinBox(o: { pinMarker: string; goMarker: string; goLabel: string }): {
+  field: HTMLElement; input: HTMLInputElement; go: HTMLButtonElement;
+} {
+  const field = el('div', { className: 'field deploycard-pin-field pin-box' });
   // Keyboard hints do not constrain paste, autofill or physical keyboards.
   // The input listener also strips non-digits to enforce the numeric PIN rule.
-  pinInput.setAttribute('inputmode', 'numeric');
-  pinInput.setAttribute('pattern', '[0-9]*');
-  pinInput.placeholder = 'PIN';
-  pinInput.setAttribute('data-deploy-pin', '');
-  pinInput.setAttribute('aria-label', 'Deploy PIN');
-  pinInput.disabled = true;
-  pinField.appendChild(pinInput);
+  const input = pinInputEl();
+  input.placeholder = 'PIN';
+  input.setAttribute(o.pinMarker, '');
+  input.setAttribute('aria-label', 'Deploy PIN');
+  input.disabled = true;
+  const go = el('button', { className: 'pin-go' }) as HTMLButtonElement;
+  go.type = 'button';
+  go.setAttribute(o.goMarker, '');
+  go.setAttribute('aria-label', o.goLabel);
+  go.title = o.goLabel;
+  go.appendChild(arrowIcon());
+  go.disabled = true;
+  input.addEventListener('input', () => {
+    const digits = input.value.replace(/[^0-9]/g, '');
+    if (digits !== input.value) input.value = digits;
+  });
+  input.addEventListener('keydown', (e) => {
+    if ((e as KeyboardEvent).key !== 'Enter') return;
+    e.preventDefault();
+    go.click();
+  });
+  field.append(input, go);
+  field.hidden = true;
+  return { field, input, go };
+}
 
-  const errorLine = el('div', { className: 'deploycard-pin-error' }, 'Wrong PIN. Try again.');
+/** The red decline slider below the approve controls. A slide, not a tap,
+ *  so a declined card is never the result of a stray touch. */
+export function declineSlider(label: string, marker: string, onConfirm: () => void): HTMLElement {
+  const slider = slideToConfirm({ label, className: 'slider--halt approval-decline', onConfirm });
+  slider.setAttribute(marker, '');
+  return slider;
+}
+
+/** Shared interaction only; each card decides availability from its own state. */
+export function approvalControls(o: {
+  approveLabel: string; caption?: string; slideClass: string;
+  pinLabel: string; declineLabel: string;
+  onArmed: () => void; onPinSubmit: (pin: string) => void; onDecline?: () => void;
+  attrs: { slide: string; pin: string; submit: string; decline: string };
+}): {
+  slider: HTMLElement; pinField: HTMLElement; pinInput: HTMLInputElement; decline: HTMLElement | null;
+  refresh(state: {
+    armed: boolean; approveMovable: boolean; pinEnabled: boolean; submitEnabled: boolean;
+    declineVisible: boolean; declineMovable: boolean;
+  }): void;
+} {
+  const { field: pinField, input: pinInput, go: submit } = pinBox({
+    pinMarker: o.attrs.pin, goMarker: o.attrs.submit, goLabel: o.pinLabel,
+  });
+  submit.addEventListener('click', () => {
+    if (submit.disabled) return;
+    o.onPinSubmit(pinInput.value);
+  });
+  const slider = slideToConfirm({
+    label: o.approveLabel, caption: o.caption, className: o.slideClass,
+    onConfirm: () => {
+      o.onArmed();
+      pinInput.focus();
+    },
+  });
+  slider.setAttribute(o.attrs.slide, '');
+  const decline = o.onDecline
+    ? declineSlider(o.declineLabel, o.attrs.decline, o.onDecline)
+    : null;
+  return {
+    slider, pinField, pinInput, decline,
+    refresh(state) {
+      slider.hidden = state.armed;
+      pinField.hidden = !state.armed;
+      setSlideAvailable(slider, state.approveMovable);
+      pinInput.disabled = !state.pinEnabled;
+      submit.disabled = !state.submitEnabled;
+      if (decline) {
+        decline.hidden = !state.declineVisible;
+        setSlideAvailable(decline, state.declineMovable);
+      }
+    },
+  };
+}
+
+type ApproveSection = HTMLElement & { refreshControls(): void };
+
+/** Build once per card to preserve the slider and PIN entry across redraws.
+ *  Approve slider, then the red decline slider; once the approve slide
+ *  completes, the PIN box takes the approve slider's place and decline
+ *  remains below until the PIN is accepted. */
+function approveSection(card: DeployCardView, h: Handlers): HTMLElement {
+  const section = el('div', { className: 'deploycard-approve' }) as ApproveSection;
+  section.setAttribute('data-deploy-approve-section', '');
+
+  // Deploy approval installs as root and can replace the code holding keys.
+  const onDecline = h.onDeployDecline;
+  const controls = approvalControls({
+    approveLabel: SENTENCE.slide, caption: SENTENCE.caption, slideClass: 'slider--deploy',
+    pinLabel: SENTENCE.submit, declineLabel: SENTENCE.decline,
+    onArmed: () => {
+      section.setAttribute('data-armed', 'true');
+      section.refreshControls();
+    },
+    onPinSubmit: (pin) => h.onDeployApprove?.(card.request_id, pin),
+    onDecline: onDecline ? () => onDecline(card.request_id) : undefined,
+    attrs: { slide: 'data-deploy-slide', pin: 'data-deploy-pin', submit: 'data-deploy-submit', decline: 'data-deploy-decline' },
+  });
+  const { slider, pinField, pinInput, decline } = controls;
+  section.refreshControls = () => refreshDeployControls(section, controls);
+
+  const errorLine = el('div', { className: 'field-error' }, 'Wrong PIN. Try again.');
   errorLine.setAttribute('data-deploy-pin-error', '');
   errorLine.setAttribute('role', 'status');
   errorLine.hidden = true;
@@ -229,90 +432,42 @@ function approveSection(card: DeployCardView, h: Handlers): HTMLElement {
   verifyingLine.setAttribute('role', 'status');
   verifyingLine.hidden = true;
 
-  const submit = el('button', { className: 'btn btn--accent btn--wide' }, 'Confirm PIN and install') as HTMLButtonElement;
-  submit.setAttribute('data-deploy-submit', '');
-  submit.disabled = true;
+  pinInput.addEventListener('input', () => section.refreshControls());
 
-  const refresh = (): void => {
-    const armed = section.getAttribute('data-armed') === 'true';
-    const verifying = section.getAttribute('data-verifying') === 'true';
-    pinInput.disabled = !armed || verifying;
-    submit.disabled = !armed || verifying || pinInput.value.length === 0;
-  };
-
-  pinInput.addEventListener('input', () => {
-    const digits = pinInput.value.replace(/[^0-9]/g, '');
-    if (digits !== pinInput.value) pinInput.value = digits;
-    refresh();
-  });
-  submit.addEventListener('click', () => {
-    if (submit.disabled) return;
-    h.onDeployApprove?.(card.request_id, pinInput.value);
-  });
-
-  // The operator requires slide-then-PIN approval because deploys install as
-  // root and can replace the PWA code holding device keys. This intentionally
-  // differs from ordinary approval cards' tap interaction.
-  const slider = slideToConfirm({
-    label: SENTENCE.slide,
-    caption: 'Then enter the deploy PIN below',
-    className: 'slider--deploy',
-    onConfirm: () => {
-      section.setAttribute('data-armed', 'true');
-      refresh();
-      pinInput.focus();
-    },
-  });
-  slider.setAttribute('data-deploy-slide', '');
-
-  section.append(slider, pinField, errorLine, verifyingLine, submit);
+  section.append(slider, pinField, errorLine, verifyingLine);
+  if (decline) section.appendChild(decline);
+  section.refreshControls();
   return section;
+}
+
+/** One place decides what the approve section shows and allows, from the
+ *  attributes `applyContext` keeps current. */
+function refreshDeployControls(section: HTMLElement, controls: ReturnType<typeof approvalControls>): void {
+  const armed = section.getAttribute('data-armed') === 'true';
+  const verifying = section.getAttribute('data-verifying') === 'true';
+  const declining = section.getAttribute('data-declining') === 'true';
+  const approved = section.getAttribute('data-approved') === 'true';
+  controls.refresh({
+    armed, approveMovable: !declining,
+    pinEnabled: armed && !verifying && !declining,
+    submitEnabled: armed && !verifying && !declining && controls.pinInput.value.length > 0,
+    declineVisible: !approved, declineMovable: !verifying && !declining,
+  });
 }
 
 /** Update verification state without replacing the slider or PIN input. */
 function applyContext(wrap: HTMLElement, ctx: DeployContext): void {
-  const section = wrap.querySelector('[data-deploy-approve-section]') as HTMLElement | null;
+  const section = wrap.querySelector('[data-deploy-approve-section]') as ApproveSection | null;
   if (!section) return; // Results replace the approval section.
-  const pinInput = section.querySelector('[data-deploy-pin]') as HTMLInputElement;
-  const submit = section.querySelector('[data-deploy-submit]') as HTMLButtonElement;
   const errorLine = section.querySelector('[data-deploy-pin-error]') as HTMLElement;
   const verifyingLine = section.querySelector('[data-deploy-verifying]') as HTMLElement;
 
   section.setAttribute('data-verifying', String(Boolean(ctx.verifying)));
+  section.setAttribute('data-declining', String(Boolean(ctx.declining)));
+  section.setAttribute('data-approved', String(Boolean(ctx.approved)));
   verifyingLine.hidden = !ctx.verifying;
   errorLine.hidden = !ctx.pinError;
-
-  const armed = section.getAttribute('data-armed') === 'true';
-  pinInput.disabled = !armed || Boolean(ctx.verifying);
-  submit.disabled = !armed || Boolean(ctx.verifying) || pinInput.value.length === 0;
-}
-
-function targetsBlock(targets: DeployTarget[]): HTMLElement {
-  const block = el('div', { className: 'deploycard-targets' });
-  for (const t of targets) {
-    const row = el('div', { className: 'deploycard-target' });
-    row.setAttribute('data-deploy-target', t.name);
-    row.appendChild(el('span', {}, t.name));
-    row.appendChild(el('span', { className: 'deploycard-target-size' }, fileSize(t.bytes)));
-    block.appendChild(row);
-  }
-  return block;
-}
-
-/** Explicitly report a missing summary instead of leaving an unexplained blank.
- *  Commit claims are displayed separately in technical details. */
-function claimedBlock(card: DeployCardView): HTMLElement {
-  const block = el('div', { className: 'deploycard-claimed' });
-  block.setAttribute('data-deploy-claimed', '');
-  if (card.claimed_summary) {
-    const summary = el('div', { className: 'deploycard-claimed-summary' }, card.claimed_summary);
-    summary.setAttribute('data-deploy-claimed-summary', '');
-    block.appendChild(summary);
-  }
-  if (!card.claimed_summary) {
-    block.appendChild(el('div', { className: 'deploycard-claimed-summary' }, 'The stager sent no commit or summary.'));
-  }
-  return block;
+  section.refreshControls();
 }
 
 /** The inventory line counts install targets rather than describing them as individual files. */
@@ -321,44 +476,34 @@ function inventoryLine(targets: DeployTarget[]): string {
   return `${targets.length} ${targets.length === 1 ? 'target' : 'targets'} · ${fileSize(total)}`;
 }
 
-/** Reusing the card node preserves the native details element's expanded state. */
-function detailsBlock(card: DeployCardView): HTMLElement {
-  const details = el('details', { className: 'deploycard-details' });
-  details.setAttribute('data-deploy-details', '');
-  details.appendChild(el('summary', {}, 'Technical details'));
+/** The updater-measured facts and the stager's unverified claims, as text
+ *  behind the summary line's disclosure: the full hash for comparison with
+ *  the computer's logs, each target, the total, the serial, the claimed
+ *  commit, the staging time and the unverified origin hint. */
+function factsText(card: DeployCardView): string {
+  return [
+    `Bundle ${card.bundle_sha256}`,
+    ...card.targets.map((t) => `${t.name} ${fileSize(t.bytes)}`),
+    `Total ${inventoryLine(card.targets)}`,
+    `Serial ${card.serial}`,
+    ...(card.claimed_commit ? [card.claimed_commit] : []),
+    `Staged ${clockTime(card.staged_at)}`,
+    `Staging origin (unverified hint): ${card.provenance}`,
+  ].join('\n');
+}
 
-  const hashRow = el('div', { className: 'deploycard-row' });
-  hashRow.appendChild(el('span', { className: 'deploycard-label' }, 'Bundle'));
-  const hashVal = el('div', { className: 'deploycard-hash' });
-  const short = el('span', { className: 'deploycard-hash-short' }, card.short_hash);
-  short.setAttribute('data-deploy-hash-short', '');
-  const full = el('div', { className: 'deploycard-hash-full' }, card.bundle_sha256);
-  full.setAttribute('data-deploy-hash-full', '');
-  hashVal.append(short, full);
-  hashRow.appendChild(hashVal);
-  details.appendChild(hashRow);
-
-  details.appendChild(targetsBlock(card.targets));
-
-  // Keep unverified commit provenance in technical details, after the summary.
-  if (card.claimed_commit) {
-    const commit = el('div', { className: 'deploycard-commit' }, card.claimed_commit);
-    commit.setAttribute('data-deploy-claimed-commit', '');
-    details.appendChild(commit);
-  }
-
-  const staged = el('div', { className: 'deploycard-row' });
-  staged.appendChild(el('span', { className: 'deploycard-label' }, 'Staged'));
-  const stagedAt = el('span', {}, clockTime(card.staged_at));
-  stagedAt.setAttribute('data-deploy-staged', '');
-  staged.appendChild(stagedAt);
-  details.appendChild(staged);
-
-  const provenance = el('div', { className: 'deploycard-provenance' },
-    `Staging origin (unverified hint): ${card.provenance}`);
-  provenance.setAttribute('data-deploy-provenance', '');
-  details.appendChild(provenance);
-  return details;
+/** The summary line carries the card's one disclosure.
+ *  Keyed by request and serial so the facts
+ *  stay open across redraws and a rebuilt card while the card stays. */
+function claimedBlock(card: DeployCardView): HTMLElement {
+  const block = el('div', { className: 'deploycard-claimed' });
+  block.setAttribute('data-deploy-claimed', '');
+  const summary = el('span', { className: 'deploycard-claimed-summary' }, card.claimed_summary || SENTENCE.noSummary);
+  if (card.claimed_summary) summary.setAttribute('data-deploy-claimed-summary', '');
+  const facts = unfold({ key: `deploy-facts:${card.request_id}:${card.serial}`, message: summary, detail: factsText(card) });
+  facts.setAttribute('data-deploy-details', '');
+  block.appendChild(facts);
+  return block;
 }
 
 /** The deploy card keeps updater-measured bundle facts distinct from unverified stager claims.
@@ -367,7 +512,7 @@ export function renderDeployCard(card: DeployCardView, h: Handlers, ctx: DeployC
   const key = deployCardKey(card, ctx.result, ctx.checking);
   if (ctx.previous && ctx.previous.getAttribute('data-deploy-key') === key) {
     const exp = ctx.previous.querySelector('[data-deploy-expires]');
-    if (exp) exp.textContent = `Expires in ${countdown(card.expires_at, ctx.now)}`;
+    if (exp) exp.textContent = expiresText(card.expires_at, ctx.now);
     applyContext(ctx.previous, ctx);
     return ctx.previous;
   }
@@ -384,31 +529,18 @@ export function renderDeployCard(card: DeployCardView, h: Handlers, ctx: DeployC
   if (leadsWithWarning) wrap.appendChild(rollbackWarning(SENTENCE.lastRollbackFailed));
 
   const head = el('div', { className: 'deploycard-head' });
-  head.appendChild(el('span', { className: 'eyebrow' }, 'Update staged'));
-  const exp = el('span', { className: 'deploycard-expires' }, `Expires in ${countdown(card.expires_at, ctx.now)}`);
+  head.appendChild(el('span', { className: 'eyebrow' }, 'Deploy staged'));
+  const exp = el('span', { className: 'deploycard-expires' }, expiresText(card.expires_at, ctx.now));
   exp.setAttribute('data-deploy-expires', '');
   head.appendChild(exp);
   wrap.appendChild(head);
 
   wrap.appendChild(claimedBlock(card));
 
-  const inventory = el('div', { className: 'deploycard-inventory' }, inventoryLine(card.targets));
-  inventory.setAttribute('data-deploy-inventory', '');
-  wrap.appendChild(inventory);
-
-  const serialRow = el('div', { className: 'deploycard-row' });
-  serialRow.appendChild(el('span', { className: 'deploycard-label' }, 'Serial'));
-  const serialVal = el('span', { className: 'deploycard-serial-value' }, String(card.serial));
-  serialVal.setAttribute('data-deploy-serial-value', '');
-  serialRow.appendChild(serialVal);
-  wrap.appendChild(serialRow);
-
   const consequence = el('p', { className: 'deploycard-fine' },
     card.watchdog ? SENTENCE.withWatchdog : SENTENCE.withoutWatchdog);
   consequence.setAttribute('data-deploy-consequence', '');
   wrap.appendChild(consequence);
-
-  wrap.appendChild(detailsBlock(card));
 
   if (ctx.result) {
     wrap.append(...resultLines(ctx.result, leadsWithWarning));
@@ -416,6 +548,7 @@ export function renderDeployCard(card: DeployCardView, h: Handlers, ctx: DeployC
     wrap.appendChild(checkingLine());
   } else {
     wrap.appendChild(approveSection(card, h));
+    applyContext(wrap, ctx);
   }
 
   return wrap;

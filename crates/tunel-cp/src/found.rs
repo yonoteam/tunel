@@ -23,6 +23,7 @@
 //! shells and greps included, so it cannot identify Claude either and is not
 //! read for classification.
 
+use crate::launcher::stat_field;
 use std::path::{Path, PathBuf};
 
 /// Every found row id starts with this. A resident's own id never contains a
@@ -37,8 +38,6 @@ pub const FOUND_ID_PREFIX: &str = "found/";
 /// ([`TranscriptMode::CustomConfigDir`]).
 pub const MAX_PROC_LIST_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Reads `path`, or returns `None` if it cannot be read or is longer than
-/// [`MAX_PROC_LIST_BYTES`].
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut raw = Vec::new();
@@ -155,15 +154,10 @@ pub fn transcript_mode(argv: &[String], environ: &[u8]) -> TranscriptMode {
     }
 }
 
-/// `(ppid, starttime)` from `/proc/<pid>/stat`: fields 4 and 22, counted after
-/// the last `)` because `comm` may itself contain spaces and parentheses.
 fn stat_fields(proc_root: &Path, pid: i32) -> Option<(i32, u64)> {
     let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
-    let after_comm = &stat[stat.rfind(')')? + 1..];
-    // `after_comm` starts at field 3 (state).
-    let fields: Vec<&str> = after_comm.split_whitespace().collect();
-    let ppid = fields.get(4 - 3)?.parse().ok()?;
-    let start = fields.get(22 - 3)?.parse().ok()?;
+    let ppid = stat_field(&stat, 4)?.parse().ok()?;
+    let start = stat_field(&stat, 22)?.parse().ok()?;
     Some((ppid, start))
 }
 
@@ -236,7 +230,6 @@ fn found_one(proc_root: &Path, pid: i32, main_pid: i32) -> Option<FoundProcess> 
     })
 }
 
-/// Builds `found/<owner>/<pid>-<start_time>`.
 pub fn found_id(owner: &str, p: &FoundProcess) -> String {
     format!("{FOUND_ID_PREFIX}{owner}/{}-{}", p.pid, p.start_time)
 }

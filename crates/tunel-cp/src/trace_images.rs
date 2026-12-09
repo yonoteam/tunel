@@ -31,7 +31,6 @@
 /// type is a field the harness copied from the file, not one it checked.
 const MAX_SUBTYPE: usize = 16;
 
-/// `record` with every image replaced by its placeholder sentence.
 pub fn without_images(mut record: serde_json::Value) -> serde_json::Value {
     if let Some(content) = record
         .get_mut("message")
@@ -90,9 +89,6 @@ fn replace_image_block(block: &mut serde_json::Value) {
     *block = serde_json::json!({"type": "text", "text": text});
 }
 
-/// `Image (<type>, <size> KB) not shown.` for an image whose base64 is
-/// `base64_len` characters long and ends in `padding` `=` signs.
-///
 /// The size is the decoded size, rounded half up to whole KB and never shown
 /// as nothing: an image was there. A length that is not a multiple of four is
 /// not well-formed base64, and is read as three quarters of itself rather than
@@ -266,8 +262,6 @@ mod tests {
             image_placeholder(Some("image/svg+xml"), 4, 0),
             "Image (svg+xml, 1 KB) not shown."
         );
-        // Through the record: no media type, and a data string that is not
-        // a multiple of four, still become a placeholder and keep the record.
         let record = json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "content": [image("AAAAAAA", None)]},
         ]}});
@@ -291,12 +285,10 @@ mod tests {
         assert_eq!(without_images(no_image.clone()), no_image);
         let string_content = json!({"type": "user", "message": {"content": "typed words"}});
         assert_eq!(without_images(string_content.clone()), string_content);
-        // An image referenced by URL is not inline base64 and is not replaced.
         let by_url = json!({"message": {"content": [
             {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}},
         ]}});
         assert_eq!(without_images(by_url.clone()), by_url);
-        // A top-level result of another type keeps everything.
         let other_result = json!({"type": "user", "tool_use_result": {"type": "text", "file": {"base64": "AAAA"}}});
         assert_eq!(without_images(other_result.clone()), other_result);
         assert_eq!(without_images(json!(null)), json!(null));

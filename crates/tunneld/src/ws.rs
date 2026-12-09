@@ -4,6 +4,7 @@ use crate::session::{Effect, SessionState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
+use futures_util::FutureExt;
 use proto::frame::PROTO_V;
 use proto::identity::verify_pop;
 use proto::noise::{Handshake, Session};
@@ -13,6 +14,12 @@ use proto::payload::{
 use proto::wire::{ClientMsg, Hello, PairPayload, PairRefusal, PairRequestPayload, ServerMsg};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+fn poll_decision_once<F: std::future::Future>(job: std::pin::Pin<&mut F>) -> Option<F::Output> {
+    // Reach the FIFO gate even when the reader has spent its cooperative budget.
+    // Only this borrowed poll is unconstrained; pending jobs run cooperatively.
+    tokio::task::unconstrained(job).now_or_never()
+}
 
 pub async fn ws_handler(
     State(state): State<ServeState>,
@@ -99,9 +106,9 @@ const DEVICE_LIST: &str = proto::payload::DEVICE_LIST;
 
 const REVOKE_ACK: &str = proto::payload::REVOKE_ACK;
 
-/// The fingerprint length matches the full displayed fingerprint and the length
-/// used by `tunel-updated trust`. Human comparison requires both visible
-/// values, not a search over shorter attacker-chosen prefixes.
+/// The fingerprint length matches the one the desk `devices` and `revoke`
+/// commands use. Human comparison requires both visible values, not a search
+/// over shorter attacker-chosen prefixes.
 const FINGERPRINT_HEX: usize = 16;
 
 /// The frame uses the shared `DeviceRow` shape checked by the phone's
@@ -178,19 +185,7 @@ fn revoke_ack_frame(
 /// The frame uses sequence zero for unstored direct answers. A larger
 /// placeholder would make the app infer a backlog gap that does not exist.
 fn control_frame(kind: &str, body: serde_json::Value) -> proto::frame::Frame {
-    proto::frame::Frame {
-        v: PROTO_V,
-        channel: CONTROL.to_string(),
-        model_id: None,
-        seq: 0,
-        ts: proto::frame::now_ms(),
-        kind: kind.to_string(),
-        content_type: "application/json".to_string(),
-        body: Some(body),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    }
+    proto::frame::Frame::unsequenced(CONTROL, kind, None, Some(body))
 }
 
 async fn next_binary(socket: &mut WebSocket) -> anyhow::Result<Vec<u8>> {
@@ -456,8 +451,7 @@ async fn refuse_pairing(socket: &mut WebSocket, session: &mut Session, reason: P
 
 /// The approval wait is bounded by the pairing session lifetime, not handshake
 /// time. Connection closure drops the ticket and withdraws the request so a
-/// reloaded phone can retry. Daemon shutdown also ends the wait. Return a
-/// device on successful pairing, or `None` for an ended connection.
+/// reloaded phone can retry.
 async fn await_approval(
     socket: &mut WebSocket,
     session: &mut Session,
@@ -561,8 +555,8 @@ async fn connection(
             }
         }
     };
-    // Scope registry work before connection I/O. Retaining a `Registry`
-    // across an await would retain its cross-process lock during suspension.
+    // Retaining a `Registry` across an await would retain its cross-process
+    // lock during suspension.
     {
         let _guard = app.registry_lock.lock().await;
         // Use either synthetic or observed address recording. Do not overwrite
@@ -609,6 +603,8 @@ async fn connection(
     // gracefully and must not delay shutdown by their full timeout.
     let _open = shutdown.open_guard();
     let (direct_tx, mut direct_rx) = mpsc::channel::<ServerMsg>(64);
+    // Connection-owned jobs are reaped below and cancelled when it closes.
+    let mut decision_jobs = tokio::task::JoinSet::<anyhow::Result<()>>::new();
     app.direct
         .lock()
         .await
@@ -673,11 +669,33 @@ async fn connection(
                                 opened_app |= matches!(tc, proto::link::TunToCp::OpenApp { .. });
                                 // Record the reply route before sending so a fast answer cannot
                                 // arrive before its connection is registered.
-                                app.answers.stamp(&mut tc, conn, &direct_tx).await;
+                                app.answers.stamp(&mut tc, conn, &direct_tx, None).await;
                                 if let proto::link::TunToCp::TailRequest { device_id, channel, ask, tail, .. } = &tc {
                                     tracing::info!(%device_id, channel, conn, ask, tail, "tail subscribe received");
                                 }
                                 app.cp_tx.send(tc).await?
+                            }
+                            Effect::ToCpDroppable(tc) => {
+                                forward_droppable(&app.cp_tx, tc);
+                            }
+                            Effect::RangeToCp { mut msg, rid } => {
+                                app.answers.stamp(&mut msg, conn, &direct_tx, rid).await;
+                                app.cp_tx.send(msg).await?
+                            }
+                            Effect::ToUpdater(tc @ proto::update::TunToUpdater::Response { .. }) => {
+                                let app = app.clone();
+                                let mut job = Box::pin(async move {
+                                    app.deploy_decisions.forward(&app.updater_tx, tc).await?;
+                                    Ok(())
+                                });
+                                // Poll once without waiting: register this decision with the
+                                // FIFO request gate before reading a later decision. A task
+                                // takes over pending work without suspending the reader.
+                                if let Some(done) = poll_decision_once(job.as_mut()) {
+                                    done?;
+                                } else {
+                                    decision_jobs.spawn(job);
+                                }
                             }
                             // The updater queue exists even without `card_socket`. Configured
                             // connections drain through `cardlink`. Without configuration,
@@ -685,6 +703,26 @@ async fn connection(
                             // connect, this bounded queue can fill and suspend this device
                             // handler. See `cardlink`.
                             Effect::ToUpdater(tc) => app.updater_tx.send(tc).await?,
+                            Effect::DeployDecline { request_id, nonce } => {
+                                let app = app.clone();
+                                let direct = direct_tx.clone();
+                                let mut job = Box::pin(async move {
+                                    let cancelled = app.deploy_decisions.decline(&request_id).await;
+                                    let mut frame = control_frame("deploy_decline_answer", serde_json::json!({
+                                        "request_id": request_id, "nonce": nonce,
+                                        "result": if cancelled { "cancelled" } else { "refused" },
+                                    }));
+                                    frame.channel = proto::update::UPDATE.into();
+                                    let _ = direct.send(ServerMsg::Frame { frame }).await;
+                                    Ok(())
+                                });
+                                // Start the deadline and join the request gate in reader order.
+                                if let Some(done) = poll_decision_once(job.as_mut()) {
+                                    done?;
+                                } else {
+                                    decision_jobs.spawn(job);
+                                }
+                            }
                             // Reply only to this connection. Publishing a registry listing would
                             // broadcast it and assign a log position to a direct state query.
                             // Keep the registry in a scope with no awaits after construction so
@@ -762,6 +800,9 @@ async fn connection(
                             }
                         }
                     }
+                }
+                done = decision_jobs.join_next(), if !decision_jobs.is_empty() => {
+                    done.expect("a pending decision job")??;
                 }
                 live_frame = live.recv() => {
                     match live_frame {
@@ -852,12 +893,23 @@ async fn connection(
     result
 }
 
+/// Returns whether the message was queued. A diagnostics piece must never
+/// wait for room that controls are using; its number shows the gap.
+fn forward_droppable(tx: &mpsc::Sender<proto::link::TunToCp>, msg: proto::link::TunToCp) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::debug!(error = %err, "a diagnostics piece was dropped");
+            false
+        }
+    }
+}
+
 /// The cleanup timeout bounds the wait when the control-plane queue is full or
 /// disconnected. If the notice times out, log its loss. The opened app then
 /// needs another stop path because its disconnect grace never began.
 const CONNECTION_GONE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Wait up to `limit` for queue room before dropping `ConnectionGone`.
 /// Its receipt starts the app's disconnect grace period.
 async fn tell_connection_gone(
     cp_tx: &mpsc::Sender<proto::link::TunToCp>,
@@ -882,6 +934,70 @@ async fn tell_connection_gone(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn decision_initial_poll_registers_its_gate_with_exhausted_budget() {
+        tokio::spawn(async {
+            let gate = tokio::sync::Mutex::new(());
+            let held = gate.lock().await;
+            let mut first = Box::pin(gate.lock());
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+            assert!(poll_decision_once(first.as_mut()).is_none());
+            assert!(
+                !tokio::task::coop::has_budget_remaining(),
+                "the initial poll must restore the reader's exhausted budget"
+            );
+            drop(held);
+
+            // Poll the later worker first, with budget available, without
+            // relying on which spawned worker the runtime schedules first.
+            let mut second = Box::pin(gate.lock());
+            assert!(
+                tokio::task::unconstrained(second.as_mut())
+                    .now_or_never()
+                    .is_none(),
+                "a later decision overtook the initial poll's gate registration"
+            );
+            let first_guard = tokio::task::unconstrained(first.as_mut())
+                .now_or_never()
+                .expect("the first decision owns the released gate");
+            assert!(
+                tokio::task::unconstrained(second.as_mut())
+                    .now_or_never()
+                    .is_none(),
+                "the second decision must wait for the first to finish"
+            );
+            drop(first_guard);
+            assert!(
+                tokio::task::unconstrained(second.as_mut())
+                    .now_or_never()
+                    .is_some(),
+                "the second decision acquires the gate after the first finishes"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn a_full_queue_drops_a_piece_without_waiting() {
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(forward_droppable(
+            &tx,
+            proto::link::TunToCp::ConnectionGone { conn: 1 }
+        ));
+        assert!(!forward_droppable(
+            &tx,
+            proto::link::TunToCp::ConnectionGone { conn: 2 }
+        ));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(proto::link::TunToCp::ConnectionGone { conn: 1 })
+        );
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn connection_gone_waits_for_a_full_queue_to_drain() {

@@ -47,15 +47,14 @@ it('requires independently corroborated owner identity and projects unidentified
   expect([unidentified.title, unidentified.stateWord, unidentified.harness, unidentified.native?.owner]).toEqual(['Unidentified sub-agent', 'unknown', 'codex', { id: 'owner', name: 'Owner', scope: 'unknown' }]);
 });
 
-it('projects navigation, channel gaps, reported model and pending switch together', () => {
+it('projects navigation, reported model and pending switch together', () => {
   const state = withRows(activityRow('root', { harness_model: 'old' })).state;
   const result = projectSession({ ...input, state: {
     ...state,
     navigation: { ...state.navigation, conversationPane: 'spawned', spawnedStack: ['owner'] },
-    trace: { ...state.trace, gaps: new Map([['trace/root', { channel: 'trace/root', from: 1, to: 4, count: 4 }]]) },
     lifecycle: { ...state.lifecycle, harnessModelSwitches: new Map([['root', { state: 'pending', asked: 'new', wasReported: 'old' }]]) },
   } });
-  expect([result.backTarget, result.gap, result.harnessModel, result.switchingTo]).toEqual(['conversation', { count: 4 }, 'old', 'new']);
+  expect([result.backTarget, result.harnessModel, result.switchingTo]).toEqual(['conversation', 'old', 'new']);
   const fallback = projectSession({ ...input, state: {
     ...state, link: { connState: 'offline' },
     activity: { ...state.activity, models: [activityRow('root', { state: 'stopped' })] },

@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 
 #[test]
 fn a_claude_that_cannot_be_run_names_its_binary_the_way_every_harness_does() {
-    // Both harnesses write `harness_bin`, and no view renders the field, so
-    // this assertion is the only check that the two keep one name for it.
     // The operator reads this record when a resident never produced output,
     // and a field named two ways is wrong in one of them.
     let args = StartArgs {
@@ -32,6 +30,14 @@ fn a_claude_that_cannot_be_run_names_its_binary_the_way_every_harness_does() {
     assert!(
         record.get("claude_bin").is_none(),
         "the record went back to a second word for the binary: {record}"
+    );
+    assert_eq!(
+        serde_json::to_string(&failure.records).unwrap(),
+        r#"[{"op":"trace","model_id":"tunel-abcd","record":{"error":"No such file or directory (os error 2)","harness_bin":"/nonexistent/claude","subtype":"harness_failed","type":"tunel"}},{"op":"exited","model_id":"tunel-abcd","code":127}]"#
+    );
+    assert_eq!(
+        format!("{:#}", failure.error),
+        "could not run the harness \"/nonexistent/claude\": No such file or directory (os error 2)"
     );
 }
 
@@ -124,6 +130,8 @@ fn an_unmeasured_exact_coordinator_echo_does_not_claim_harness_acceptance() {
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     source.classify(
         &serde_json::json!({
@@ -273,6 +281,8 @@ fn explicit_echo_compatibility_gate_accepts_only_the_exact_coordinator_user_echo
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     source.classify(
         &serde_json::json!({
@@ -300,6 +310,259 @@ fn explicit_echo_compatibility_gate_accepts_only_the_exact_coordinator_user_echo
     let written = what_the_harness_saw(sink, recorder);
     let written: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
     assert_eq!(written["message"]["content"][0]["text"], envelope);
+}
+
+/// A `Source` over a harness that writes nothing, so a test can hand
+/// `classify` the records it wants in the order it wants.
+fn a_source_over(sink: Arc<Sink>) -> Source {
+    let mut talker = a_child_that_says("");
+    Source {
+        model_id: "resident-1".into(),
+        authority_generation: None,
+        authority_revision: None,
+        lines: stdout_lines(talker.stdout.take().expect("piped stdout"), talker.id()),
+        child: talker,
+        sink,
+        queue: VecDeque::new(),
+        poller: ContextPoller::new(),
+        children: children::Children::default(),
+        mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
+    }
+}
+
+/// Claude 2.1.332's echo of a line written to its stdin under
+/// `--replay-user-messages`: the same `message`, with `parent_tool_use_id:
+/// null` and `isReplay: true` added (measured 30 November 2026, chat lines in
+/// tunel's own shape; the session id, uuid and timestamp it also carries are
+/// left out because nothing reads them).
+fn replay_of(line: &str) -> serde_json::Value {
+    let mut echo: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
+    echo["parent_tool_use_id"] = serde_json::Value::Null;
+    echo["isReplay"] = serde_json::json!(true);
+    echo
+}
+
+/// The two user records a `/compact` writes on 2.1.332, as measured: the
+/// summary, which is not a replay, and the local command's output, which is
+/// marked as one although nothing wrote it. The summary text is shortened.
+const MEASURED_COMPACTION_SUMMARY: &str = r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."},"parent_tool_use_id":null,"isReplay":false,"isSynthetic":true}"#;
+const MEASURED_LOCAL_COMMAND_OUTPUT: &str = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"},"parent_tool_use_id":null,"isReplay":true}"#;
+
+fn traced(queue: &VecDeque<ShimToCp>) -> Vec<&serde_json::Value> {
+    queue
+        .iter()
+        .filter_map(|m| match m {
+            ShimToCp::Trace { record, .. } => Some(record),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_replayed_copy_of_a_line_tunel_wrote_is_not_traced() {
+    let (sink, _recorder) = sink_over_a_pipe("resident-1");
+    let mut source = a_source_over(Arc::new(sink));
+    let notice = tunel_cp::adapter::grant_outcome_notice_text(
+        "grant-operation-1",
+        &tunel_cp::grant::GrantResolution::DesiredRegistered,
+    );
+    for text in [
+        "please run the tests",
+        notice.as_str(),
+        "/model sonnet",
+        "/compact",
+    ] {
+        source.classify(&replay_of(&user_message_line(text)).to_string());
+        let traced = traced(&source.queue);
+        assert!(
+            traced.is_empty(),
+            "the replayed copy of {text:?} reached the trace: {traced:?}"
+        );
+    }
+}
+
+#[test]
+fn the_compaction_summary_and_local_command_output_are_still_traced() {
+    let (sink, _recorder) = sink_over_a_pipe("resident-1");
+    let mut source = a_source_over(Arc::new(sink));
+    for line in [MEASURED_COMPACTION_SUMMARY, MEASURED_LOCAL_COMMAND_OUTPUT] {
+        source.classify(line);
+        let expected: serde_json::Value = serde_json::from_str(line).unwrap();
+        let traced = traced(&source.queue);
+        assert_eq!(
+            traced,
+            vec![&expected],
+            "the record must reach the trace unchanged"
+        );
+        source.queue.clear();
+    }
+}
+
+#[test]
+fn a_sub_agent_record_with_is_replay_is_still_routed() {
+    let (sink, _recorder) = sink_over_a_pipe("owner");
+    let mut source = a_source_over(Arc::new(sink));
+    source.model_id = "owner".into();
+    source.classify(r#"{"type":"system","subtype":"init","session_id":"S","model":"m"}"#);
+    source.classify(
+        r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"tu1","description":"seq-a","task_type":"local_agent","spawn_depth":1,"session_id":"S"}"#,
+    );
+    source.queue.clear();
+    for line in [
+        r#"{"type":"user","parent_tool_use_id":"tu1","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"child prompt"}]}}"#,
+        r#"{"type":"user","parent_tool_use_id":null,"agent_id":"a1","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"child prompt"}]}}"#,
+        r#"{"type":"user","parent_tool_use_id":"tu1","agent_id":"a1","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"child prompt"}]}}"#,
+    ] {
+        source.classify(line);
+        let routed: Vec<_> = source.queue.drain(..).collect();
+        assert!(
+            matches!(routed.as_slice(), [ShimToCp::NativeEvent { envelope, .. }]
+                if envelope.native_agent_id == "a1"),
+            "a sub-agent's record was not routed to the child: {line} -> {routed:?}"
+        );
+    }
+}
+
+#[test]
+fn replayed_control_lines_leave_their_outcomes_intact() {
+    let stream = [
+        replay_of(&user_message_line("/model sonnet")).to_string(),
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"Set model to `Sonnet 5.5` for this session only"}"#.to_string(),
+        replay_of(&user_message_line("/compact")).to_string(),
+        r#"{"type":"system","subtype":"status","status":"compacting"}"#.to_string(),
+        r#"{"type":"system","subtype":"status","status":null,"compact_result":"success"}"#.to_string(),
+        MEASURED_COMPACTION_SUMMARY.to_string(),
+        MEASURED_LOCAL_COMMAND_OUTPUT.to_string(),
+        r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#.to_string(),
+    ];
+    // Over a recording stdin, because each `result` makes the shim write a
+    // context poll, and a harness that had closed its input would stop the
+    // session there.
+    let (sink, _recorder) = sink_over_a_pipe("tunel-abcd");
+    let mut source = a_source_over(Arc::new(sink));
+    *source.sink.pending_harness_model.lock().unwrap() = Some("switch-1".into());
+    *source.sink.pending_compact.lock().unwrap() = Some("compact-1".into());
+    for line in &stream {
+        source.classify(line);
+    }
+    let seen: Vec<_> = source.queue.drain(..).collect();
+    assert!(
+        seen.iter().any(|m| matches!(
+            m,
+            ShimToCp::HarnessModelOutcome { nonce, ok: true, busy: false, .. } if nonce == "switch-1"
+        )),
+        "the switch did not settle on its result: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|m| matches!(
+            m,
+            ShimToCp::CompactOutcome { nonce, ok: true, busy: false, .. } if nonce == "compact-1"
+        )),
+        "the compaction did not settle on its status: {seen:?}"
+    );
+    let echoes: Vec<_> = seen
+        .iter()
+        .filter(|m| {
+            matches!(m, ShimToCp::Trace { record, .. }
+            if record["isReplay"] == true
+                && ["/model sonnet", "/compact"]
+                    .contains(&record["message"]["content"][0]["text"].as_str().unwrap_or("")))
+        })
+        .collect();
+    assert!(
+        echoes.is_empty(),
+        "a control line's echo was traced: {echoes:?}"
+    );
+    let user_records = seen
+        .iter()
+        .filter(|m| matches!(m, ShimToCp::Trace { record, .. } if record["type"] == "user"))
+        .count();
+    assert_eq!(
+        user_records, 2,
+        "the summary and the local command's output stay: {seen:?}"
+    );
+}
+
+#[test]
+fn an_echo_for_an_evicted_or_repeated_coordinator_message_is_not_traced() {
+    let mut recorder = a_recording_child();
+    let sink = Arc::new(Sink::new(
+        recorder.stdin.take().expect("piped stdin"),
+        "resident-1".into(),
+        true,
+    ));
+    let envelope =
+        |n: usize| format!("[tunel-message:message-{n}]\nMessage from Planner: step {n}.");
+    for n in 0..=MAX_PENDING_RESIDENT_MESSAGES {
+        sink.deliver(&CpToShim::ResidentMessage {
+            message_id: format!("message-{n}"),
+            request_id: format!("message-{n}"),
+            text: envelope(n),
+        })
+        .expect("the fake harness stdin accepts the request");
+    }
+    let evicted = {
+        let pending = sink.pending_resident_messages.lock().unwrap();
+        (0..=MAX_PENDING_RESIDENT_MESSAGES)
+            .find(|n| !pending.contains_key(&format!("message-{n}")))
+            .expect("one message left the table")
+    };
+    let kept = (evicted + 1) % (MAX_PENDING_RESIDENT_MESSAGES + 1);
+    let mut source = a_source_over(Arc::clone(&sink));
+
+    source.classify(&replay_of(&user_message_line(&envelope(evicted))).to_string());
+    assert!(
+        source.queue.is_empty(),
+        "an echo whose entry was evicted is neither settled nor traced: {:?}",
+        source.queue
+    );
+
+    let kept_echo = replay_of(&user_message_line(&envelope(kept))).to_string();
+    source.classify(&kept_echo);
+    assert!(matches!(
+        source.queue.pop_front(),
+        Some(ShimToCp::ResidentMessageOutcome {
+            message_id,
+            outcome: tunel_cp::adapter::ResidentMessageOutcome::HarnessAccepted,
+            ..
+        }) if message_id == format!("message-{kept}")
+    ));
+    source.classify(&kept_echo);
+    assert!(
+        source.queue.is_empty(),
+        "a repeated coordinator echo is neither settled again nor traced: {:?}",
+        source.queue
+    );
+    source.wait();
+    drop(source);
+    let sink = Arc::try_unwrap(sink).unwrap_or_else(|_| panic!("source released its sink"));
+    let _ = what_the_harness_saw(sink, recorder);
+}
+
+#[test]
+fn a_repeated_or_late_replay_of_the_same_line_is_not_traced() {
+    let (sink, _recorder) = sink_over_a_pipe("resident-1");
+    let mut source = a_source_over(Arc::new(sink));
+    let echo = replay_of(&user_message_line("please run the tests")).to_string();
+    source.classify(&echo);
+    source.classify(&echo);
+    source.classify(
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ACK"}]}}"#,
+    );
+    source.classify(r#"{"type":"result","subtype":"success","is_error":false,"result":"ACK"}"#);
+    // Late: after the turn it started has ended.
+    source.classify(&echo);
+    let kinds: Vec<_> = traced(&source.queue)
+        .into_iter()
+        .map(|r| r["type"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["assistant", "result"],
+        "only the turn's own records are traced"
+    );
 }
 
 /// An approval decision is not sent as a user message. The harness is
@@ -333,9 +596,9 @@ fn an_approval_decision_is_encoded_as_this_harness_control_channel_reads_it() {
 #[test]
 fn one_line_of_output_is_allowed_to_be_more_than_one_message() {
     let line = r#"{"type":"system","subtype":"init","session_id":"fake-session-1"}"#;
-    // This test checks the mapping, not input failure, so the startup poll
-    // and the poll that `init` triggers are consumed before the input pipe
-    // closes. A `printf`-only fixture would race those writes and could add
+    // This test checks the mapping, not input failure, so the startup poll,
+    // the catalogue request and the poll that `init` triggers are consumed
+    // before the input pipe closes. A `printf`-only fixture would race those writes and could add
     // `harness_input_unavailable` to the three mapped init messages.
     let child = std::process::Command::new("node")
         .arg("-e")
@@ -348,6 +611,9 @@ fn one_line_of_output_is_allowed_to_be_more_than_one_message() {
             lines.on('line', line => {
                 const request = JSON.parse(line);
                 assert.equal(request.type, 'control_request');
+                // The catalogue request written at spawn goes unanswered here,
+                // as an older Claude may leave it.
+                if (request.request.subtype === 'list_models') return;
                 assert.equal(request.request.subtype, 'get_context_usage');
                 if (++polls === 1) process.stdout.write(process.argv[1] + '\n');
                 else { clearTimeout(deadline); lines.close(); process.exit(0); }
@@ -451,6 +717,8 @@ fn private_spawn_permission_bypasses_cards_but_ordinary_permissions_do_not() {
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     source.mcp = true;
     source.classify(r#"{"type":"control_request","request_id":"spawn-permission","request":{"subtype":"can_use_tool","tool_name":"mcp__tunel__launch_resident","input":{"name":"child","harness":"claude-code","dir":"/workspace","prompt":"task"}}}"#);
@@ -491,6 +759,8 @@ fn a_refusal_the_harness_is_blocked_on_does_not_wait_on_the_control_plane() {
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     match source.next_message() {
         Some(ShimToCp::Trace { record, .. }) => {
@@ -650,8 +920,7 @@ fn a_control_message_that_is_not_a_request_is_traced_like_anything_else() {
     }
 }
 
-/// Checks `classify_line_with` with a poller that created the id in
-/// question. The answer is tens of kilobytes of `/context` breakdown, and
+/// The answer is tens of kilobytes of `/context` breakdown, and
 /// tracing it would store it and send it to every device on every reading.
 #[test]
 fn a_control_response_answering_our_own_poll_is_not_traced_verbatim() {
@@ -684,9 +953,6 @@ fn a_control_response_answering_our_own_poll_is_not_traced_verbatim() {
     }
 }
 
-/// Only a response whose id this shim created is intercepted. Every other
-/// record, including a `control_response` naming an id this shim did not
-/// create, is traced unchanged.
 #[test]
 fn a_control_response_we_did_not_ask_for_is_still_traced_like_anything_else() {
     let mut poller = ContextPoller::new();
@@ -764,9 +1030,7 @@ fn sink_over_a_pipe(model_id: &str) -> (Sink, RecordedWrites) {
 
 /// `Sink::deliver` runs on the control-plane reader thread, and its only
 /// route to the link is the main loop calling `Source::next_message`, which
-/// is usually blocked reading the harness's stdout. The test checks both
-/// that the answer comes back through the outbound queue and that nothing is
-/// written to the harness's stdin.
+/// is usually blocked reading the harness's stdout.
 #[test]
 fn a_compact_while_a_turn_is_running_answers_busy_without_touching_the_harness() {
     let (sink, stdin) = sink_over_a_pipe("tunel-abcd");
@@ -788,8 +1052,7 @@ fn a_compact_while_a_turn_is_running_answers_busy_without_touching_the_harness()
     );
 }
 
-/// A compact when no turn is running writes `/compact` as an ordinary user
-/// message and queues no answer. The outcome comes later, from the
+/// The outcome comes later, from the
 /// harness's own record.
 #[test]
 fn a_compact_while_idle_writes_compact_to_the_harness_and_answers_nothing_yet() {
@@ -819,8 +1082,6 @@ fn a_turn_ends_on_the_result_record_and_not_on_the_assistant_message() {
     assert!(!turn.is_running());
 }
 
-/// The stdout loop recognises the outcome record of a compaction this shim
-/// requested, and ignores one the harness ran on its own.
 #[test]
 fn a_successful_compaction_status_becomes_the_outcome_of_the_pending_compact() {
     let (_sink, mut source) = session_over(
@@ -913,6 +1174,8 @@ fn polled_after(line: &str) -> String {
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     while source.next_message().is_some() {}
     // The recorder is a background thread reading a real pipe, so a poll
@@ -1070,9 +1333,7 @@ fn a_model_switch_reaches_the_harness_as_a_model_message() {
 
 /// A switch while a turn runs is answered `busy`, as a compact is. A
 /// `/model` line arriving mid-turn has unmeasured effects, and one arriving
-/// just after a compaction turn starts is folded into the summary. The test
-/// checks that the answer comes back through the outbound queue and that
-/// nothing is written to the harness's stdin.
+/// just after a compaction turn starts is folded into the summary.
 #[test]
 fn a_model_switch_while_a_turn_is_running_answers_busy_without_touching_the_harness() {
     let (sink, stdin) = sink_over_a_pipe("tunel-abcd");
@@ -1132,9 +1393,6 @@ fn the_measured_answer_to_a_switch_becomes_an_ok_outcome_carrying_its_sentence()
 /// no refusal sentence to test and none is guessed. The test pins the
 /// direction in which the parser fails: an answer it does not recognise is a
 /// failure carrying whatever was said, never a success.
-///
-/// The three shapes are an unknown sentence, a result the harness marked as
-/// an error, and a result with no text.
 #[test]
 fn an_answer_that_cannot_be_read_as_an_outcome_is_a_failure_and_never_a_success() {
     for (line, expected_detail) in [
@@ -1285,8 +1543,6 @@ fn a_chosen_model_reaches_the_harness_on_its_argv() {
     );
 }
 
-/// A sub-agent's lines, and the harness's task records about it, reach the
-/// control plane as native events and never as the owner's trace.
 #[test]
 fn a_childs_records_never_reach_the_owners_trace() {
     let (sink, _recorder) = sink_over_a_pipe("owner");
@@ -1302,6 +1558,8 @@ fn a_childs_records_never_reach_the_owners_trace() {
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     source.classify(r#"{"type":"system","subtype":"init","session_id":"S","model":"m"}"#);
     source.queue.clear();
@@ -1329,5 +1587,6 @@ fn a_childs_records_never_reach_the_owners_trace() {
         if envelope.native_agent_id == "a1" && envelope.harness_session_id == "S")));
 }
 
+mod catalogue;
 mod heartbeats;
 mod replay;

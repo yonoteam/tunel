@@ -3,10 +3,7 @@ use tunel_cp::exchange::{
     CoordinatorPrincipal, ExchangeMetadata, ExchangeRegistry, ExchangeRegistryLimits,
     ReplyPrincipal,
 };
-use tunel_cp::testing::{
-    coordinator_principal_for_test, independent_reply_principal_for_test,
-    native_reply_principal_for_test,
-};
+use tunel_cp::testing::{coordinator_principal_for_test, independent_reply_principal_for_test};
 
 fn coordinator(model_id: &str) -> CoordinatorPrincipal {
     coordinator_principal_for_test(model_id, true).unwrap()
@@ -47,6 +44,48 @@ fn coordinator_capability_and_participants_are_bound_durably() {
 }
 
 #[test]
+fn an_independent_principal_is_stored_in_the_encoding_existing_files_carry() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_dir = temp.path().join("store");
+    let mut exchanges = ExchangeRegistry::open(&store_dir).unwrap();
+    exchanges
+        .begin_coordinator_exchange(&coordinator("coordinator"), "worker", independent("worker"))
+        .unwrap();
+    drop(exchanges);
+
+    let file: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(ExchangeRegistry::path_under_store(&store_dir)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        file["bindings"][0]["reply_principal"],
+        serde_json::json!({"kind": "independent", "native": {"model_id": "worker"}})
+    );
+}
+
+#[test]
+fn a_file_in_the_existing_independent_format_loads_and_authorizes_its_recipient() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_dir = temp.path().join("store");
+    let path = ExchangeRegistry::path_under_store(&store_dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"version":1,"bindings":[{"exchange_id":"exchange-1","coordinator_id":"coordinator","recipient_id":"worker","message_id":null,"reply_principal":{"kind":"independent","native":{"model_id":"worker"}}}],"forgotten_participants":[]}"#,
+    )
+    .unwrap();
+
+    let exchanges = ExchangeRegistry::open(&store_dir).unwrap();
+    let metadata = exchanges
+        .authorize_reply("exchange-1", &independent("worker"))
+        .unwrap();
+    assert_eq!(metadata.coordinator_id, "coordinator");
+    assert!(exchanges
+        .authorize_reply("exchange-1", &independent("other"))
+        .is_err());
+}
+
+#[test]
 fn only_the_bound_recipient_can_reply_to_an_exchange() {
     let temp = tempfile::tempdir().unwrap();
     let coordinator = coordinator("coordinator");
@@ -65,94 +104,6 @@ fn only_the_bound_recipient_can_reply_to_an_exchange() {
     assert!(exchanges
         .authorize_reply(&metadata.exchange_id, &independent("unrelated"))
         .is_err());
-}
-
-#[test]
-fn native_reply_requires_a_verified_current_per_agent_origin() {
-    let temp = tempfile::tempdir().unwrap();
-    let coordinator = coordinator("coordinator");
-    let mut exchanges = ExchangeRegistry::open(&temp.path().join("store")).unwrap();
-    let verified = native_reply_principal_for_test(
-        "native-virtual-id",
-        "execution-owner",
-        "owner-epoch-4",
-        "native-agent-9",
-        "run-generation-2",
-        1,
-    )
-    .unwrap();
-
-    let metadata = exchanges
-        .begin_coordinator_exchange(&coordinator, "native-virtual-id", verified.clone())
-        .unwrap();
-    drop(exchanges);
-    let exchanges = ExchangeRegistry::open(&temp.path().join("store")).unwrap();
-    assert_eq!(
-        exchanges
-            .authorize_reply(&metadata.exchange_id, &verified)
-            .unwrap(),
-        metadata
-    );
-
-    assert!(native_reply_principal_for_test(
-        "native-virtual-id",
-        "execution-owner",
-        "owner-epoch-4",
-        "native-agent-9",
-        "run-generation-2",
-        2,
-    )
-    .is_err());
-    let owner_only = independent("execution-owner");
-    assert!(exchanges
-        .authorize_reply(&metadata.exchange_id, &owner_only)
-        .is_err());
-}
-
-#[test]
-fn native_origin_is_bound_to_its_owner_epoch_and_run_generation() {
-    let temp = tempfile::tempdir().unwrap();
-    let coordinator = coordinator("coordinator");
-    let mut exchanges = ExchangeRegistry::open(&temp.path().join("store")).unwrap();
-    let current = native_reply_principal_for_test(
-        "native-virtual-id",
-        "execution-owner",
-        "owner-epoch-4",
-        "native-agent-9",
-        "run-generation-2",
-        1,
-    )
-    .unwrap();
-    let metadata = exchanges
-        .begin_coordinator_exchange(&coordinator, "native-virtual-id", current)
-        .unwrap();
-    drop(exchanges);
-    let exchanges = ExchangeRegistry::open(&temp.path().join("store")).unwrap();
-
-    for stale in [
-        native_reply_principal_for_test(
-            "native-virtual-id",
-            "execution-owner",
-            "owner-epoch-5",
-            "native-agent-9",
-            "run-generation-2",
-            1,
-        )
-        .unwrap(),
-        native_reply_principal_for_test(
-            "native-virtual-id",
-            "execution-owner",
-            "owner-epoch-4",
-            "native-agent-9",
-            "run-generation-3",
-            1,
-        )
-        .unwrap(),
-    ] {
-        assert!(exchanges
-            .authorize_reply(&metadata.exchange_id, &stale)
-            .is_err());
-    }
 }
 
 #[test]
@@ -279,6 +230,30 @@ fn malformed_or_ambiguous_exchange_history_fails_closed_on_load() {
         .unwrap()
         .remove("forgotten_participants");
     std::fs::write(&path, serde_json::to_vec(&missing_tombstone_field).unwrap()).unwrap();
+    assert!(ExchangeRegistry::open(&store_dir).is_err());
+
+    // A principal of the removed native kind, complete and valid as the old
+    // writer stored it, is refused rather than skipped.
+    let mut native = serde_json::from_slice::<serde_json::Value>(&valid_file).unwrap();
+    native["bindings"][0]["reply_principal"] = serde_json::json!({
+        "kind": "native",
+        "native": {
+            "model_id": "recipient",
+            "owner_id": "execution-owner",
+            "owner_epoch": "owner-epoch-4",
+            "native_agent_id": "native-agent-9",
+            "run_generation": "run-generation-2",
+            "tool_origin": {
+                "version": 1,
+                "model_id": "recipient",
+                "owner_id": "execution-owner",
+                "owner_epoch": "owner-epoch-4",
+                "native_agent_id": "native-agent-9",
+                "run_generation": "run-generation-2"
+            }
+        }
+    });
+    std::fs::write(&path, serde_json::to_vec(&native).unwrap()).unwrap();
     assert!(ExchangeRegistry::open(&store_dir).is_err());
 }
 

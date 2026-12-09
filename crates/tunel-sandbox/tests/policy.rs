@@ -255,7 +255,6 @@ fn a_restriction_private_tmp_would_cover_is_refused() {
     }
     let cover = "tunel-sandbox-policy 1\nready resident\ncredentials-hide /tmp/creds\nprivate-tmp /store/t /store/v\n";
     refused(cover);
-    // Without private tmp mounts, these restrictions can take effect.
     parse(&with("rw /tmp/x\nhide /var/tmp/y\n")).expect("no private tmp");
     // Compare path components rather than text prefixes.
     parse(&with(&format!("{pt}rw /tmpfoo\nhide /var/tmpx\n"))).expect("not under /tmp");

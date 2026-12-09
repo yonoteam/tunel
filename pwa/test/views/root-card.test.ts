@@ -58,3 +58,23 @@ test('the × on a red root line reports which request was put away', () => {
   expect(running.textContent).toBe('Running as root…');
   expect(running.querySelector('[data-dismiss]')).toBeNull();
 });
+
+// Mutation: drop `setSlideAvailable(slider, …)` in `refreshControls`.
+test('while a decline is on its way the approve slider does not move either', () => {
+  const h = { onRootApprove: () => {}, onRootDecline: () => {} } as unknown as Handlers;
+  const card = renderRootCard(CARD, { card: CARD, inFlight: true }, h, null);
+  const approve = card.querySelector('[data-root-slide]')!;
+  const decline = card.querySelector('[data-root-decline]')!;
+  expect(approve.getAttribute('aria-disabled')).toBe('true');
+  expect(decline.getAttribute('aria-disabled')).toBe('true');
+  const idle = renderRootCard({ ...CARD, request_id: 'rr-2' }, { card: { ...CARD, request_id: 'rr-2' } }, h, null);
+  expect(idle.querySelector('[data-root-slide]')!.getAttribute('aria-disabled')).toBe('false');
+});
+
+// Mutation: always draw the decline slider.
+test('the decline slider is drawn only when it can act', () => {
+  const without = renderRootCard(CARD, { card: CARD }, handlers([]), null);
+  expect(without.querySelector('[data-root-decline]')).toBeNull();
+  const withIt = renderRootCard(CARD, { card: CARD }, { onRootApprove: () => {}, onRootDecline: () => {} } as unknown as Handlers, null);
+  expect(withIt.querySelector('[data-root-decline]')).not.toBeNull();
+});

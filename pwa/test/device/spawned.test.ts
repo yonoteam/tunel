@@ -4,8 +4,11 @@
 // message must remain visible through that rebuild and a two-second interval
 // with no arrivals.
 import { test, expect, afterEach } from 'vitest';
-import { deviceStory, deviceReady, teardownLiveDeviceStory } from './screen.js';
+import { deviceStory, deviceReady, HOME_SCREEN, teardownLiveDeviceStory } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { assertEarlierSpacerSwap } from './history-spacer-proof.js';
 import { testWindow } from '../helpers/test-window.js';
 
 afterEach(async () => {
@@ -37,24 +40,53 @@ runIf('a child\'s message survives a tail rebuild and a quiet window', async () 
     expect(await page.locator('[data-session-title]').textContent()).toBe('sib-a');
     expect(await screen.text()).toMatch(/task from parent/i);
 
-    const rebuilds = async () => Number(await page.locator('[data-tail]').getAttribute('data-tail-rebuilds') ?? 0);
-    const before = await rebuilds();
-    // Reactivating the same children advances this child’s generation and rebuilds
-    // its tail.
+    const childRows = () => page.locator('[data-tail] > [data-history-row]', { hasText: CHILD_WORDS })
+      .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-history-row')));
+    const before = new Set(await childRows());
     await stack.emitRecord(ownerId, 'spawn-two-children');
-    await expect.poll(rebuilds, { timeout: 15_000 }).toBeGreaterThan(before);
-    const reason = await page.locator('[data-tail]').getAttribute('data-tail-rebuild');
+    await screen.waitFor(async () => (await childRows()).some((key) => !before.has(key)),
+      'the new child-history row is drawn', 15_000);
 
     await testWindow(2_000, 'the quiet window this story is named for');
     const visible = await page.$eval('[data-tail]', (tail, words) => {
       const pane = (tail as HTMLElement).getBoundingClientRect();
-      return Array.from(tail.querySelectorAll('[data-key]')).some((node) => {
+      return Array.from(tail.querySelectorAll('[data-history-row]')).some((node) => {
         const box = node.getBoundingClientRect();
         return (node.textContent ?? '').includes(words) && box.height > 0
           && box.bottom > pane.top && box.top < pane.bottom;
       });
     }, CHILD_WORDS);
-    expect(visible, `the child's words left the screen after a rebuild (${reason})`).toBe(true);
+    expect(visible, 'the child’s words stay on screen after reactivation').toBe(true);
     await screen.shot('child-after-rebuild');
   });
+}, 120_000);
+
+runIf('an independently launched child slides earlier history through the shared spacer', async () => {
+  await deviceStory('independent-child-spacer', async (stack, screen) => {
+    const owner = await stack.startResident('owner');
+    const child = await stack.startResident('independent');
+    await stack.waitForResidentSession(owner);
+    await stack.waitForResidentSession(child);
+    await stack.withControlPlaneStopped(({ registryPath, traceDir }) => {
+      const registry = JSON.parse(readFileSync(registryPath, 'utf8'));
+      Object.assign(registry[child], { parent_id: owner, origin: 'tunel-spawned' });
+      writeFileSync(registryPath, JSON.stringify(registry));
+      const channel = `trace/${child}`;
+      const trace = Array.from({ length: 240 }, (_, index) => {
+        const seq = index + 1;
+        const text = `Independent row ${seq} · ${'context words '.repeat(19 + index % 8)}`;
+        const body = { type: 'assistant', message: { content: [{ type: 'text', text }] } };
+        return JSON.stringify({ v: 2, channel, seq, ts: seq, type: 'trace', body, content_type: 'application/json' });
+      });
+      writeFileSync(join(traceDir, `trace%2F${child}.jsonl`), trace.join('\n') + '\n');
+    });
+    await screen.open();
+    await screen.tap('owner');
+    await screen.page.locator('[data-session-pane="spawned"]').tap();
+    const row = screen.page.locator('[data-spawned-child]', { hasText: 'independent' });
+    await row.locator('[data-open-spawned-child]').tap();
+    await screen.waitForText('Independent row 240');
+    expect((await assertEarlierSpacerSwap(screen, '[data-tail]')).added).toBe(100);
+    await screen.shot('independent-spacer', { fullPage: false });
+  }, {}, HOME_SCREEN);
 }, 120_000);

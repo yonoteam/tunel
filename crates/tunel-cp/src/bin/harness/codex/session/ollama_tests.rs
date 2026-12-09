@@ -183,8 +183,18 @@ fn run_limited(args: &StartArgs, ollama_base: &str, limits: tunel_cp::ollama::Li
     run_with(args, ollama_base, None, limits, &args.dir.clone())
 }
 
-/// A start that also reads the catalogue at `ollama_base` +
-/// [`CATALOGUE_PATH`].
+/// Starts with the Ollama service's `OLLAMA_CONTEXT_LENGTH` given.
+fn run_with_service_length(args: &StartArgs, ollama_base: &str, length: u64) -> Run {
+    run_full(
+        args,
+        ollama_base,
+        None,
+        tunel_cp::ollama::LIMITS,
+        &args.dir.clone(),
+        Some(length),
+    )
+}
+
 fn run_catalogued(args: &StartArgs, ollama_base: &str) -> Run {
     let url = format!("{ollama_base}{CATALOGUE_PATH}");
     run_with(
@@ -203,6 +213,17 @@ fn run_with(
     limits: tunel_cp::ollama::Limits,
     catalog_dir: &std::path::Path,
 ) -> Run {
+    run_full(args, ollama_base, catalog, limits, catalog_dir, None)
+}
+
+fn run_full(
+    args: &StartArgs,
+    ollama_base: &str,
+    catalog: Option<&str>,
+    limits: tunel_cp::ollama::Limits,
+    catalog_dir: &std::path::Path,
+    service_length: Option<u64>,
+) -> Run {
     let mut started = start_with_ollama(
         args,
         Duration::from_secs(5),
@@ -211,6 +232,7 @@ fn run_with(
         limits,
         tunel_cp::ollama::OLLAMA_CATALOG_TIMEOUT,
         catalog_dir,
+        service_length,
     )
     .unwrap_or_else(|failure| panic!("the thread did not start: {}", failure.error));
     let mut offers = Vec::new();
@@ -657,9 +679,8 @@ fn a_resident_on_a_cloud_model_reads_its_window_without_loading_it() {
 #[test]
 fn a_resident_whose_ollama_is_down_still_starts_with_an_empty_offer() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let refused = proto::testing::RefusedAddr::new();
+    let base = refused.url();
     let run = run(&ollama_args(dir.path(), "qwen3:0.6b"), &base);
     assert_eq!(tail(&run.argv, 2), ["-c", "model_provider=ollama"]);
     assert!(!run.argv.iter().any(|a| a.contains("model_context_window")));
@@ -678,7 +699,7 @@ fn a_resident_whose_ollama_is_down_still_starts_with_an_empty_offer() {
 /// `OLLAMA_LOAD_TIMEOUT`.
 ///
 /// Mutation: in `ask_ollama`, read the window with
-/// `served_window(base, ..)` (production's limits). Run: the start takes
+/// `served_window(base, .., service_length)` (production's limits). Run: the start takes
 /// the full load deadline and the elapsed assertion fails.
 #[test]
 fn a_load_ollama_never_answers_does_not_hold_the_thread_back() {
@@ -706,6 +727,32 @@ fn a_load_ollama_never_answers_does_not_hold_the_thread_back() {
     assert!(!run.argv.iter().any(|a| a.contains("model_context_window")));
     assert!(run.methods.iter().any(|m| m == "thread/start"));
     assert_eq!(tail(&run.argv, 2), ["-c", "model_provider=ollama"]);
+}
+
+/// A cold load can outlast its deadline, so a local model's window comes
+/// from the service's `OLLAMA_CONTEXT_LENGTH` and the model's settings
+/// before anything is loaded. The fake refuses a load outright: a start that
+/// still tried one would get no window.
+#[test]
+fn a_local_window_known_from_the_service_reaches_codex_without_a_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeOllama::start(|_, path| match path {
+        "/api/tags" => Some((200, TAGS.to_string())),
+        "/api/ps" => Some((200, r#"{"models":[]}"#.into())),
+        "/api/show" => Some((
+            200,
+            r#"{"parameters":"top_k 20","model_info":{"qwen3.context_length":40960}}"#.into(),
+        )),
+        "/api/generate" => Some((500, String::new())),
+        _ => Some((404, String::new())),
+    });
+    let run = run_with_service_length(&ollama_args(dir.path(), "qwen3:0.6b"), &fake.base, 32768);
+    assert!(
+        run.argv.iter().any(|a| a == "model_context_window=32768"),
+        "argv: {:?}",
+        run.argv
+    );
+    assert!(run.methods.iter().any(|m| m == "thread/start"));
 }
 
 /// The control case: the same fixture with a resident not on Ollama. The

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
-/// Construct handler state without starting a daemon, as in `cardlink` tests.
+/// Construct handler state without starting a daemon.
 fn app_for_test() -> Arc<App> {
     let dir = tempfile::tempdir().unwrap();
     app_rooted_at(dir.path())
@@ -22,14 +22,19 @@ fn nonce_log(dir: &std::path::Path) -> std::sync::Arc<proto::freshness::NonceLog
 }
 
 fn app_rooted_at(dir: &std::path::Path) -> Arc<App> {
+    Arc::new(app_value(dir))
+}
+
+pub(crate) fn app_value(dir: &std::path::Path) -> App {
     let (cp_tx, _cp_rx) = mpsc::channel(1024);
     let (updater_tx, _updater_rx) = mpsc::channel(1024);
-    Arc::new(App {
+    App {
         hub: Mutex::new(crate::hub::Hub::new(64)),
         keys: proto::identity::Keys::generate(),
         registry_path: dir.join("registry.json"),
         cp_tx,
         updater_tx,
+        deploy_decisions: Default::default(),
         direct: Mutex::new(HashMap::new()),
         dictation_direct: Mutex::new(HashMap::new()),
         answers: Default::default(),
@@ -54,7 +59,7 @@ fn app_rooted_at(dir: &std::path::Path) -> Arc<App> {
         test_tunnel_address_base: None,
         pairing: Default::default(),
         nonces: nonce_log(dir),
-    })
+    }
 }
 
 fn frame(text: &str) -> proto::frame::Frame {
@@ -102,7 +107,7 @@ async fn an_app_answer_reaches_the_connection_that_opened_it() {
         },
         tunel_origin: "https://10.7.0.1:8443".into(),
     };
-    app.answers.stamp(&mut open, 4, &opener_tx).await;
+    app.answers.stamp(&mut open, 4, &opener_tx, None).await;
 
     handle_cp(
         &app,
@@ -115,6 +120,7 @@ async fn an_app_answer_reaches_the_connection_that_opened_it() {
             name: "Notes".into(),
             port: 21640,
             started: true,
+            manifest: Some(false),
         },
     )
     .await;
@@ -126,11 +132,49 @@ async fn an_app_answer_reaches_the_connection_that_opened_it() {
     let body = frame.body.unwrap();
     assert_eq!(body["origin"], "https://10.7.0.1:21640");
     assert_eq!(body["started"], true);
+    assert_eq!(body["manifest"], false);
     assert_eq!(body["nonce"], "n1");
     assert!(
         newest_rx.try_recv().is_err(),
         "the answer was also handed to the device's newest connection"
     );
+}
+
+#[tokio::test]
+async fn an_app_answer_without_manifest_sends_none() {
+    let app = app_for_test();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut open = proto::link::TunToCp::OpenApp {
+        device_id: "phone".into(),
+        conn: 4,
+        frame: {
+            let mut f = frame("open");
+            f.kind = "open_app".into();
+            f.body = Some(serde_json::json!({"payload": "{\"nonce\":\"n1\"}", "sig": "x"}));
+            f
+        },
+        tunel_origin: "https://10.7.0.1:8443".into(),
+    };
+    app.answers.stamp(&mut open, 4, &tx, None).await;
+    handle_cp(
+        &app,
+        CpToTun::AppReady {
+            device_id: "phone".into(),
+            conn: 4,
+            nonce: Some("n1".into()),
+            model_id: "m1".into(),
+            path: "site".into(),
+            name: "Notes".into(),
+            port: 21641,
+            started: true,
+            manifest: None,
+        },
+    )
+    .await;
+    let Ok(ServerMsg::Frame { frame }) = rx.try_recv() else {
+        panic!("no app_ready");
+    };
+    assert!(frame.body.unwrap().get("manifest").is_none());
 }
 
 #[tokio::test]
@@ -162,7 +206,7 @@ async fn an_app_refusal_carries_its_word_and_an_unrouted_one_reaches_nobody() {
         },
         tunel_origin: "https://10.7.0.1:8443".into(),
     };
-    app.answers.stamp(&mut open, 4, &opener_tx).await;
+    app.answers.stamp(&mut open, 4, &opener_tx, None).await;
     handle_cp(&app, refusal("n2")).await;
     let Ok(ServerMsg::Frame { frame }) = opener_rx.try_recv() else {
         panic!("the opening connection was sent no app_refused");
@@ -1180,7 +1224,7 @@ impl TwoConnections {
             device_id: "phone".into(),
             frame,
         };
-        self.answers.stamp(&mut msg, CONN_A, &self.a_tx).await;
+        self.answers.stamp(&mut msg, CONN_A, &self.a_tx, None).await;
     }
 
     async fn answer(&self, frame: proto::frame::Frame) {
@@ -1324,7 +1368,7 @@ async fn refusal_routes_are_bounded_per_connection() {
         device_id: "phone".into(),
         frame: signed_command("stop", "n-other"),
     };
-    two.answers.stamp(&mut elsewhere, 2, &other_tx).await;
+    two.answers.stamp(&mut elsewhere, 2, &other_tx, None).await;
     let max = crate::answers::MAX_REFUSAL_ROUTES_PER_CONN;
     for at in 0..=max {
         two.a_sends(signed_command("stop", &format!("n-{at}")))
@@ -1342,4 +1386,146 @@ async fn refusal_routes_are_bounded_per_connection() {
         .take_refusal("phone", &format!("n-{max}"))
         .await
         .is_some());
+}
+
+fn read_from_a(nonce: &str) -> proto::frame::Frame {
+    let mut read = frame("read");
+    read.kind = "read".into();
+    read.body = Some(serde_json::json!({ "model_id": "m1", "path": "a", "nonce": nonce }));
+    read
+}
+
+/// A request the control plane never answers leaves its answer route behind
+/// until the connection closes. Bound those routes per connection, evicting
+/// the oldest first, without touching another connection's routes. An
+/// answer whose route was evicted falls back to the device's route.
+#[tokio::test]
+async fn unanswered_answer_routes_are_bounded_per_connection() {
+    let mut two = TwoConnections::new();
+    let (other_tx, _other_rx) = mpsc::channel(1);
+    let mut elsewhere = proto::link::TunToCp::Inbound {
+        device_id: "phone".into(),
+        frame: read_from_a("n-other"),
+    };
+    two.answers.stamp(&mut elsewhere, 2, &other_tx, None).await;
+    let max = crate::answers::MAX_ANSWER_ROUTES_PER_CONN;
+    for at in 0..=max {
+        two.a_sends(read_from_a(&format!("n-{at}"))).await;
+    }
+    assert_eq!(two.answers.pending_for_conn(CONN_A).await, max);
+    assert_eq!(two.answers.pending_for_conn(2).await, 1);
+
+    let mut late = frame("late");
+    late.body = Some(serde_json::json!({ "text": "late", "nonce": "n-0" }));
+    two.answer(late).await;
+    assert_eq!(
+        two.received(),
+        (None, Some(("file_window".to_string(), "n-0".to_string()))),
+        "the oldest route was kept past the bound"
+    );
+    let mut kept = frame("kept");
+    kept.body = Some(serde_json::json!({ "text": "kept", "nonce": "n-1" }));
+    two.answer(kept).await;
+    assert_eq!(
+        two.received(),
+        (Some(("file_window".to_string(), "n-1".to_string())), None),
+        "a route inside the bound lost its connection"
+    );
+}
+
+/// Tail and range asks count toward the same bound as nonce routes, so a
+/// connection whose tails go unanswered cannot grow without limit either.
+#[tokio::test]
+async fn an_unanswered_tail_ask_counts_toward_the_answer_route_bound() {
+    let two = TwoConnections::new();
+    let mut tail = proto::link::TunToCp::TailRequest {
+        device_id: "phone".into(),
+        channel: "trace/m1".into(),
+        after_seq: 0,
+        tail: 3,
+        ask: 0,
+    };
+    two.answers.stamp(&mut tail, CONN_A, &two.a_tx, None).await;
+    let proto::link::TunToCp::TailRequest { ask, .. } = tail else {
+        unreachable!()
+    };
+    let max = crate::answers::MAX_ANSWER_ROUTES_PER_CONN;
+    for at in 0..max {
+        two.a_sends(read_from_a(&format!("n-{at}"))).await;
+    }
+    assert_eq!(two.answers.pending_for_conn(CONN_A).await, max);
+    assert!(
+        two.answers.take_ask("phone", ask).await.is_none(),
+        "the oldest route, a tail ask, was kept past the bound"
+    );
+    assert!(two.answers.take_nonce("phone", "n-0").await.is_some());
+}
+
+async fn ask_range(app: &App, conn: u64, tx: &mpsc::Sender<ServerMsg>, rid: Option<u64>) -> u64 {
+    let mut range = proto::link::TunToCp::RangeRequest {
+        device_id: "phone".into(),
+        channel: "trace/m1".into(),
+        from_seq: 1,
+        to_seq: 4,
+        from_part: 0,
+        ask: 0,
+    };
+    app.answers.stamp(&mut range, conn, tx, rid).await;
+    let proto::link::TunToCp::RangeRequest { ask, .. } = range else {
+        unreachable!()
+    };
+    ask
+}
+
+fn history(device: &str, ask: u64, text: &str) -> CpToTun {
+    CpToTun::History {
+        device_id: device.into(),
+        channel: "trace/m1".into(),
+        frames: vec![frame_on("trace/m1", text)],
+        ask,
+    }
+}
+
+fn history_received(rx: &mut mpsc::Receiver<ServerMsg>) -> Option<(String, Option<u64>)> {
+    match rx.try_recv() {
+        Ok(ServerMsg::History { frames, rid, .. }) => Some((
+            frames[0].body.as_ref().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            rid,
+        )),
+        Ok(other) => panic!("a connection was sent {other:?}"),
+        Err(_) => None,
+    }
+}
+
+/// Two connections of one device choose their request ids independently, so
+/// the same `rid` on the same channel is not a shared request: each answer
+/// returns by its server-minted ask, carrying the `rid` its asker sent.
+#[tokio::test]
+async fn two_connections_asking_with_the_same_rid_each_get_their_own_history() {
+    let app = app_for_test();
+    let (a_tx, mut a_rx) = mpsc::channel(4);
+    let (b_tx, mut b_rx) = mpsc::channel(4);
+    let a_ask = ask_range(&app, 1, &a_tx, Some(7)).await;
+    let b_ask = ask_range(&app, 2, &b_tx, Some(7)).await;
+
+    handle_cp(&app, history("tablet", a_ask, "for another device")).await;
+    assert_eq!(
+        (history_received(&mut a_rx), history_received(&mut b_rx)),
+        (None, None),
+        "an answer naming another device was delivered"
+    );
+
+    handle_cp(&app, history("phone", b_ask, "for b")).await;
+    handle_cp(&app, history("phone", a_ask, "for a")).await;
+    assert_eq!(
+        history_received(&mut a_rx),
+        Some(("for a".to_string(), Some(7)))
+    );
+    assert_eq!(
+        history_received(&mut b_rx),
+        Some(("for b".to_string(), Some(7)))
+    );
 }

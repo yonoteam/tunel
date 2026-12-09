@@ -7,7 +7,6 @@ import { EDIT_MAX_BYTES, WRITE_PART_FRAME_BYTES } from '../src/model/editor-limi
 const REPO = path.resolve(__dirname, '../..');
 const constants = JSON.parse(readFileSync(path.join(REPO, 'crates/proto/tests/constants.json'), 'utf8'));
 const bytes = (s: string) => new TextEncoder().encode(s).length;
-/** A part fits when its UTF-8 size is within the budget. */
 const within = (n: number) => (part: string) => bytes(part) <= n;
 
 describe('splitForUpload', () => {

@@ -1097,10 +1097,8 @@ impl AuthorityPolicy {
         Ok(policy)
     }
 
-    /// A launch compiled for a known sandbox must report that exact sandbox.
     /// A launch compiled with `Unknown` accepts any report other than
-    /// `Unknown`, which is how the harness's sandbox is measured. A report of
-    /// `Unknown` is never accepted as authority.
+    /// `Unknown`, which is how the harness's sandbox is measured.
     pub fn accepts_resolved_sandbox(&self, reported: &ResolvedSandbox) -> bool {
         !matches!(reported, ResolvedSandbox::Unknown)
             && (matches!(self.sandbox, ResolvedSandbox::Unknown) || self.sandbox == *reported)

@@ -8,13 +8,16 @@
  *
  * Keep the deploy approval card on the landing. Installing software as root
  * must remain directly visible rather than behind Settings. */
-import { backLabel, dismissible, el } from './parts.js';
+import { backLabel, dismissible, el, helpButton, helpRow, LOADING, helpSlot, message, NO_DEPLOY_KEY, unfold, type Help } from './parts.js';
+import { RENAME_SENTENCE } from '../model/devices.js';
+import { EXPLAIN_LEAD } from '../model/trace-words.js';
 import { renderDeployEnrollControl, keyStageOf, type DeployEnrollView } from './deploy-enroll.js';
-import { slideToConfirm } from './slider.js';
+import { setSlideAvailable, slideToConfirm } from './slider.js';
 import { ringGlyph } from './gauge.js';
 import type { Handlers } from './types.js';
 import { DEVICE_NAME_MAX, type DeviceRow, type HarnessLimits } from '../wire.js';
 import type { DisplayPrefs } from '../store.js';
+import { limitsError } from '../model/server-words.js';
 import type { LimitsView } from '../model/limits.js';
 
 /** The server's device rows retain their received order. Current-device
@@ -25,6 +28,9 @@ export interface DevicesView {
   readonly rows: readonly DeviceRow[];
   readonly pending: string | null;
   readonly lastError: string | null;
+  /** A refusal word this build has no sentence for. It goes behind the
+   * error line's disclosure, never on the line itself. */
+  readonly lastErrorWord?: string | null;
   /** Key the error by revoke nonce so dismissal lasts only for that attempt. */
   readonly lastErrorKey?: string | null;
   /** A new refusal count reopens the rename field with `renameError`.
@@ -44,6 +50,7 @@ export interface SettingsHandlers extends Handlers {
   /** Request a preference change. Restore the switch from the view until the
    * next render supplies the stored value. */
   onSetDisplayPref?(key: keyof DisplayPrefs, on: boolean): void;
+  onSetDiagnostics?(on: boolean): void;
   /** Recheck usage for both harnesses. */
   onCheckLimits?(): void;
 }
@@ -58,6 +65,7 @@ export interface SettingsView {
   /** Persist display preferences on this phone without sending them to the
    * server. */
   readonly display: DisplayPrefs;
+  readonly diagnostics?: boolean;
   /** Version and build label formatted from the executing bundle's identity. */
   readonly buildId?: string;
   /** The endpoint is the page origin so it matches the frame
@@ -73,67 +81,58 @@ export interface SettingsView {
   readonly now?: number;
 }
 
-function group(label: string): HTMLElement {
+/** A Settings section. With `help`, its ? sits at the right end of the
+ *  heading and the text opens under it. */
+function group(label: string, help?: Help): HTMLElement {
   const g = el('div', { className: 'setgrp' });
   g.setAttribute('data-settings-group', label.toLowerCase().replace(/\s+/g, '-'));
   const head = el('div', { className: 'eyebrow' }, label);
-  head.style.marginBottom = '8px';
-  g.appendChild(head);
+  if (help === undefined) {
+    head.classList.add('setgrp-head');
+    g.appendChild(head);
+  } else {
+    g.append(helpRow(head, help), help.text);
+    help.text.classList.add('setgrp-help');
+  }
   return g;
 }
 
 const DISPLAY_SWITCHES: readonly { key: keyof DisplayPrefs; label: string; help: string }[] = [
   { key: 'formatMessages', label: 'Format messages',
-    help: "Shows tables, lists and headings in the model's messages." },
+    help: 'Shows tables, lists and headings in the model’s messages.' },
   { key: 'thinkingAnimation', label: 'Thinking animation',
-    help: 'Turning gears above the message box while the model thinks.' },
+    help: 'Shows turning gears above the message box while the model thinks.' },
 ];
 
-/** Build once and patch to retain switch and expanded-help state. */
-function buildSwitchRow(spec: { key: keyof DisplayPrefs; label: string; help: string }): HTMLElement {
-  const row = el('div', { className: 'setting-switch' });
-  row.setAttribute('data-setting-row', spec.key);
-  const words = el('div', { className: 'setting-words' });
-  const head = el('div', { className: 'setting-head' });
-  head.appendChild(el('span', { className: 'setting-word' }, spec.label));
-  const q = el('button', { className: 'setting-help' }, '?');
-  q.setAttribute('type', 'button');
-  q.setAttribute('data-display-help', spec.key);
-  q.setAttribute('aria-label', `About ${spec.label}`);
-  q.setAttribute('aria-expanded', 'false');
-  head.appendChild(q);
-  const line = el('div', { className: 'setting-sub' }, spec.help);
-  line.setAttribute('data-display-help-line', spec.key);
-  line.hidden = true;
-  q.addEventListener('click', () => {
-    const open = q.getAttribute('aria-expanded') !== 'true';
-    q.setAttribute('aria-expanded', String(open));
-    line.hidden = !open;
-  });
-  words.append(head, line);
-  const label = el('label', {});
+function switchControl(attribute: string, value: string, name: string): HTMLLabelElement {
+  const label = el('label', {}) as HTMLLabelElement;
   const input = el('input') as HTMLInputElement;
   input.type = 'checkbox';
   input.setAttribute('role', 'switch');
-  input.setAttribute('data-display-pref', spec.key);
-  input.setAttribute('aria-label', spec.label);
+  input.setAttribute(attribute, value);
+  input.setAttribute('aria-label', name);
   const track = el('span', { className: 'scripts-track' });
   track.setAttribute('aria-hidden', 'true');
   track.appendChild(el('span', { className: 'scripts-knob' }));
   label.append(input, track);
-  row.append(words, label);
+  return label;
+}
+
+function buildSwitchRow(spec: { key: string; label: string; help: string; attribute: string; value: string }): HTMLElement {
+  const row = el('div', { className: 'setting-switch' });
+  row.setAttribute('data-setting-row', spec.key);
+  const words = el('div', { className: 'setting-words' });
+  const help = helpButton({ about: spec.label, text: spec.help });
+  words.append(el('div', { className: 'setting-word' }, spec.label), help.text);
+  row.append(words, help.button, switchControl(spec.attribute, spec.value, spec.label));
   return row;
 }
 
 function kv(key: string, value: string, mono = false): HTMLElement {
   const row = el('div', { className: 'kv' });
-  row.style.cssText = 'display:flex;gap:12px;align-items:baseline;margin-bottom:3px;';
-  const k = el('div', {}, key);
-  k.style.cssText = 'flex:none;width:66px;font-size:13px;color:var(--muted);';
-  const v = el('div', {}, value);
-  // Allow long values to wrap within the phone width.
-  v.style.cssText = `flex:1;min-width:0;font-size:14.5px;overflow-wrap:anywhere;${
-    mono ? 'font-family:var(--mono);font-size:13px;' : ''}`;
+  const k = el('div', { className: 'kv-key' }, key);
+  // Long values wrap within the phone width (see `.kv-value`).
+  const v = el('div', { className: mono ? 'kv-value is-mono' : 'kv-value' }, value);
   row.append(k, v);
   return row;
 }
@@ -170,9 +169,22 @@ export function lastConnected(lastSeenAt: number, now: number): string {
 /** Rename validation counts Unicode code points as the server does, rather
  * than UTF-16 units. */
 export function renameProblem(trimmed: string): string | null {
-  if (trimmed === '') return 'Enter a name.';
-  if ([...trimmed].length > DEVICE_NAME_MAX) return 'Use at most 32 characters.';
+  if (trimmed === '') return RENAME_SENTENCE.blank;
+  if ([...trimmed].length > DEVICE_NAME_MAX) return RENAME_SENTENCE.too_long;
   return null;
+}
+
+/** Show a rename problem under the field. The limit itself is behind the ?
+ *  beside the field, which is there while the name is too long. */
+function showRenameProblem(editor: HTMLElement, text: string | null): void {
+  const problem = editor.querySelector('[data-rename-error]') as HTMLElement;
+  problem.hidden = text === null;
+  problem.textContent = text ?? '';
+  const slot = editor.querySelector('.help-slot') as HTMLElement;
+  const q = slot.querySelector('[data-help]') as HTMLButtonElement;
+  const tooLong = text === RENAME_SENTENCE.too_long;
+  slot.hidden = !tooLong;
+  if (!tooLong && q.getAttribute('aria-expanded') === 'true') q.click();
 }
 
 /** Rebuild only when the required controls change. Replacing an unchanged
@@ -187,20 +199,15 @@ function tailKind(row: DeviceRow): 'this-one' | 'revoke' | 'none' {
 function buildDeviceRow(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   const node = el('div', { className: 'devrow' });
   node.setAttribute('data-device', row.device_id);
-  node.style.cssText = 'padding:10px 0;border-top:1px solid var(--line);';
-  const name = el('div', { className: 'name' });
-  name.style.cssText = 'font-size:15px;font-weight:600;overflow-wrap:anywhere;';
-  const last = el('div', { className: 'last-connected' });
+  const name = el('div', { className: 'name devrow-name' });
+  const last = el('div', { className: 'last-connected devrow-note' });
   last.setAttribute('data-last-connected', '');
-  last.style.cssText = 'font-size:12px;color:var(--muted);';
-  const enrolled = el('div', { className: 'enrolled' });
+  const enrolled = el('div', { className: 'enrolled devrow-note' });
   enrolled.setAttribute('data-enrolled', '');
-  // Wrap the fingerprint instead of truncating characters needed for
-  // comparison.
-  enrolled.style.cssText = 'font-size:12px;color:var(--muted);overflow-wrap:anywhere;';
-  const tail = el('div', {});
+  // `.devrow-note` wraps the fingerprint instead of truncating characters
+  // needed for comparison.
+  const tail = el('div', { className: 'devrow-tail' });
   tail.setAttribute('data-device-tail', '');
-  tail.style.marginTop = '8px';
   node.append(name, last, enrolled, tail);
   fillTail(tail, row, h);
   return node;
@@ -210,16 +217,12 @@ function buildDeviceRow(row: DeviceRow, h: SettingsHandlers): HTMLElement {
  * Cancel while the editor is open. */
 function buildRename(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   const wrap = el('div', { className: 'rename' });
-  wrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
-  const top = el('div', {});
-  top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;';
+  const top = el('div', { className: 'rename-top' });
   const mark = el('div', { className: 'thisone' }, 'This device');
   mark.setAttribute('data-this-one', '');
-  mark.style.cssText = 'font-size:13px;color:var(--muted);';
-  const toggle = el('button', { className: 'home-edit-button' }, 'Rename') as HTMLButtonElement;
+  const toggle = el('button', { className: 'btn--text' }, 'Rename') as HTMLButtonElement;
   toggle.type = 'button';
   toggle.setAttribute('data-rename', '');
-  toggle.style.cssText = 'flex:none;min-width:44px;height:44px;padding:0 6px;';
   top.append(mark, toggle);
 
   const editor = el('div', { className: 'rename-editor' });
@@ -234,24 +237,21 @@ function buildRename(row: DeviceRow, h: SettingsHandlers): HTMLElement {
   input.setAttribute('aria-label', 'Name');
   input.setAttribute('data-rename-input', '');
   field.appendChild(input);
-  const problem = el('div', {});
+  const limit = helpButton({ about: 'Name', text: `A name can have at most ${DEVICE_NAME_MAX} characters.` });
+  const problem = el('div', { className: 'field-error' });
   problem.setAttribute('data-rename-error', '');
   problem.setAttribute('role', 'status');
-  problem.style.cssText = 'font-size:12.5px;color:var(--halt);';
   problem.hidden = true;
-  const row2 = el('div', {});
-  row2.style.cssText = 'display:flex;justify-content:flex-end;';
+  const row2 = el('div', { className: 'rename-actions' });
   const save = el('button', { className: 'btn btn--sm btn--accent' }, 'Save') as HTMLButtonElement;
   save.type = 'button';
   save.setAttribute('data-rename-save', '');
   row2.appendChild(save);
-  editor.append(field, problem, row2);
+  editor.append(helpRow(field, limit), limit.text, problem, row2);
+  helpSlot(limit).hidden = true;
   wrap.append(top, editor);
 
-  const say = (text: string | null): void => {
-    problem.hidden = text === null;
-    problem.textContent = text ?? '';
-  };
+  const say = (text: string | null): void => showRenameProblem(editor, text);
   const open = (on: boolean): void => {
     editor.hidden = !on;
     toggle.textContent = on ? 'Cancel' : 'Rename';
@@ -331,13 +331,7 @@ function applyDeviceRow(
   const waiting = v.pending === row.device_id;
   node.setAttribute('data-revoking', String(waiting));
   const slider = tail.querySelector('[data-revoke]') as HTMLElement | null;
-  if (slider) {
-    // The slider is not a native button. Publish availability on
-    // `aria-disabled`, which both gesture and keyboard paths read, and on
-    // its visual disabled class.
-    slider.setAttribute('aria-disabled', String(waiting));
-    slider.classList.toggle('is-disabled', waiting);
-  }
+  if (slider) setSlideAvailable(slider, !waiting);
 }
 
 /** Reopen once per new rename refusal, preserving a later deliberate close
@@ -355,8 +349,7 @@ function applyRenameRefusal(tail: HTMLElement, v: DevicesView): void {
   editor.hidden = false;
   toggle.textContent = 'Cancel';
   toggle.setAttribute('aria-expanded', 'true');
-  problem.hidden = false;
-  problem.textContent = v.renameError;
+  showRenameProblem(editor, v.renameError);
 }
 
 /** Reconcile by device id without replacing the slot or unrelated rows.
@@ -381,7 +374,7 @@ function applyDevices(slot: HTMLElement, v: DevicesView, now: number, h: Setting
 
 /** Each wire harness key is the row's `data-limit` value. */
 const LIMIT_ROWS: readonly { key: 'claude-code' | 'codex'; name: string; pick: 'claude' | 'codex' }[] = [
-  { key: 'claude-code', name: 'Claude Code', pick: 'claude' },
+  { key: 'claude-code', name: 'Claude', pick: 'claude' },
   { key: 'codex', name: 'Codex', pick: 'codex' },
 ];
 
@@ -419,7 +412,7 @@ function buildLimitRow(spec: { key: string; name: string }): HTMLElement {
   row.appendChild(ring);
   const words = el('div', { className: 'setting-words' });
   words.appendChild(el('div', { className: 'setting-word' }, spec.name));
-  for (const attr of ['data-limit-resets', 'data-limit-five-hour', 'data-limit-error']) {
+  for (const attr of ['data-limit-resets', 'data-limit-five-hour', 'data-limit-error', 'data-limit-error-detail']) {
     const line = el('div', { className: 'setting-sub' });
     line.setAttribute(attr, '');
     line.hidden = true;
@@ -434,7 +427,7 @@ function setLine(line: HTMLElement, text: string | null): void {
   if ((line.textContent ?? '') !== (text ?? '')) line.textContent = text ?? '';
 }
 
-function applyLimitRow(row: HTMLElement, name: string, h: HarnessLimitsView | null): void {
+function applyLimitRow(row: HTMLElement, name: string, harness: 'Claude' | 'Codex', h: HarnessLimitsView | null): void {
   const pct = h?.weekly?.pct;
   const ring = row.querySelector('.limit-ring') as HTMLElement;
   const word = pct === undefined ? 'none' : String(pct);
@@ -446,14 +439,15 @@ function applyLimitRow(row: HTMLElement, name: string, h: HarnessLimitsView | nu
   }
   ring.setAttribute('aria-label', pct === undefined
     ? `${name}: not reported`
-    : `${name}: ${pct}% of this week's limit used`);
+    : `${name}: ${pct}% of this week’s limit used`);
   setLine(row.querySelector('[data-limit-resets]') as HTMLElement,
     h?.weekly ? resetsAt(h.weekly.resets_at_ms) : null);
   setLine(row.querySelector('[data-limit-five-hour]') as HTMLElement,
     h?.five_hour ? `5-hour window: ${h.five_hour.pct}%` : null);
-  // Display the server's failure sentence verbatim rather than inferring a
-  // different cause on this client.
-  setLine(row.querySelector('[data-limit-error]') as HTMLElement, h?.error ?? null);
+  // The line is the app's sentence; the server's text stays below it.
+  const failure = h?.error === undefined ? null : limitsError(harness, h.error);
+  setLine(row.querySelector('[data-limit-error]') as HTMLElement, failure?.line ?? null);
+  setLine(row.querySelector('[data-limit-error-detail]') as HTMLElement, failure?.detail ?? null);
 }
 
 /** Build enrolment and all persistent slots once for `applySettings` to
@@ -469,12 +463,13 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   back.addEventListener('click', () => h.onCloseSettings?.());
   top.appendChild(back);
   const title = el('h2', {}, 'Settings');
-  title.style.fontWeight = '600';
   top.appendChild(title);
   shell.appendChild(top);
 
   const conversation = group('Conversation');
-  for (const spec of DISPLAY_SWITCHES) conversation.appendChild(buildSwitchRow(spec));
+  for (const spec of DISPLAY_SWITCHES) {
+    conversation.appendChild(buildSwitchRow({ ...spec, attribute: 'data-display-pref', value: spec.key }));
+  }
   shell.appendChild(conversation);
 
   const limits = group('Weekly limits');
@@ -485,32 +480,41 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   refused.setAttribute('data-limits-refused', '');
   refused.hidden = true;
   limits.appendChild(refused);
-  // Use a 44px Check again button instead of pull-to-refresh. Put the age
-  // and unanswered status on this same line, with unanswered status in grey:
-  // retry is the available action, and an extra row would move the
-  // deploy-key panel despite the answer height reserved by `buildLimitRow`.
-  const check = el('button', { className: 'limits-check' }) as HTMLButtonElement;
+  // Use a 44px Check again text button instead of pull-to-refresh. The age
+  // or the unanswered status is grey text on the same line: retry is the
+  // available action, and an extra row would move the deploy-key panel
+  // despite the answer height reserved by `buildLimitRow`.
+  const line = el('div', { className: 'limits-line' });
+  line.setAttribute('data-limits-line', '');
+  const when = el('span', { className: 'limits-when' });
+  when.setAttribute('data-limits-when', '');
+  const check = el('button', { className: 'btn--text' }, 'Check again') as HTMLButtonElement;
   check.setAttribute('type', 'button');
   check.setAttribute('data-limits-check', '');
   check.addEventListener('click', () => h.onCheckLimits?.());
-  limits.appendChild(check);
+  line.append(when, check);
+  limits.appendChild(line);
   shell.appendChild(limits);
 
-  const app = group('This app');
+  const app = group('About');
   app.setAttribute('data-settings-app', '');
+  const appInfo = el('div', {});
+  appInfo.setAttribute('data-settings-app-info', '');
+  app.append(appInfo, buildSwitchRow({
+    key: 'diagnostics', label: 'Record diagnostics', attribute: 'data-diagnostics-switch', value: '',
+    help: 'Sends diagnostic data to your server for 30 minutes.',
+  }));
   shell.appendChild(app);
 
-  const key = group('Deploy key');
+  const key = group('Deploy key', helpButton({
+    about: 'Deploy key',
+    text: 'Approves deploys and root commands from this device. If you forget the PIN, you will have to set up a new key to deploy.',
+  }));
   // Separate key status from the enrolment action so an actionable button
   // cannot be mistaken for a status label.
-  const status = el('div', {});
+  const status = el('div', { className: 'deploy-key-status' });
   status.setAttribute('data-deploy-key-status', '');
-  status.style.cssText = 'font-size:15px;margin-bottom:6px;';
   key.appendChild(status);
-  const help = el('div', {},
-    'A deploy key approves Tunel updates from this device.');
-  help.style.cssText = 'font-size:13px;color:var(--muted);line-height:1.45;margin-bottom:14px;';
-  key.appendChild(help);
   const slot = el('div', {});
   slot.setAttribute('data-deploy-enroll-slot', '');
   key.appendChild(slot);
@@ -521,18 +525,14 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   // PIN field while the operator is typing.
   const devices = group('Devices');
   devices.setAttribute('data-settings-devices', '');
-  const devHelp = el('div', {}, 'Devices paired with this server.');
-  devHelp.style.cssText = 'font-size:13px;color:var(--muted);line-height:1.45;margin-bottom:10px;';
-  devices.appendChild(devHelp);
   // Keep revoke errors outside device rows because a response can remove the
   // relevant row. Retain a separate slot after dismissal removes the error
   // line so the next outcome has somewhere to render.
   const devErr = el('div', {});
   devErr.setAttribute('data-devices-error-slot', '');
   devices.appendChild(devErr);
-  const devEmpty = el('div', {}, 'Waiting for the list.');
+  const devEmpty = el('div', { className: 'setting-note' }, LOADING);
   devEmpty.setAttribute('data-devices-empty', '');
-  devEmpty.style.cssText = 'font-size:13px;color:var(--muted);';
   devices.appendChild(devEmpty);
   const devSlot = el('div', {});
   devSlot.setAttribute('data-devices-slot', '');
@@ -551,27 +551,20 @@ function applyLimits(shell: HTMLElement, v: SettingsView): void {
   if (!lv) return;
   for (const spec of LIMIT_ROWS) {
     const row = group.querySelector(`[data-limit="${spec.key}"]`) as HTMLElement;
-    applyLimitRow(row, spec.name, lv.state === 'answered' ? lv[spec.pick] : null);
+    applyLimitRow(row, spec.name, spec.pick === 'claude' ? 'Claude' : 'Codex', lv.state === 'answered' ? lv[spec.pick] : null);
   }
   setLine(group.querySelector('[data-limits-refused]') as HTMLElement,
     lv.state === 'refused' ? lv.sentence : null);
   const check = group.querySelector('[data-limits-check]') as HTMLButtonElement;
   check.disabled = lv.state === 'checking';
+  check.hidden = lv.state === 'checking';
   check.setAttribute('data-limits-state', lv.state);
-  const parts: [string, string][] = lv.state === 'checking'
-    ? [['limits-when', 'Checking…']]
-    : lv.state === 'answered'
-      ? [['limits-when', `Checked ${checkedAgo(lv.at, v.now ?? Date.now())}`], ['', ' · '], ['limits-again', 'Check again']]
-      : lv.state === 'refused'
-        ? [['limits-again', 'Check again']]
-        : [['limits-when', 'No answer came back.'], ['', ' '], ['limits-again', 'Check again']];
-  if (check.textContent !== parts.map(([, t]) => t).join('')) {
-    // Wrap the text in one span: separate flex items would discard spaces
-    // around the bare separator while centring the 44px button's contents.
-    const line = el('span', {});
-    line.append(...parts.map(([cls, t]) => (cls ? el('span', { className: cls }, t) : document.createTextNode(t))));
-    check.replaceChildren(line);
-  }
+  const when = lv.state === 'checking' ? 'Checking…'
+    : lv.state === 'answered' ? `Checked ${checkedAgo(lv.at, v.now ?? Date.now())}`
+      : lv.state === 'refused' ? ''
+        : 'No answer.';
+  const whenNode = group.querySelector('[data-limits-when]') as HTMLElement;
+  if (whenNode.textContent !== when) whenNode.textContent = when;
 }
 
 function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers): void {
@@ -591,21 +584,23 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
 
   applyLimits(shell, v);
 
-  const app = shell.querySelector('[data-settings-app]') as HTMLElement;
-  // This informational group has no editable controls whose state or focus
-  // needs preservation.
-  const head = app.firstElementChild!;
-  app.replaceChildren(head);
+  const app = shell.querySelector('[data-settings-app-info]') as HTMLElement;
+  app.replaceChildren();
   if (v.buildId !== undefined && v.buildId !== '') {
     const row = kv('Build', v.buildId, true);
     row.setAttribute('data-build-id', '');
     app.appendChild(row);
   }
   app.appendChild(kv('Server', v.server, true));
-  const why = el('div', {},
-    'Version on this phone.');
-  why.style.cssText = 'font-size:13px;color:var(--muted);line-height:1.45;margin-top:8px;';
-  app.appendChild(why);
+  const diagnostics = shell.querySelector<HTMLInputElement>('[data-diagnostics-switch]')!;
+  const recording = v.diagnostics ?? false;
+  if (diagnostics.checked !== recording) diagnostics.checked = recording;
+  shell.querySelector<HTMLElement>('[data-setting-row="diagnostics"]')!.hidden = h.onSetDiagnostics === undefined;
+  diagnostics.onchange = () => {
+    const asked = diagnostics.checked;
+    diagnostics.checked = recording;
+    h.onSetDiagnostics?.(asked);
+  };
 
   const status = shell.querySelector('[data-deploy-key-status]') as HTMLElement;
   // Show setup status only for `set` or `none`. During `unsent` and
@@ -615,7 +610,7 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
   const has = stage === 'set';
   status.hidden = stage === 'unsent' || stage === 'unconfirmed';
   status.textContent = status.hidden ? ''
-    : has ? 'Deploy key set up on this device.' : 'No deploy key on this device.';
+    : has ? 'Deploy key set up on this device.' : NO_DEPLOY_KEY;
   status.setAttribute('data-has-deploy-key', String(has));
 
   const slot = shell.querySelector('[data-deploy-enroll-slot]') as HTMLElement;
@@ -645,13 +640,11 @@ function applySettings(shell: HTMLElement, v: SettingsView, h: SettingsHandlers)
     devErr.setAttribute('data-error-key', errKey);
     // Provide dismissal for the red error, with the control at the flex
     // row's end.
-    const line = el('div', {});
-    line.setAttribute('data-devices-error', '');
-    line.setAttribute('role', 'status');
-    line.style.cssText = 'display:flex;align-items:flex-start;gap:10px;font-size:13px;color:var(--halt);line-height:1.45;margin-bottom:10px;';
-    const words = el('div', {}, lastError ?? '');
-    words.style.flex = '1';
-    line.appendChild(words);
+    const word = v.devices?.lastErrorWord ?? null;
+    const words: string | Node = word
+      ? unfold({ key: errKey, message: lastError ?? '', lead: EXPLAIN_LEAD['revoke-unknown'], detail: `reason: ${word}` })
+      : lastError ?? '';
+    const line = message('halt', words, 'data-devices-error');
     if (dismissible(line, errKey)) devErr.appendChild(line);
   }
   const devEmpty = shell.querySelector('[data-devices-empty]') as HTMLElement;

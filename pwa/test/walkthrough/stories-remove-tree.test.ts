@@ -85,6 +85,10 @@ runIf('remove-tree-from-header', async () => {
     const results = forgetManyAcks(phone).flatMap((frame) =>
       ((frame.body as { results?: Array<{ model_id: string }> }).results ?? []).map((result) => result.model_id));
     expect(results).toEqual(expect.arrayContaining([ids.outer!, ids.inner!, owner]));
+    await phone.until('tree removal returns to landing', () => phone.$('[data-workspaces-shell]'));
+    await phone.until('the retired tree leaves the activity map',
+      () => !phone.$(`[data-resident-open="${owner}"]`));
+    expect(phone.$('[data-forget-result]')).toBeNull();
   });
 }, 150_000);
 

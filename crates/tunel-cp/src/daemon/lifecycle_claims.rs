@@ -29,7 +29,6 @@ use std::time::Instant;
 #[cfg(feature = "testing")]
 use super::test_hooks::ContentionSlot;
 
-/// One local gate per resident.
 pub(super) struct Lifecycle {
     /// Entries are never removed. A caller locks a gate after releasing this
     /// map, so removing an entry while a gate is held, or about to be locked,
@@ -82,7 +81,7 @@ impl Lifecycle {
         }
     }
 
-    /// Returns the gate of `model_id`. The map is locked only for the lookup,
+    /// The map is locked only for the lookup,
     /// never during an operation.
     pub(super) fn gate(&self, model_id: &str) -> Gate {
         let mutex = self
@@ -100,7 +99,7 @@ impl Lifecycle {
         }
     }
 
-    /// Returns the gates of `ids`, sorted and deduplicated. A resident named
+    /// A resident named
     /// twice (a sender messaging itself) gets one gate, locked once.
     pub(super) fn gates(&self, ids: &[&str]) -> GateSet {
         let mut ids = ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
@@ -206,7 +205,6 @@ impl LifecycleClaim<'_> {
 }
 
 impl GateSet {
-    /// Locks every gate, in order, blocking on each.
     pub(super) fn lock_all(&self) -> Vec<LocalClaim<'_>> {
         self.gates.iter().map(Gate::lock).collect()
     }

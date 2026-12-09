@@ -25,7 +25,7 @@ vi.mock('../src/conn.js', () => ({
     sendListDevices(): void {}
     sendUsageLimits(): string { return mocks.sendUsageLimits(); }
     cancelUsageDeadline(): void { mocks.cancelUsageDeadline(); }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -40,6 +40,8 @@ vi.mock('../src/store.js', () => ({
   loadDisplayPrefs: () => Promise.resolve({ formatMessages: true, thinkingAnimation: true }),
   DEFAULT_DISPLAY_PREFS: { formatMessages: true, thinkingAnimation: true },
   saveDisplayPrefs: vi.fn(() => Promise.resolve()),
+  loadDiagnostics: async () => null,
+  saveDiagnostics: async () => {},
   loadDeployKey: vi.fn(async () => null),
   saveDeployKey: vi.fn(async () => {}),
 }));
@@ -64,6 +66,12 @@ async function openSettings(): Promise<HTMLElement> {
   return root;
 }
 const button = (root: HTMLElement) => root.querySelector('[data-limits-check]') as HTMLButtonElement;
+/** The limits line as drawn: the grey text, and the Check again text button
+ *  or null while it is hidden. */
+const limitsLine = (root: HTMLElement): [string, string | null] => [
+  root.querySelector('[data-limits-when]')!.textContent ?? '',
+  button(root).hidden ? null : button(root).textContent,
+];
 const reading = (at: number) => ({
   claude: { weekly: { pct: 86, resets_at_ms: at + 86_400_000 }, checked_at_ms: at },
   codex: { weekly: { pct: 4, resets_at_ms: at + 86_400_000 }, checked_at_ms: at },
@@ -72,11 +80,11 @@ const reading = (at: number) => ({
 test('"Checked just now" becomes "Checked 1 min ago" as the minute passes, with nothing else happening', async () => {
   const root = await openSettings();
   expect(mocks.sendUsageLimits).toHaveBeenCalledTimes(1);
-  expect(button(root).textContent).toBe('Checking…');
+  expect(limitsLine(root)).toEqual(['Checking…', null]);
   mocks.onCb!({ kind: 'usage-limits', limits: reading(Date.now()) });
-  expect(button(root).textContent).toBe('Checked just now · Check again');
+  expect(limitsLine(root)).toEqual(['Checked just now', 'Check again']);
   await vi.advanceTimersByTimeAsync(61_000);
-  expect(button(root).textContent).toBe('Checked 1 min ago · Check again');
+  expect(limitsLine(root)).toEqual(['Checked 1 min ago', 'Check again']);
 });
 
 test('a refused check draws the refusal sentence, cancels the deadline, and never then says no answer came', async () => {
@@ -88,13 +96,13 @@ test('a refused check draws the refusal sentence, cancels the deadline, and neve
   } as never);
   await vi.advanceTimersByTimeAsync(100);
   const group = root.querySelector('[data-settings-group="weekly-limits"]') as HTMLElement;
-  expect(group.textContent).toContain('it was signed too long ago — send it again');
+  expect(group.textContent).toContain('Check limits was refused. It was signed too long ago. Send it again.');
   expect(mocks.cancelUsageDeadline).toHaveBeenCalledTimes(1);
-  expect(button(root).textContent).toBe('Check again');
+  expect(limitsLine(root)).toEqual(['', 'Check again']);
   // A late deadline event must not replace an already displayed refusal.
   mocks.onCb!({ kind: 'usage-limits-unanswered' });
   expect(group.textContent).not.toContain('No answer came back');
   button(root).click();
   expect(mocks.sendUsageLimits).toHaveBeenCalledTimes(2);
-  expect(button(root).textContent).toBe('Checking…');
+  expect(limitsLine(root)).toEqual(['Checking…', null]);
 });

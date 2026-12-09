@@ -117,7 +117,7 @@ interface ControllerOptions {
 
 const CONTEXT_BYTES = 4_096;
 const RECORDING_MS = 120_000;
-export const DICTATION_MARKER = '[Phone dictation; transcription may be phonetic.]\n';
+export const DICTATION_MARKER = '[Dictation: typos possible]\n';
 // The server’s inference deadline is 30 seconds. Allow its typed timeout
 // to cross both links before the device’s deadline expires.
 const FINAL_MS = 32_000;
@@ -537,7 +537,6 @@ export class DictationController {
         this.commitEditor(attempt, span);
         return;
       }
-      // Words still being heard stay out of Undo, and the caret follows them.
       target.editor.replaceSpan(session.selectionStart, session.selectionStart + session.editorSpan, span,
         { history: false, cursorAfter: true });
       session.editorSpan = editorLength(span);
@@ -609,7 +608,6 @@ export class DictationController {
     if (changed) input.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
-  /** The field the words go into. */
   private typingSurface(target: DictationTarget): HTMLElement {
     return target.kind === 'composer' ? target.input : target.shell;
   }

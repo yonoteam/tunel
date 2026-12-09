@@ -108,7 +108,6 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 4;
 
 /// The admin server reuses the daemon's open store to avoid contending for
 /// its lifetime flock.
-/// An accept failure stops the server.
 ///
 /// Hold `cross_socket_gate` during key removal to serialize with deploy
 /// verification and root approvals, which recheck the signer and mark the
@@ -202,7 +201,7 @@ fn run_request(store: &Store, gate: &std::sync::Mutex<()>, req: AdminRequest) ->
         AdminRequest::Untrust { fingerprint } => {
             // Desk commands can block until approvals finish the transition
             // from signature verification to execution under this gate.
-            let gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            let gate = crate::lock_recover(gate);
             let removed = store.untrust_signer(&fingerprint);
             drop(gate);
             match removed {
@@ -433,9 +432,12 @@ pub fn current_uid() -> u32 {
 }
 
 /// Unreadable credentials return `None`, which [`try_request`] refuses.
-/// Use a local libc call, matching `stage.rs`'s `read_peer_identity`, to
-/// avoid a dependency on `tunel-cp`.
 fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    peer_cred(stream).map(|cred| cred.uid)
+}
+
+/// A local libc call, to avoid a dependency on `tunel-cp`.
+pub(crate) fn peer_cred(stream: &std::os::unix::net::UnixStream) -> Option<libc::ucred> {
     use std::os::unix::io::AsRawFd as _;
     let mut cred = libc::ucred {
         pid: 0,
@@ -454,10 +456,7 @@ fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
             &mut len,
         )
     };
-    if rc != 0 {
-        return None;
-    }
-    Some(cred.uid)
+    (rc == 0).then_some(cred)
 }
 
 #[cfg(test)]

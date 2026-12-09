@@ -563,6 +563,96 @@ mod minting {
         assert!(mints(&cp).is_empty());
     }
 
+    #[test]
+    fn a_refused_preview_is_answered_with_its_cause_then_refused() {
+        for (case, path, reason) in [
+            ("missing", "gone.pdf", "not_found"),
+            ("directory", "folder", "not_a_file"),
+            ("large", "large.pdf", "too_large"),
+            ("text", "text.pdf", "not_previewable"),
+            ("root", "doc.pdf", "unavailable"),
+            ("socket", "doc.pdf", "unavailable"),
+            ("absent-socket", "doc.pdf", "unavailable"),
+            ("busy", "doc.pdf", "unavailable"),
+        ] {
+            for correlated in [true, false] {
+                let cp = CpBuilder::new_temp_with(|b| {
+                    if case == "absent-socket" {
+                        b.preview_socket(None)
+                    } else {
+                        with_a_preview_socket(b)
+                    }
+                });
+                cp.collect_link();
+                session_with_a_document(&cp, "m1");
+                let work = cp.dir.path().join("work");
+                std::fs::create_dir(work.join("folder")).unwrap();
+                std::fs::write(work.join("text.pdf"), b"plain text").unwrap();
+                super::write_of_len(work.join("large.pdf"), super::PREVIEW_MAX_BYTES + 1);
+                let held = if case == "busy" {
+                    Some(tunel_cp::testing::hold_all_worker_slots(&cp.cp))
+                } else {
+                    None
+                };
+                let model = if case == "root" {
+                    "missing-resident"
+                } else {
+                    "m1"
+                };
+                let nonce = a_fresh_nonce();
+                let mut payload = serde_json::json!({
+                    "action": "preview", "model_id": model, "path": path,
+                    "issued_at": proto::frame::now_ms(),
+                });
+                if correlated {
+                    payload["nonce"] = nonce.clone().into();
+                }
+                let frame = Frame {
+                    body: Some(signed_body(&Keys::generate(), &payload)),
+                    ..preview_frame(model, path)
+                };
+                if case == "busy" {
+                    cp.deliver(TunToCp::Inbound {
+                        device_id: ASKED.into(),
+                        frame,
+                    })
+                    .unwrap();
+                } else {
+                    deliver_and_settle(&cp, frame);
+                }
+                let direct: Vec<_> = cp
+                    .sent()
+                    .into_iter()
+                    .filter_map(|msg| match msg {
+                        CpToTun::Direct { device_id, frame } => Some((device_id, frame)),
+                        _ => None,
+                    })
+                    .collect();
+                if correlated {
+                    assert_eq!(direct.len(), 2, "{case}: {:?}", cp.sent());
+                    assert_eq!(direct[0].0, ASKED);
+                    assert_eq!(direct[0].1.kind, "preview_refused", "{case}");
+                    assert_eq!(
+                        direct[0].1.body,
+                        Some(serde_json::json!({"nonce": nonce, "reason": reason})),
+                        "{case}"
+                    );
+                    assert_eq!(direct[1].0, ASKED);
+                    assert_eq!(direct[1].1.kind, "request_refused", "{case}");
+                    assert_eq!(
+                        direct[1].1.body,
+                        Some(serde_json::json!({"nonce": nonce, "command": "preview"})),
+                        "{case}"
+                    );
+                } else {
+                    assert!(direct.is_empty(), "nonce-less {case}: {direct:?}");
+                }
+                assert!(mints(&cp).is_empty());
+                drop(held);
+            }
+        }
+    }
+
     /// The helper places sockets in each test's temporary directory to avoid
     /// collisions between tests and include sockets in directory cleanup.
     fn with_a_preview_socket(b: CpBuilder) -> CpBuilder {

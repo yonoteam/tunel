@@ -91,6 +91,45 @@
       }
     },
     {
+      "id": "approval_card.question_typed_and_secret",
+      "shape": "approval_card",
+      "note": "the three words the one screen whose text talks a person into granting authority is drawn from; the app has a branch per word and nothing for a fourth",
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
       "id": "approval_card.permission.remove.card",
       "shape": "approval_card",
       "from": "approval_card.permission",
@@ -1945,6 +1984,2455 @@
                 }
               ],
               "question": "Tabs or spaces?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.card",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.card",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": 7,
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.card",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": null,
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.empty.card",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "empty",
+        "path": "/card"
+      },
+      "input": {
+        "json": {
+          "card": "",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            "not-an-object",
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            null,
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": 7,
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": null,
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.empty.questions.0.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.is_other",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/is_other"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.is_other",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/is_other"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": "false",
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.is_other",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/is_other"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": null,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": "false",
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": null,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.options",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.options",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": "not-a-list",
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.options",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": null,
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                "not-an-object"
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                null
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": 7,
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": null,
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.empty.questions.0.options.0.description",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/options/0/description"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": 7
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": null
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.empty.questions.0.options.0.label",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/options/0/label"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": ""
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ]
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": 7
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": null
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.empty.questions.0.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/0/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": ""
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.1",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/1"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.1",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/1"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            "not-an-object"
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.1",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/1"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            null
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.1.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/1/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.1.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/1/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": 7,
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.1.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/1/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": null,
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.empty.questions.1.header",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/1/header"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.1.is_secret",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/1/is_secret"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.1.is_secret",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/1/is_secret"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": "false",
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.1.is_secret",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/1/is_secret"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": null,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.1.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/1/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.1.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/1/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": "false",
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.1.multi_select",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/1/multi_select"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": null,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.1.options",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/1/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.1.options",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/1/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": "not-a-list",
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.1.options",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/1/options"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": null,
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.remove.questions.1.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "remove",
+        "path": "/questions/1/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": []
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.retype.questions.1.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "retype",
+        "path": "/questions/1/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": 7
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.null.questions.1.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "null",
+        "path": "/questions/1/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": null
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.empty.questions.1.question",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "empty",
+        "path": "/questions/1/question"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": ""
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.unknown_field",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.unknown_field.questions.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/questions/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "a_field_from_a_later_server": "x",
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.unknown_field.questions.0.options.0",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/questions/0/options/0"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "a_field_from_a_later_server": "x",
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
+            }
+          ]
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "approval_card.question_typed_and_secret.unknown_field.questions.1",
+      "shape": "approval_card",
+      "from": "approval_card.question_typed_and_secret",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/questions/1"
+      },
+      "input": {
+        "json": {
+          "card": "question",
+          "questions": [
+            {
+              "header": "Branch",
+              "is_other": true,
+              "multi_select": false,
+              "options": [
+                {
+                  "description": "The default branch",
+                  "label": "main"
+                }
+              ],
+              "question": "Which branch?"
+            },
+            {
+              "a_field_from_a_later_server": "x",
+              "header": "Token",
+              "is_secret": true,
+              "multi_select": false,
+              "options": [],
+              "question": "Paste the token"
             }
           ]
         }

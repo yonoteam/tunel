@@ -14,10 +14,13 @@ import path from 'node:path';
 import { binariesBuilt, until, FAKE_HARNESS } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
+import { launchFromTheApp } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { Conn } from '../../src/conn.js';
 import { type Frame } from '../../src/wire.js';
 import { testWindow } from '../helpers/test-window.js';
+import { GRANT_PHASE_PREVIEW } from '../../src/model/trace-words.js';
+import { LAUNCH_WORDS } from '../../src/views/browse.js';
 
 /** The app coalesces redraws through `render-schedule.ts`. A redraw queued before this
  * helper runs before its callback, so inspect the screen after the callback. */
@@ -159,7 +162,7 @@ runIf('a message you send is on the screen you sent it from', async () => {
 
     await phone.until(
       'the injected record lands as collapsed context',
-      () => phone.all('.tool[data-tool="context"]').some((el) => el.textContent?.includes('name: some-skill')),
+      () => phone.all('.record-bubble[data-tool="context"]').some((el) => el.textContent?.includes('name: some-skill')),
       15000,
     );
     expect(
@@ -227,11 +230,11 @@ runIf('a tapped tool disclosure survives a new frame', async () => {
 
     // Device reports found tappable but blank tool strips. Require readable summary text,
     // not only a disclosure element.
-    const tool = phone.$('details.tool');
+    const tool = phone.$('details.record-bubble[data-tool="Bash"]');
     expect(tool).not.toBeNull();
     const summaryText = (tool!.querySelector('summary')?.textContent ?? '').trim();
     expect(summaryText.length).toBeGreaterThan(0);
-    expect(tool!.querySelector('summary .toolrow')).not.toBeNull();
+    expect(tool!.querySelector('summary [data-record-title]')?.textContent).toBe('Bash');
 
     // Tap the real disclosure to exercise native `<details>` behavior. Assigning `.open`,
     // as unit tests do, checks state retention without checking interaction.
@@ -394,7 +397,7 @@ runIf('a message slid with no link says it was not delivered, keeps the words, a
     await phone.until('the message is marked undelivered rather than sitting silent',
       () => phone.$('[data-chat-status="undelivered"]'), 10000);
     expect(phone.$('[data-chat-status="undelivered"]')?.textContent).toContain('are you there?');
-    expect(phone.screen()).toContain('Not delivered — try again.');
+    expect(phone.screen()).toContain('Not delivered. Try again.');
     expect(input.value, 'the words are still in the composer').toBe('are you there?');
 
     // Rebuild the session shell to verify that app state retains the draft independently
@@ -422,40 +425,13 @@ runIf('a message slid with no link says it was not delivered, keeps the words, a
   });
 }, 90000);
 
-/** Read the assigned id from the session screen instead of asking the server directly.
- * Stop stories must launch through the app: outside systemd, the launcher can stop only a
- * process it launched and retained a handle for. A separate `tunel-cp start` process has
- * already exited and leaves the daemon reporting nothing to stop. Production systemd
- * launch paths do not have that distinction. */
-async function launchFromTheApp(phone: Phone, folder: string): Promise<string> {
-  phone.tap('[data-new-resident]');
-  await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'), 10000);
-  phone.typeInto('[data-resident-name]', folder);
-  phone.typeInto('[data-new-dir]', folder);
-  phone.tap('[data-harness="claude-code"]');
-  phone.tap('[data-create-launch]');
-  await phone.until('the new session opens', () => phone.$('[data-chat]'), 30000);
-  const modelId = phone.$('[data-session]')?.getAttribute('data-session');
-  if (!modelId) throw new Error(`the launched session's screen carries no model id; it reads: ${phone.screen().slice(0, 400)}`);
-  // A chat field establishes navigation but not end-to-end trace delivery. The daemon
-  // spawns before publishing the launch acknowledgement, so the from-zero subscribe can
-  // race the spawn. The shim may also not have connected yet, when chat is refused as not
-  // connected. Wait for `running`, then require a visible message and reply.
-  await phone.untilTakesMessages(modelId);
-  phone.typeInto('[data-chat]', 'still there');
-  phone.slide('[data-send]');
-  await phone.until('the resident answers on the newly opened session',
-    () => phone.screen().includes('echo: still there'), 20000);
-  return modelId;
-}
-
 /** The helper reuses an occupied canonical workspace without creating another directory.
  * The shared-workspace story checks the paths actually accepted by the registry. */
 async function launchIntoOccupiedWorkspace(phone: Phone, name: string): Promise<string> {
   phone.tap('[data-new-resident]');
   await phone.until('the existing workspace is listed', () => phone.$('[data-dir="alpha"]'), 10000);
   phone.tap('[data-dir="alpha"] .rowhit');
-  await phone.until('the shared-workspace warning is shown', () => phone.$('[data-occupied-warning]'), 10000);
+  await phone.until('the workspace is open', () => phone.$('[data-crumb][aria-current="page"]')?.textContent === 'alpha', 10000);
   phone.typeInto('[data-resident-name]', name);
   phone.tap('[data-harness="claude-code"]');
   phone.tap('[data-launch-here]');
@@ -592,8 +568,6 @@ runIf('a session that stopped and was picked up says so in its own trace', async
       20000,
     );
 
-    // Require earlier speech, then `stopped`, then `resumed`, preserving the event order
-    // in replay.
     const lines = phone.all('[data-line]');
     const at = (attr: string): number => lines.findIndex((l) => l.getAttribute('data-lifecycle') === attr);
     const spoke = lines.findIndex((l) => (l.textContent ?? '').includes('echo: still there'));
@@ -601,12 +575,10 @@ runIf('a session that stopped and was picked up says so in its own trace', async
     expect(at('stopped')).toBeGreaterThan(spoke);
     expect(at('resumed')).toBeGreaterThan(at('stopped'));
 
-    // Use rules across the conversation to distinguish process boundaries from remarks.
-    // Rendering them as note bubbles can make an interruption appear to be ordinary
-    // conversation text.
+    // Process boundaries are record bubbles, apart from remarks: a message
+    // bubble would make an interruption look like conversation text.
     const stopped = phone.$('[data-lifecycle="stopped"]')!;
-    expect(stopped.className).toContain('lifemark');
-    expect(stopped.querySelector('.rule')).not.toBeNull();
+    expect(stopped.classList.contains('record-bubble')).toBe(true);
     expect(stopped.querySelector('.tbubble')).toBeNull();
     expect(stopped.textContent).toContain('Stopped');
     // Display the transition's `state_since` as a clock time so the boundary indicates
@@ -669,8 +641,6 @@ runIf('a multi-line message survives the resident speaking under it', async () =
     phone.typeInto('[data-chat]', 'first line\nsecond line\nthird line');
     expect(field.rows).toBe(3);
 
-    // Preserve the multiline draft's expanded height as well as its text when a frame
-    // arrives.
     await phone.until('the resident speaks', () => phone.screen().includes('burst-record-1'), 15000);
     const after = phone.$('[data-chat]') as HTMLTextAreaElement;
     expect(after.value).toBe('first line\nsecond line\nthird line');
@@ -731,7 +701,6 @@ runIf('a half-typed message survives an activity map, and another session opened
     const reopened = phone.$('[data-chat]') as HTMLTextAreaElement;
     expect(reopened).not.toBe(composer);
     expect(reopened.value).toBe('half a thought');
-    // A restored draft must enable Send without requiring another edit.
     expect(phone.$('[data-send]')?.getAttribute('aria-disabled')).toBe('false');
   });
 }, 120000);
@@ -761,7 +730,7 @@ runIf('a session that is finished with is removed, and the folder is not', async
     // Require the confirmation to use the server-reported directory and preserve the
     // files reassurance.
     expect(phone.$('[data-confirm-forget]')?.textContent).toContain('iota');
-    expect(phone.$('[data-confirm-forget]')?.textContent).toContain('files are untouched');
+    expect(phone.$('[data-confirm-forget]')?.textContent).toMatch(/files will remain/);
 
     // Link loss must disarm removal in the model and withdraw both the header action and
     // open confirmation.
@@ -778,15 +747,15 @@ runIf('a session that is finished with is removed, and the folder is not', async
     await phone.until('the confirmation is up again', () => phone.$('[data-confirm-forget]'));
 
     phone.tap('[data-confirm-yes]');
-    // Check both the registry removal and the later activity map that withdraws the
-    // header action.
     await phone.until('the session is retired by the server', () => stack.registryState(modelId) === 'absent', 25000);
     await phone.until('the header action is gone with its row', () => !phone.$('[data-session-remove]'), 10000);
     expect(phone.$('[data-confirm-forget]')).toBeNull();
-    phone.tap('[data-back]');
+    await phone.until('removal returns to the workspace landing', () => phone.$('[data-workspaces-shell]'));
+    expect(phone.$('[data-forget-result]')).toBeNull();
     await phone.until('the other resident remains on the workspace landing',
       () => phone.$(`[data-resident-open="${running}"]`), 10000);
-    expect(phone.$(`[data-resident-open="${modelId}"]`)).toBeNull();
+    await phone.until('the retired row leaves the activity map',
+      () => !phone.$(`[data-resident-open="${modelId}"]`));
 
     expect(existsSync(path.join(stack.dir, 'work', 'iota'))).toBe(true);
 
@@ -796,7 +765,6 @@ runIf('a session that is finished with is removed, and the folder is not', async
     // applied only in memory.
     const linkedBefore = stack.cpLinks();
     await stack.restartControlPlane();
-    // Require a replacement link before testing restart persistence.
     expect(stack.cpLinks()).toBe(linkedBefore + 1);
 
     const afterRestart = await stack.startResident('lambda');
@@ -850,7 +818,6 @@ runIf('every control does something you can see', async () => {
     expect(phone.$('[data-alerts-blocked]')).toBeTruthy();
     expect(phone.$('[data-alerts-blocked]')?.textContent).toContain('Alerts are off. To turn them on allow notifications.');
 
-    // Require the second tap to disable routing, verifying both toggle directions.
     phone.tap(`[data-model="${modelId}"] [data-bell]`);
     await phone.until('the server confirms it may not', () => bell() === 'off');
     // Hide the warning when no session is opted in.
@@ -858,17 +825,25 @@ runIf('every control does something you can see', async () => {
 
     expect(await tapChangesTheScreen(phone, '[data-new-resident]')).toBe(true);
     await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'), 10000);
+    expect(phone.$('.session-top [data-close-browser]')).not.toBeNull();
+    expect(phone.$('.session-top h2')?.textContent).toBe(LAUNCH_WORDS.title);
 
-    // Expose missing-folder state by disabling Create & launch, then enable it when a
+    // Expose missing-folder state by blocking Create and launch, then enable it when a
     // folder is supplied. A visually unchanged inert control would conceal the
     // prerequisite.
-    expect((phone.$('[data-create-launch]') as HTMLButtonElement).disabled).toBe(true);
+    const blocked = (sel: string) => phone.$(sel)?.getAttribute('aria-disabled') === 'true';
+    expect(blocked('[data-create-launch]')).toBe(true);
+    // A tap on Launch with no harness chosen reaches the button and says why.
+    expect(phone.$('[data-launch-harness-hint]')?.textContent).toBe('');
+    phone.tap('[data-launch-here]');
+    expect(phone.$('[data-launch-harness-hint]')?.textContent).toBe(LAUNCH_WORDS.chooseHarness);
     phone.tap('[data-harness="claude-code"]');
-    expect((phone.$('[data-create-launch]') as HTMLButtonElement).disabled).toBe(true);
+    expect(phone.$('[data-launch-harness-hint]')?.textContent).toBe('');
+    expect(blocked('[data-create-launch]')).toBe(true);
     phone.typeInto('[data-resident-name]', 'eta');
-    expect((phone.$('[data-create-launch]') as HTMLButtonElement).disabled).toBe(true);
+    expect(blocked('[data-create-launch]')).toBe(true);
     phone.typeInto('[data-new-dir]', 'eta');
-    expect((phone.$('[data-create-launch]') as HTMLButtonElement).disabled).toBe(false);
+    expect(blocked('[data-create-launch]')).toBe(false);
 
     expect(await tapChangesTheScreen(phone, '[data-close-browser]')).toBe(true);
     await phone.until('the workspace landing is back', () => phone.$('[data-new-resident]'));
@@ -931,8 +906,6 @@ runIf('a session\'s notifications are remembered by the server, not the screen',
       () => second.$(`[data-model="${secondModelId}"] [data-bell]`)?.getAttribute('data-bell') === 'on', 10000);
     expect(second.$(`[data-model="${modelId}"] [data-bell]`)?.getAttribute('data-bell')).toBe('off');
 
-    // The first phone's choice must remain enabled when the second device changes its own
-    // set.
     expect(phone.$(`[data-model="${modelId}"] [data-bell]`)?.getAttribute('data-bell')).toBe('on');
   });
 }, 120000);
@@ -950,13 +923,12 @@ runIf('a folder shared with a resident launches beside it without a consent tick
     phone.tap('[data-new-resident]');
     await phone.until('the root lists alpha', () => phone.$('[data-dir="alpha"]'), 10000);
     phone.tap('[data-dir="alpha"] .rowhit');
-    await phone.until('the shared-workspace warning is shown',
-      () => phone.$('[data-occupied-warning]'), 10000);
+    await phone.until('the workspace is open', () => phone.$('[data-crumb][aria-current="page"]')?.textContent === 'alpha', 10000);
     phone.typeInto('[data-resident-name]', 'alpha-shared');
     phone.tap('[data-harness="claude-code"]');
     expect(phone.$('[data-overwrite-acceptance]'), 'no consent tick stands between the operator and the launch').toBeNull();
-    expect((phone.$('[data-launch-here]') as HTMLButtonElement).disabled,
-      'a harness is all the final action needs beside another resident').toBe(false);
+    expect(phone.$('[data-launch-here]')?.getAttribute('aria-disabled'),
+      'a harness is all the final action needs beside another resident').toBeNull();
     phone.tap('[data-launch-here]');
     await phone.until('the shared-directory resident opens', () => phone.$('[data-chat]'), 30000);
     expect(phone.$('[data-session]')?.getAttribute('data-session')).not.toBe(modelId);
@@ -978,11 +950,11 @@ runIf('a nameless launch beside a resident named after its folder is called "<fo
     phone.tap('[data-new-resident]');
     await phone.until('the root lists rho', () => phone.$('[data-dir="rho"]'), 10000);
     phone.tap('[data-dir="rho"] .rowhit');
-    await phone.until('the shared-workspace warning is shown', () => phone.$('[data-occupied-warning]'), 10000);
+    await phone.until('the workspace is open', () => phone.$('[data-crumb][aria-current="page"]')?.textContent === 'rho', 10000);
     const nameField = phone.$('[data-resident-name]') as HTMLInputElement;
     expect(nameField.value, 'the name is left empty').toBe('');
     expect(nameField.placeholder).toBe('rho 2');
-    expect(phone.$('[data-resident-name-hint]')?.textContent).toBe('Leave empty to use “rho 2”.');
+    expect(phone.$('[data-resident-name-hint]')?.textContent).toBe('');
     phone.tap('[data-harness="claude-code"]');
     phone.tap('[data-launch-here]');
     await phone.until('the second session opens', () => phone.$('[data-chat]'), 30000);
@@ -1053,8 +1025,6 @@ runIf('shared workspace mixed bulk removal leaves files untouched', async () => 
     try {
       phone.tap('[data-edit-residents]');
       await phone.until('bulk selection is active', () => phone.$('[data-bulk-select]'));
-      // With no selection, Cancel exits edit mode. Selecting a resident changes it to
-      // Remove.
       expect(phone.$('[data-forget-many]')?.textContent).toBe('Cancel');
       phone.tap('[data-forget-many]');
       await phone.until('Cancel leaves the selection', () => phone.$('[data-bulk-select]') === null, 5000);
@@ -1066,16 +1036,15 @@ runIf('shared workspace mixed bulk removal leaves files untouched', async () => 
       phone.tap(`[data-bulk-select="${secondId}"]`);
       phone.tap('[data-forget-many]');
       await phone.until('the plural removal confirmation is visible', () => phone.$('[data-bulk-confirmation]'));
-      expect(phone.$('[data-bulk-confirmation]')?.textContent).toContain('Remove 2 residents?');
+      expect(phone.$('[data-bulk-confirm-send]')?.textContent).toBe('Remove 2 residents');
+      expect(phone.$('[data-bulk-confirmation]')?.textContent).not.toContain('?');
       phone.tap('[data-bulk-confirm-send]');
-      // Confirmation exits edit mode immediately. A later mixed-result refusal must
-      // appear as one landing line naming the retained resident.
       await phone.until('edit mode closes on confirm', () => phone.$('[data-bulk-select]') === null, 5000);
       await phone.until('the server returns a mixed bulk result',
         () => phone.$('[data-bulk-outcome]')?.textContent?.includes('1 not removed'), 25000);
 
       expect(phone.$('[data-bulk-outcome]')?.textContent)
-        .toContain('1 not removed: shared-two is open in a terminal.');
+        .toContain('1 not removed. shared-two is open in a terminal.');
       expect(phone.$('[data-bulk-status]'), 'no in-edit status line survives the exit').toBeNull();
       expect(phone.$(`[data-model="${secondId}"]`), 'the refused resident is still listed').toBeTruthy();
       const bulkAck = phone.frames('control').filter((frame) => frame.type === 'forget_many_ack').at(-1);
@@ -1247,8 +1216,8 @@ runIf('production Spawn creates an independent child without registry edits', as
     }, 10000);
     await until('the phone labels the unregistered grant outcome unknown',
       () => phone.$(`[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"]`), 10000);
-    expect(phone.$(`[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"] [data-grant-phase-copy]`)
-      ?.textContent).toContain('authority outcome unknown');
+    expect(phone.$(`[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"] [data-record-preview]`)
+      ?.textContent).toBe(GRANT_PHASE_PREVIEW['awaiting-registration']);
 
     await stack.restartControlPlane();
     await until('the durable awaiting-registration grant survives control-plane restart',
@@ -1277,7 +1246,6 @@ runIf('production Spawn creates an independent child without registry edits', as
     // sub-agents, the other the single child that counted.
     // Distinguish the child-specific outcome link from the Spawned-pane tab by naming the
     // child. Two bare Spawned controls previously navigated to different destinations.
-    // Require the outcome link to open exactly that child.
     await phone.until('the spawn outcome link is named for the child',
       () => phone.$(`[data-tail] [data-open-spawned-child="${childId}"]`)?.textContent === 'Open delegated-child', 10000);
     expect(phone.all('[data-tail] button').filter((button) => button.textContent?.trim() === 'Spawned')).toHaveLength(0);
@@ -1447,7 +1415,6 @@ runIf('a frame the app cannot read does not take the screen with it', async () =
       await phone.until('the screen redraws from the frame it could not read',
         () => phone.$('[data-frame-error]'), 10000);
 
-      // Rejecting the malformed map must preserve the previous readable session list.
       expect(phone.$(`[data-model="${modelId}"]`)).not.toBeNull();
       expect(phone.screen()).toContain('nu');
       // Show skipped-frame feedback on screen because an installed PWA does not expose
@@ -1471,7 +1438,7 @@ runIf('a frame the app cannot read does not take the screen with it', async () =
       expect(phone.$('[data-frame-error]')).toBeNull();
       expect(phone.$(`[data-model="${modelId}"]`)).not.toBeNull();
     });
-    expect(diagnostic.mock.calls).toEqual([['the session list could not be read: models must be an array']]);
+    expect(diagnostic.mock.calls).toEqual([['the resident list could not be read: models must be an array']]);
   } finally {
     diagnostic.mockRestore();
   }
@@ -1551,28 +1518,13 @@ runIf('a session handed to a terminal can be removed, and its folder is not', as
 
     phone.tap('[data-session-remove]');
     await phone.until('the confirmation is up', () => phone.$('[data-confirm-forget]'));
-    expect(phone.$('[data-confirm-forget]')?.textContent).toContain('files are untouched');
+    expect(phone.$('[data-confirm-forget]')?.textContent).toMatch(/files will remain/);
 
-    // Observe `forgotten` before waiting for registry absence. The control plane commits
-    // removal before publishing its acknowledgement, so an absent record does not
-    // establish that the app received or rendered the result.
-    const forgotten = latchStatus(phone, 'data-forget-result');
     phone.tap('[data-confirm-yes]');
-    await phone.until(
-      'the signed forget result is rendered by the phone',
-      () => forgotten.seen.includes('forgotten'),
-      25000,
-    );
-    await phone.until(
-      'the session is gone from the authoritative registry',
-      () => stack.registryState(modelId) === 'absent',
-      25000,
-    );
-    forgotten.stop();
-
-    // Verify the signed result and registry removal independently of the view.
-    expect(forgotten.seen).toContain('forgotten');
-    expect(stack.registryState(modelId)).toBe('absent');
+    await phone.until('removal returns to the landing', () => phone.$('[data-workspaces-shell]'));
+    await phone.until('the retired row is absent', () => !phone.$(`[data-resident-open="${modelId}"]`));
+    expect(phone.$('[data-forget-result]')).toBeNull();
+    await phone.until('the authoritative registry has removed the resident', () => stack.registryState(modelId) === 'absent');
     expect(existsSync(path.join(stack.dir, 'work', 'eta'))).toBe(true);
   });
 }, 120000);
@@ -1601,8 +1553,6 @@ runIf('a session a terminal still holds refuses to be picked up, and says why', 
         () => phone.$('[data-resume-result="in-use"]'),
         20000,
       );
-      // Keep the handed-off state while explaining that the operator must close the
-      // terminal.
       expect(phone.screen()).toContain('Close it');
       expect(phone.$('[data-state="handed-off"]')).not.toBeNull();
       // Refuse before relaunching. Starting another harness would create a second writer
@@ -1667,10 +1617,10 @@ runIf('a handed-off conversation is not silently missing', async () => {
     expect(closed).not.toBeNull();
     // Explain that terminal conversation is unrecorded during the interval. A handoff
     // label alone does not disclose the missing content.
-    expect(opened!.textContent).toContain('Handed off to a terminal');
+    expect(opened!.textContent).toContain('Handed off');
     expect(opened!.textContent).toContain(
       'Anything said there is not recorded here until it is picked back up.',
     );
-    expect(closed!.textContent).toContain('Picked back up from the terminal');
+    expect(closed!.textContent).toContain('Picked up');
   });
 }, 90000);

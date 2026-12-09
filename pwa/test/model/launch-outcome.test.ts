@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import {
-  launchOutcome, phoneSized, LAUNCH_REFUSAL_SENTENCE, type LaunchEvent, type LaunchContext,
+  launchOutcome, LAUNCH_REFUSAL_SENTENCE, type LaunchEvent, type LaunchContext,
 } from '../../src/model/launch-outcome.js';
 
 const ctx = (browsing: boolean, pendingNonce: string | null, pendingName: string | null = null): LaunchContext =>
@@ -17,7 +17,7 @@ test('pending puts no line on the landing, retires the last attempt\'s, and does
   expect(action.openModel).toBeUndefined();
   expect(action.notice).toBeUndefined();
   expect(action.clearsNotice).toBe(true);
-  expect(action.progress).toBe('starting…');
+  expect(action.progress).toBe('Starting reporter…');
   // Keep the nonce pending so the eventual outcome can still match it.
   expect(action.terminal).toBeFalsy();
 });
@@ -37,51 +37,43 @@ test('a started launch does not navigate when the browser was closed, and still 
   expect(action.notice).toBeUndefined();
 });
 
-test('a refusal names the resident, cut to its first clause, lower-cased, with no closing period', () => {
-  const e: LaunchEvent = {
-    kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused',
-    reason: 'That folder is outside the allowed area.: /home/op/elsewhere',
-  };
-  const action = launchOutcome(ctx(true, 'mine', 'reporter'), e);
-  expect(action.openModel).toBeUndefined();
-  expect(action.notice).toBe('reporter not started: that folder is outside the allowed area');
+const refused = (reason: string): LaunchEvent =>
+  ({ kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason });
+
+test('the progress line names the resident', () => {
+  const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'pending' };
+  expect(launchOutcome(ctx(true, 'mine', 'reporter'), e).progress).toBe('Starting reporter…');
+  expect(launchOutcome(ctx(true, 'mine', 'notes 2'), e).progress).toBe('Starting notes 2…');
+  expect(launchOutcome(ctx(true, 'mine', null), e).progress).toBe('Starting…');
 });
 
-test('a short server clause is drawn after the name as it came', () => {
-  const e: LaunchEvent = {
-    kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'folder missing',
-  };
-  expect(launchOutcome(ctx(true, 'mine', 'reporter'), e).notice).toBe('reporter not started: folder missing');
+test('each listed refusal reads <name> not started: <clause>, with nothing behind a ▸', () => {
+  const cases: [string, string][] = [
+    ['folder missing', 'reporter not started: folder missing.'],
+    ['That folder is outside the allowed area.', 'reporter not started: that folder is outside the allowed area.'],
+    ['Busy. Try again.', 'reporter not started: busy. Try again.'],
+    ['A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.',
+      'reporter not started: the disk is almost full. Free space, then try again.'],
+    ['Tunel could not read the disk safety status. No resident was started. Try again shortly.',
+      'reporter not started: the disk could not be checked. Try again.'],
+    ['The sandbox on the server is missing or out of date. Run the installer again at the desk.',
+      'reporter not started: the sandbox is missing or out of date. Run the installer again on the computer.'],
+    ['Tunel could not establish the shared resident safety boundary. No resident was started.',
+      'reporter not started: safety limits could not be set up.'],
+    ['model_not_offered', 'reporter not started: that model is no longer available. Pick another.'],
+  ];
+  for (const [reason, line] of cases) {
+    expect(launchOutcome(ctx(true, 'mine', 'reporter'), refused(reason)).notice, reason).toEqual({ text: line });
+  }
 });
 
-test('an acronym at the start of a reason keeps its capitals', () => {
-  const e: LaunchEvent = {
-    kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'MCP probe refused.',
-  };
-  expect(launchOutcome(ctx(true, 'mine', 'reporter'), e).notice).toBe('reporter not started: MCP probe refused');
-});
-
-test('busy is said on its own, without a name', () => {
-  const e: LaunchEvent = {
-    kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'Busy — try again.',
-  };
-  expect(launchOutcome(ctx(true, 'mine', 'reporter'), e).notice).toBe('Busy — try again.');
-});
-
-test('the canonical disk emergency refusal remains an exact standalone sentence', () => {
-  const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.' };
-  expect(launchOutcome(ctx(true, 'mine', 'cleanup'), e).notice).toBe('A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.');
-});
-
-test('the canonical unavailable disk status remains distinct and unchanged', () => {
-  const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'Tunel could not read the disk safety status. No resident was started. Try again shortly.' };
-  expect(launchOutcome(ctx(true, 'mine', 'cleanup'), e).notice).toBe('Tunel could not read the disk safety status. No resident was started. Try again shortly.');
-});
-
-test('a launch refused for the sandbox shows the server\'s sentence whole, not as a clause', () => {
-  const sentence = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
-  const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: sentence };
-  expect(launchOutcome(ctx(true, 'mine', 'reporter'), e).notice).toBe(sentence);
+test('an unlisted refusal shows <name> not started. with the whole refusal behind the ▸', () => {
+  const reason = 'reading /home/op/Programs/my_projects/tunel/tmp/Unlistable: Permission denied';
+  const action = launchOutcome(ctx(true, 'mine', 'reporter'), refused(reason));
+  expect(action.notice).toEqual({ text: 'reporter not started.', detail: reason });
+  expect(action.terminal).toBe(true);
+  expect(launchOutcome(ctx(true, 'mine', null), refused('MCP probe refused.')).notice)
+    .toEqual({ text: 'Not started.', detail: 'MCP probe refused.' });
 });
 
 test('a refusal reaches the user even after the browser it came from is closed', () => {
@@ -90,21 +82,21 @@ test('a refusal reaches the user even after the browser it came from is closed',
   };
   const action = launchOutcome(ctx(false, 'mine', 'reporter'), e);
   expect(action.openModel).toBeUndefined();
-  expect(action.notice).toBe('reporter not started: name already in use');
+  expect(action.notice).toEqual({ text: 'reporter not started: name already in use.' });
 });
 
 test('a refusal with no reason still names the resident', () => {
   const e: LaunchEvent = { kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused' };
   const action = launchOutcome(ctx(true, 'mine', 'reporter'), e);
   expect(action.openModel).toBeUndefined();
-  expect(action.notice).toBe('reporter not started.');
+  expect(action.notice).toEqual({ text: 'reporter not started.' });
 });
 
 test('a refusal for a launch whose name could not be predicted says so without a name', () => {
   const e: LaunchEvent = {
     kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'folder missing',
   };
-  expect(launchOutcome(ctx(true, 'mine', null), e).notice).toBe('Not started: folder missing');
+  expect(launchOutcome(ctx(true, 'mine', null), e).notice).toEqual({ text: 'Not started: folder missing.' });
 });
 
 test('an unacknowledged launch says nothing was heard and to check before retrying', () => {
@@ -112,7 +104,7 @@ test('an unacknowledged launch says nothing was heard and to check before retryi
   const action = launchOutcome(ctx(false, 'mine', 'reporter'), e);
   expect(action.openModel).toBeUndefined();
   // Without acknowledgement, do not claim a launch outcome or name a resident.
-  expect(action.notice).toBe('No answer. Check the list before retrying.');
+  expect(action.notice).toEqual({ text: 'No answer. Check the list.' });
 });
 
 // Terminal outcomes allow the app to clear the pending launch nonce.
@@ -140,7 +132,6 @@ test('a stale terminal event for a launch that a newer one has superseded does n
   // `onLaunch` does in the app.
   let pendingNonce: string | null = 'nonceB';
 
-  // A's late timeout must not settle B's pending nonce.
   const staleTimeoutForA: LaunchEvent = { kind: 'launch', nonce: 'nonceA', state: 'unacknowledged' };
   const staleAction = launchOutcome(ctx(false, pendingNonce), staleTimeoutForA);
   expect(staleAction).toEqual({});
@@ -157,17 +148,9 @@ test('a stale terminal event for a launch that a newer one has superseded does n
   expect(bAction.terminal).toBe(true);
 });
 
-test('a server error chain is cut to the clause a person needs', () => {
-  expect(phoneSized('reading /home/op/Programs/my_projects/tunel/tmp/Unlistable: Permission denied'))
-    .toBe('reading /home/op/Programs/my_projects/tunel/tmp/Unlistable');
-});
-
-test('a model_not_offered refusal reads as the operator\'s sentence, whole', () => {
-  const e: LaunchEvent = {
-    kind: 'launch', nonce: 'mine', state: 'acknowledged', result: 'refused', reason: 'model_not_offered',
-  };
-  const action = launchOutcome(ctx(true, 'mine', 'reporter'), e);
-  expect(action.notice).toBe('That model is no longer available. Pick another.');
-  expect(action.notice).toBe(LAUNCH_REFUSAL_SENTENCE.model_not_offered);
+test('a model_not_offered refusal settles the launch, and its word is one the vectors know', () => {
+  const action = launchOutcome(ctx(true, 'mine', 'reporter'), refused('model_not_offered'));
+  expect(action.notice).toEqual({ text: 'reporter not started: that model is no longer available. Pick another.' });
+  expect(LAUNCH_REFUSAL_SENTENCE.model_not_offered).toBe('Not started: that model is no longer available. Pick another.');
   expect(action.terminal).toBe(true);
 });

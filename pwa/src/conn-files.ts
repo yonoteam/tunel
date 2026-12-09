@@ -4,7 +4,7 @@ import type { ConnCore } from './conn-core.js';
 import type { FoundCursor, FoundCursorKind, WritePart } from './conn.js';
 import { signedBody, hex } from './identity.js';
 import {
-  parseListing, parseFileListing, parseFileWindow, parseFileWrite, parsePreviewReady,
+  parseListing, parseFileListing, parseFileWindow, parseFileWrite, parsePreviewReady, parsePreviewRefused,
   parseFoundTranscript, parseAppReady, parseAppRefused, parseLaunchModelsAnswer, parseRefused,
 } from './frame-body.js';
 import type { LaunchRow } from './views/types.js';
@@ -135,7 +135,7 @@ export class ConnFiles {
     return nonce;
   }
 
-  /** The frame for one part. The frame is built apart from sending so
+  /** The frame is built apart from sending so
    * `writeFits` measures exactly the shape `sendWritePart` sends. Unsigned,
    * it carries a placeholder of a signature's one length. */
   private buildWriteFrame(p: WritePart, nonce: string, signed: boolean): Frame {
@@ -336,7 +336,7 @@ export class ConnFiles {
     return true;
   }
 
-  /** The refusal handler matches control-channel `refused` records for `launch_models` by nonce.
+  /**
    * An older refusal without a nonce, or another request's nonce, cannot
    * settle this request and leaves its deadline active. */
   noteLaunchModelsRefusal(f: Frame): void {
@@ -399,10 +399,23 @@ export class ConnFiles {
    * assuming server channel restrictions enforce every kind.
    * Leave malformed or non-PDF token answers pending so the screen
    * eventually receives `preview-unanswered`, rather than clearing the
-   * request without displaying any outcome. Generic refusals use that
-   * same outcome, while read parsing failures have an explicit error event. */
+   * request without displaying any outcome. Specific refusals end the
+   * pending request with their cause; generic refusals retain the deadline's
+   * outcome for compatibility. */
   notePreviewAnswer(frame: Frame): boolean {
-    if (frame.channel !== 'control' || frame.type !== 'preview_ready') return false;
+    if (frame.channel !== 'control') return false;
+    if (frame.type === 'preview_refused') {
+      const parsed = parsePreviewRefused(frame.body);
+      if (!parsed.ok) return true;
+      const r = correlate(this.pendingPreviews, parsed.value.nonce);
+      if (!r.entry) return true;
+      this.pendingPreviews = r.pending as typeof this.pendingPreviews;
+      clearTimeout(r.entry.timer);
+      this.core.emit({kind: 'preview-refused', modelId: r.entry.modelId,
+        path: r.entry.path, reason: parsed.value.reason});
+      return true;
+    }
+    if (frame.type !== 'preview_ready') return false;
     const parsed = parsePreviewReady(frame.body);
     if (!parsed.ok) return true; // Keep the deadline for an unusable preview answer.
     const { nonce, token, kind } = parsed.value;
@@ -472,8 +485,8 @@ export class ConnFiles {
     clearTimeout(r.entry.timer);
     const { modelId, path } = r.entry;
     if ('origin' in parsed.value) {
-      const { name, origin, started } = parsed.value;
-      this.core.emit({ kind: 'app-ready', modelId, path, nonce, name, origin, started });
+      const { name, origin, started, manifest } = parsed.value;
+      this.core.emit({ kind: 'app-ready', modelId, path, nonce, name, origin, started, ...(manifest !== undefined ? { manifest } : {}) });
     } else {
       const { reason, detail } = parsed.value;
       this.core.emit({
@@ -535,6 +548,7 @@ export class ConnFiles {
       ...(b.root !== undefined ? { root: b.root } : {}),
       ...(b.here_sessions !== undefined ? { here_sessions: b.here_sessions } : {}),
       ...(b.error !== undefined ? { error: b.error } : {}),
+      ...(b.reason !== undefined ? { reason: b.reason } : {}),
     });
   }
 

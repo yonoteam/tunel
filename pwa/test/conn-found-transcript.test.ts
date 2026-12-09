@@ -20,8 +20,6 @@ function foundAnswer(body: Record<string, unknown>): Frame {
   };
 }
 
-// Found conversations are polled while open. Keep their id and cursor in the request
-// body without naming a resident in the frame envelope.
 // A found conversation must update while open. The `FOUND_REFRESH_MS` interval in
 // `views/found-conversation.ts` controls repeated requests. This test inspects the wire
 // request, not polling cadence.

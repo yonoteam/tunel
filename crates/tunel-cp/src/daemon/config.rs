@@ -31,6 +31,7 @@ fn default_trace_cap_bytes() -> u64 {
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct CpConfig {
     pub registry_path: PathBuf,
     pub store_dir: PathBuf,
@@ -57,8 +58,7 @@ pub struct CpConfig {
     /// included. Past it the store drops the oldest records (see
     /// [`crate::store::DEFAULT_TRACE_CAP_BYTES`] for how the default was
     /// chosen). The resident is unaffected: only the trace is bounded, and the
-    /// phone shows the dropped range with the gap marker it draws for any
-    /// eviction.
+    /// oldest history the phone can reach moves up to what the store keeps.
     #[serde(default = "default_trace_cap_bytes")]
     pub trace_cap_bytes: u64,
     /// The optional directory tree that gates both device browse and launch.
@@ -119,7 +119,7 @@ pub const HEARTBEAT_MAX_MS: u64 = 6_000;
 
 /// Every key `CpConfig` reads. A key in the file outside this list is
 /// reported to the operator, since it is nearly always a misspelling.
-const CONFIG_KEYS: [&str; 14] = [
+const CONFIG_KEYS: [&str; 15] = [
     "registry_path",
     "store_dir",
     "adapter_socket",
@@ -129,6 +129,7 @@ const CONFIG_KEYS: [&str; 14] = [
     "codex_bin",
     "allowed_tools",
     "heartbeat_ms",
+    "trace_cap_bytes",
     "browse_root",
     "preview_socket",
     "memory_max",
@@ -136,8 +137,6 @@ const CONFIG_KEYS: [&str; 14] = [
     "cpu_weight",
 ];
 
-/// Top-level keys in a config file that `CpConfig` does not read.
-///
 /// Reported rather than refused. The deployed config file is root-owned and
 /// cannot be inspected from a development checkout, so refusing would leave
 /// the control plane unable to start over a key nobody can easily inspect.
@@ -156,8 +155,6 @@ pub fn unrecognised_config_keys(text: &str) -> Vec<String> {
 }
 
 impl CpConfig {
-    /// Reads and validates a control plane config from the text of a TOML file.
-    ///
     /// One typed decode, so a field of the wrong type refuses the file with
     /// the field's name. Treating a wrong type like an absent field would turn
     /// a mistyped `browse_root` into a deployment with no browsable root, a
@@ -266,5 +263,90 @@ impl CpConfig {
             ));
         }
         faults
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../../deploy/cp.toml.example");
+
+    const REQUIRED_ONLY: &str = r#"
+registry_path = "/r"
+store_dir = "/s"
+adapter_socket = "/a"
+tunnel_socket = "/t"
+resident_bin = "/b"
+"#;
+
+    /// The example config is how an operator finds the settings, so a key the
+    /// control plane reads and the example omits is a setting nobody can
+    /// discover. Each key appears set or commented out at the start of a line.
+    #[test]
+    fn the_example_config_names_every_key_the_config_reads() {
+        let missing: Vec<&str> = CONFIG_KEYS
+            .into_iter()
+            .filter(|key| {
+                !EXAMPLE.lines().any(|line| {
+                    let line = line.strip_prefix("# ").unwrap_or(line);
+                    line.starts_with(&format!("{key} = "))
+                })
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "deploy/cp.toml.example lacks {missing:?}: add each with its default, \
+             commented out if the installer does not set it"
+        );
+    }
+
+    /// A commented-out key with a default documents that default. Uncommenting
+    /// it must change nothing, or the example states a default the code does
+    /// not have.
+    #[test]
+    fn the_example_configs_commented_defaults_are_the_codes_defaults() {
+        let defaults =
+            serde_json::to_value(CpConfig::from_toml_str(REQUIRED_ONLY).unwrap()).unwrap();
+        for key in ["trace_cap_bytes", "memory_max", "tasks_max", "cpu_weight"] {
+            let prefix = format!("# {key} = ");
+            let line = EXAMPLE
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("deploy/cp.toml.example has no `{prefix}` line"));
+            let text = format!("{REQUIRED_ONLY}{}\n", &line[2..]);
+            let set = serde_json::to_value(CpConfig::from_toml_str(&text).unwrap()).unwrap();
+            assert_eq!(
+                set,
+                defaults,
+                "deploy/cp.toml.example documents `{}`, which is not the default in config.rs",
+                &line[2..]
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_list_names_every_field_the_config_reads() {
+        let cfg = CpConfig::from_toml_str(
+            r#"
+registry_path = "/r"
+store_dir = "/s"
+adapter_socket = "/a"
+tunnel_socket = "/t"
+resident_bin = "/b"
+"#,
+        )
+        .unwrap();
+        let value = serde_json::to_value(&cfg).unwrap();
+        let mut fields: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        let mut listed = CONFIG_KEYS;
+        listed.sort_unstable();
+        assert_eq!(fields, listed);
     }
 }

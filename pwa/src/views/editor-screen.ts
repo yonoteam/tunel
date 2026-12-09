@@ -1,3 +1,4 @@
+import { installTextZoom } from './text-zoom.js';
 /** The file screen: every text file opens in the editor. Markdown has a
  *  rendered view behind the App switch, and HTML's rendered view is the app
  *  view, which draws this module's editor body as its source.
@@ -8,19 +9,17 @@
  *  survives redraws, so the cursor, the selection, Undo's history and the
  *  open keyboard are never rebuilt. */
 
-import { backLabel, dismissible, el, wordSwitch } from './parts.js';
+import { backLabel, dismissible, el, LOADING, message, pathIcon, wordSwitch } from './parts.js';
 import { renderMarkdown, upgradeMarkdownPaths } from './markdown.js';
 import { EDGE_REFUSAL_SENTENCE } from './files.js';
 import { readRefusalSentence } from '../model/refusals.js';
-import type { EditorDoc } from '../model/types.js';
-import { hasRenderedView, texPdfSibling } from '../model/editor-doc.js';
+import type { EditorDoc, Origin } from '../model/types.js';
+import { isMarkdown, texPdfSibling } from '../model/editor-doc.js';
 import { clearPdfFrame, syncPdfFrame } from './pdf-frame.js';
-import { NOTHING_CAME_BACK } from './preview.js';
+import { NOTHING_CAME_BACK, refusalSentence } from './preview.js';
 import { editorTakesText, type DictationTarget } from '../dictation.js';
 // Types only: the editor module is loaded at run time (`/editor.js`).
 import type { EditorHandle, EditorLang } from '../editor/editor.js';
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
 
 /** What the shell loads from `/editor.js`, once. */
 export interface EditorModule {
@@ -51,7 +50,7 @@ export interface EditorScreenView {
 }
 
 export interface EditorScreenHandlers {
-  onEditorBack(): void;
+  onFileBack(): void;
   /** The App switch was turned on (rendered view) or off (editor). */
   onEditorSwitch(on: boolean): void;
   /** The editor's throttled dirty notice, for showing Undo only. */
@@ -59,7 +58,7 @@ export interface EditorScreenHandlers {
   /** A path typed into the path field. */
   onEditorPath(path: string): void;
   /** A link in the rendered view, to a file relative to the resident's root. */
-  onEditorLink(path: string): void;
+  onOpenFile(modelId: string, path: string, from: Origin, size?: number): void;
   onEditorRetry(): void;
   onEditorConflict(choice: 'mine' | 'disk' | 'compare'): void;
   /** The in-app viewer could not fetch or draw the PDF behind `token`.
@@ -72,10 +71,7 @@ export interface EditorScreenHandlers {
 
 export const FAILED_SAVE_LINE = 'This file was not saved. Your changes are kept.';
 /** An existing sentence: the read that got no answer. Tapping it asks again. */
-const NO_ANSWER = 'Nothing came back from that read. Ask for it again.';
-const LOADING = 'Loading…';
-
-export { hasRenderedView };
+const NO_ANSWER = 'No answer.';
 
 function leaf(path: string): string {
   return path.slice(path.lastIndexOf('/') + 1);
@@ -168,38 +164,24 @@ export function clearEditor(root: ParentNode): void {
   for (const host of root.querySelectorAll('[data-editor-host]')) destroyMounted(host as HTMLElement);
 }
 
-function icon(paths: readonly string[]): SVGSVGElement {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('class', 'i');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  for (const d of paths) {
-    const p = document.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', d);
-    svg.appendChild(p);
-  }
-  return svg;
-}
-
 /** The curved arrow that takes back the last change. */
 export function undoButton(): HTMLButtonElement {
-  const b = el('button', { className: 'undo-btn' }) as HTMLButtonElement;
+  const b = el('button', { className: 'icon-btn undo-btn' }) as HTMLButtonElement;
   b.type = 'button';
   b.setAttribute('data-file-undo', '');
   b.setAttribute('aria-label', 'Undo');
   b.title = 'Undo';
-  b.appendChild(icon(['M9 14L4 9l5-5', 'M4 9h10.5a5.5 5.5 0 010 11H11']));
+  b.appendChild(pathIcon(['M9 14L4 9l5-5', 'M4 9h10.5a5.5 5.5 0 010 11H11']));
   return b;
 }
 
 const switchLabels = new WeakMap<HTMLElement, HTMLLabelElement>();
 
-/** The bar's right end: the App switch, or Undo while there are changes.
- *  The rendered view always shows the switch, because it is the way back
- *  to the editor. */
+/** The bar's right end: Undo for edits, and App to switch views. */
 export function syncRightSlot(
   slot: HTMLElement, sw: HTMLInputElement | null, opts: {
     readonly switchable: boolean; readonly on: boolean; readonly dirty: boolean;
+    readonly keepSwitchWhileDirty?: boolean;
     onSwitch(on: boolean): void; onUndo(): void;
   },
 ): void {
@@ -210,7 +192,7 @@ export function syncRightSlot(
   let undo = slot.querySelector('[data-file-undo]') as HTMLButtonElement | null;
   if (showUndo && !undo) {
     undo = undoButton();
-    slot.appendChild(undo);
+    slot.prepend(undo);
   } else if (!showUndo && undo) {
     undo.remove();
     undo = null;
@@ -221,9 +203,9 @@ export function syncRightSlot(
   if (!label) return;
   switchLabels.set(slot, label);
   const input = label.querySelector('input') as HTMLInputElement;
-  const showSwitch = opts.switchable && !showUndo;
-  if (showSwitch && !label.isConnected) slot.prepend(label);
-  else if (!showSwitch && label.isConnected) label.remove();
+  const showSwitch = opts.switchable && (!showUndo || opts.keepSwitchWhileDirty);
+  if (showSwitch && label.parentElement !== slot) slot.appendChild(label);
+  else if (!showSwitch && label.parentElement === slot) label.remove();
   // The checked state follows the screen, never the tap: restore it and
   // let navigation decide.
   if (input.checked !== opts.on) input.checked = opts.on;
@@ -247,10 +229,7 @@ function dictateButton(column: HTMLElement): { button: HTMLButtonElement; status
   b.setAttribute('data-dictate', '');
   b.setAttribute('aria-label', 'Dictate');
   b.title = 'Dictate';
-  // Inline, as in the composer, so a cached stylesheet cannot shrink it.
-  b.style.width = '52px';
-  b.style.height = '52px';
-  b.appendChild(icon(['M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm-7 9a7 7 0 0 0 14 0M12 19v3M8 22h8']));
+  b.appendChild(pathIcon(['M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm-7 9a7 7 0 0 0 14 0M12 19v3M8 22h8']));
   b.disabled = true;
   const status = el('div', { className: 'dictation-status' });
   status.setAttribute('data-dictation-status', '');
@@ -282,7 +261,6 @@ function syncDictate(column: HTMLElement, bar: HTMLElement, h: EditorScreenHandl
   b.disabled = !live && (h.onDictationTap === undefined || found === null || !editorTakesText(found.host));
 }
 
-/** One row of the comparison. */
 export interface DiffRow {
   readonly kind: 'head' | 'del' | 'add';
   readonly text: string;
@@ -431,25 +409,22 @@ function drawLines(slot: HTMLElement, view: EditorScreenView, h: EditorScreenHan
   slot.replaceChildren();
   for (const w of want) {
     if (w === 'failed') {
-      const line = el('div', { className: 'hint is-halt file-line' });
-      line.setAttribute('data-file-failed', '');
-      line.setAttribute('role', 'status');
-      const words = el('span', {}, FAILED_SAVE_LINE);
-      words.style.flex = '1';
-      line.appendChild(words);
+      const line = message('halt', FAILED_SAVE_LINE, 'data-file-failed');
       const shown = dismissible(line, `file-failed:${d.modelId}:${d.path}:${appearance}`);
       if (shown) slot.appendChild(shown);
     } else if (w.startsWith('stuck:')) {
-      const line = el('div', { className: 'banner is-halt' }, EDGE_REFUSAL_SENTENCE);
+      const line = message('halt', EDGE_REFUSAL_SENTENCE, 'data-reader-refused');
       line.setAttribute('data-reader-refused', d.stuck!);
-      line.setAttribute('role', 'status');
-      slot.appendChild(line);
+      const shown = dismissible(line, `reader-refused:${d.modelId}:${d.path}:${d.stuck}`);
+      if (shown) slot.appendChild(shown);
     } else {
-      const retry = el('button', { className: 'hint is-halt file-retry' }, NO_ANSWER) as HTMLButtonElement;
+      const line = message('halt', NO_ANSWER, 'data-file-unanswered');
+      const retry = el('button', { className: 'btn--text is-halt' }, 'Try again') as HTMLButtonElement;
       retry.type = 'button';
       retry.setAttribute('data-file-retry', '');
       retry.onclick = () => h.onEditorRetry();
-      slot.appendChild(retry);
+      line.appendChild(retry);
+      slot.appendChild(line);
     }
   }
 }
@@ -524,6 +499,16 @@ function drawPdf(body: HTMLElement, view: EditorScreenView, h: EditorScreenHandl
     return;
   }
   clearPdfFrame(body);
+  if (ask?.refused !== undefined) {
+    const sentence = refusalSentence(ask.refused);
+    const standing = body.querySelector(':scope > [data-file-pdf-refused]');
+    if (standing?.textContent === sentence) return;
+    const said = el('div', {className: 'preview-status'}, sentence);
+    said.setAttribute('data-file-pdf-refused', '');
+    said.setAttribute('role', 'status');
+    body.replaceChildren(said);
+    return;
+  }
   if (ask?.unanswered) {
     if (body.querySelector(':scope > [data-file-pdf-unanswered]')) return;
     const said = el('div', { className: 'preview-status' }, NOTHING_CAME_BACK);
@@ -546,7 +531,7 @@ function drawRendered(body: HTMLElement, view: EditorScreenView, h: EditorScreen
   let md = body.querySelector(':scope > .md') as HTMLElement | null;
   const textKey = `${d.modelId}\u0000${d.path}\u0000${d.loaded.length}\u0000${d.baseSha256 ?? ''}`;
   if (!md || md.getAttribute('data-file-text') !== textKey || mdText.get(md) !== d.loaded) {
-    md = renderMarkdown(d.loaded, { onPath: (p) => h.onEditorLink(p), resolved: links });
+    md = renderMarkdown(d.loaded, { onPath: (p) => h.onOpenFile(view.modelId, p, { kind: 'file', path: view.path }), resolved: links });
     md.setAttribute('data-file-text', textKey);
     md.setAttribute('data-file-rendered', '');
     mdText.set(md, d.loaded);
@@ -555,7 +540,7 @@ function drawRendered(body: HTMLElement, view: EditorScreenView, h: EditorScreen
   }
   // The text is unchanged: turn newly resolved links into buttons in place,
   // so the reading position stays.
-  upgradeMarkdownPaths(md, links, (p) => h.onEditorLink(p));
+  upgradeMarkdownPaths(md, links, (p) => h.onOpenFile(view.modelId, p, { kind: 'file', path: view.path }));
 }
 const mdText = new WeakMap<HTMLElement, string>();
 
@@ -568,6 +553,7 @@ export function renderEditorBody(column: HTMLElement, view: EditorScreenView, h:
     lines.setAttribute('data-file-lines', '');
     const body = el('div', { className: 'file-body' });
     body.setAttribute('data-file-body', '');
+    installTextZoom(body, (at) => editorIn(column, view.modelId, view.path)?.holdAt(at) ?? null);
     const bar = el('div', { className: 'edit-bar' });
     bar.setAttribute('data-edit-bar', '');
     const dictate = dictateButton(column);
@@ -589,14 +575,11 @@ export function renderEditorBody(column: HTMLElement, view: EditorScreenView, h:
   }
   if (view.rendered) drawRendered(body, view, h);
   else drawEditor(body, view, h);
-  // The rendered views have no bar.
   bar.hidden = view.rendered;
   syncDictate(column, bar, h);
   drawSheet(sheet, view, h);
 }
 
-/** The file screen. Reuses its shell across redraws, and rebuilds it for
- *  another file. */
 export function renderEditorScreen(root: HTMLElement, view: EditorScreenView, h: EditorScreenHandlers): void {
   let shell = root.firstElementChild as HTMLElement | null;
   const fresh = !shell
@@ -646,11 +629,12 @@ export function renderEditorScreen(root: HTMLElement, view: EditorScreenView, h:
     back.replaceChildren(backLabel(view.back));
     back.setAttribute('data-label', view.back);
   }
-  back.onclick = () => h.onEditorBack();
+  back.onclick = () => h.onFileBack();
 
   const slot = s.querySelector('[data-file-right]') as HTMLElement;
   syncRightSlot(slot, s.querySelector('[data-file-switch]') as HTMLInputElement, {
     switchable: view.switchable, on: view.rendered, dirty: view.doc.dirty === true,
+    keepSwitchWhileDirty: isMarkdown(view.path),
     onSwitch: (on) => h.onEditorSwitch(on),
     onUndo: () => {
       // A recording holds fixed positions in the text. Undoing an earlier

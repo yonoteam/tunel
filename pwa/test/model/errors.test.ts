@@ -2,10 +2,10 @@ import { test, expect } from 'vitest';
 import { initialErrors, raise, clear } from '../../src/model/errors.js';
 
 test('raising sets the visible flag and reports the message once', () => {
-  const r = raise(initialErrors, 'the session list could not be read: bad shape');
+  const r = raise(initialErrors, 'the resident list could not be read: bad shape');
   expect(r.state.frameError).toBe(true);
   expect(r.effects).toEqual([
-    { kind: 'report-error', message: 'the session list could not be read: bad shape' },
+    { kind: 'report-error', message: 'the resident list could not be read: bad shape' },
   ]);
 });
 

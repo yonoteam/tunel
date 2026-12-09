@@ -12,6 +12,7 @@ import { test, expect } from 'vitest';
 import { binariesBuilt } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
+import { added, demand, keys } from './history-demand.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
@@ -51,8 +52,8 @@ runIf('two sub-agents are rows of their own, each read alone, and Back returns t
       () => phone.all('[data-spawned-child]').length === 2, 10000);
     const rows = phone.all('[data-spawned-child]');
     expect(rows.map((row) => row.textContent ?? '').join(' ')).toMatch(/sib-a[\s\S]*sib-b|sib-b[\s\S]*sib-a/);
-    // The inactive dots must reflect the harness's completed reports.
-    expect(rows.every((row) => row.querySelector('[data-status-dot]')?.getAttribute('data-status-dot') === 'inactive')).toBe(true);
+    // The finished dots must reflect the harness's completed reports.
+    expect(rows.every((row) => row.querySelector('[data-status-dot]')?.getAttribute('data-status-dot') === 'finished')).toBe(true);
     expect(phone.$('[data-spawned-unidentified]')).toBeNull();
 
     const childA = rows.find((row) => row.textContent?.includes('sib-a'))!.getAttribute('data-spawned-child')!;
@@ -114,8 +115,8 @@ runIf('a shell task is not called a sub-agent, and a stray heartbeat puts up no 
     phone.typeInto('[data-chat]', 'run-a-shell-task');
     phone.slide('[data-send]');
     await phone.until('the turn finishes', () => phone.screen().includes('echo: run-a-shell-task'), 15000);
-    expect(phone.screen()).toContain('Background task completed');
-    expect(phone.screen()).not.toContain('Sub-agent completed');
+    expect(phone.screen()).toContain('Background task finished.');
+    expect(phone.screen()).not.toContain('Sub-agent finished.');
 
     // Opening Spawned subscribes to the unidentified channel. Verify heartbeat delivery
     // before asserting that no row appears.
@@ -127,11 +128,7 @@ runIf('a shell task is not called a sub-agent, and a stray heartbeat puts up no 
   });
 }, 90000);
 
-// A conversation showed only recent messages, with neither Load 100 more nor Show N earlier.
-// Preserve the earlier-history control across visits to Spawned.
-// Regression: visiting Spawned removed the conversation's earlier-history control. Check
-// `[data-expand-some]` after returning through both the tab and Back.
-runIf('a long conversation keeps its Load earlier button across a visit to the Spawned pane', async () => {
+runIf('a long conversation can read earlier history after visiting Spawned', async () => {
   await story('spawned-keeps-load-earlier', async (stack) => {
     const ownerId = await stack.startResident('parent');
     const first = new Phone(stack);
@@ -156,7 +153,7 @@ runIf('a long conversation keeps its Load earlier button across a visit to the S
     await phone.open();
     await phone.until('the session is listed', () => phone.$(`[data-model="${ownerId}"]`), 15000);
     phone.openResident(ownerId);
-    await phone.until('the Load earlier button is offered', () => phone.$('[data-expand-some]'), 20000);
+    await phone.until('the opening tail is drawn', () => phone.screen().includes('record-600'), 20000);
 
     phone.tap('[data-session-pane="spawned"]');
     await phone.until('the finished count is offered', () => phone.$('[data-finished-children]'), 10000);
@@ -167,7 +164,9 @@ runIf('a long conversation keeps its Load earlier button across a visit to the S
     phone.tap('[data-session-pane="conversation"]');
     await phone.until('the conversation is back',
       () => phone.$(`[data-session="${ownerId}"] [data-session-pane="conversation"][aria-selected="true"]`), 10000);
-    expect(phone.$('[data-expand-some]')).toBeTruthy();
+    const before = keys(phone);
+    demand(phone);
+    expect(await added(phone, before)).toBe(100);
 
     phone.tap('[data-session-pane="spawned"]');
     await phone.until('the Spawned pane is open again',
@@ -175,6 +174,6 @@ runIf('a long conversation keeps its Load earlier button across a visit to the S
     phone.tap('[data-back]');
     await phone.until('Back lands on the conversation',
       () => phone.$(`[data-session="${ownerId}"] [data-session-pane="conversation"][aria-selected="true"]`), 10000);
-    expect(phone.$('[data-expand-some]')).toBeTruthy();
+    expect(phone.$('[data-tail] [data-history-row]')).toBeTruthy();
   });
 }, 150000);

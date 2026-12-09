@@ -1,8 +1,8 @@
 import { expect, test } from 'vitest';
 import {
-  initialNavigation, openFiles, fileListing, openSession, openApp, appOpenSent, openFileInEditor, editorWindow,
-  editorHashed, leaveEditor, fileWrite, back, forward, showRendered, listDir, resolveConflict, closeReader,
-  fileWindow, editorListing, openPath, closeApp, readUnanswered, type EditedReport, type FileWindowEvent,
+  initialNavigation, openFiles, fileListing, openSession, openFile, appOpenSent, editorWindow,
+  editorHashed, leaveEditor, fileWrite, fileBack, showRendered, listDir, resolveConflict,
+  fileWindow, editorListing, openPath, readUnanswered, type EditedReport, type FileWindowEvent,
 } from '../../src/model/navigation.js';
 import { draftKey, utf8Bytes } from '../../src/model/editor-doc.js';
 import { EDIT_MAX_BYTES } from '../../src/model/editor-limits.js';
@@ -19,7 +19,6 @@ function win(path: string, text: string, offset = 0, total = utf8Bytes(text)): F
   return { kind: 'file-window', modelId: M, path, total, offset, length: utf8Bytes(text), text };
 }
 
-/** Land the whole file in one window and hash it. */
 function land(s: NavigationState, path: string, text: string, sha = `sha(${text})`): NavigationState {
   return editorHashed(editorWindow(s, win(path, text)).state, M, path, sha).state;
 }
@@ -40,8 +39,8 @@ function listing(): NavigationState {
 }
 
 test('Back from a file opened from the listing returns to that folder', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
-  const t = back(s, clean);
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
+  const t = fileBack(s, clean);
   expect(t.state.editor).toBeUndefined();
   expect(t.state.files).toMatchObject({ modelId: M, path: 'docs', entries: [{ name: 'a.md' }] });
   // The listing was kept underneath, so nothing is fetched again.
@@ -50,8 +49,8 @@ test('Back from a file opened from the listing returns to that folder', () => {
 
 test('Back from a file opened from a chat link returns to the chat', () => {
   const chat = openSession(initialNavigation, M).state;
-  const s = land(openFileInEditor(chat, M, 'README.md', { kind: 'chat' }).state, 'README.md', 'r');
-  const t = back(s, clean);
+  const s = land(showRendered(openFile(chat, M, 'README.md', { kind: 'chat' }, { screen: 'screen1' }).state, false).state, 'README.md', 'r');
+  const t = fileBack(s, clean);
   expect(t.state.editor).toBeUndefined();
   expect(t.state.openModel).toBe(M);
   expect(t.state.files).toBeNull();
@@ -59,13 +58,13 @@ test('Back from a file opened from a chat link returns to the chat', () => {
 });
 
 test('Back from a shown editor with no report from the editor does nothing', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
-  expect(back(s).state).toBe(s);
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
+  expect(fileBack(s).state).toBe(s);
 });
 
 test('Back with an edit saves first, then returns', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
-  const saving = back(s, edited('aaab'));
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
+  const saving = fileBack(s, edited('aaab'));
   expect(writes(saving.effects)).toHaveLength(1);
   expect(saving.state.editor?.path).toBe('docs/a.md');
   const done = fileWrite(saving.state, { kind: 'file-write', modelId: M, path: 'docs/a.md', uploadId: 'up1', part: 0, outcome: 'saved' });
@@ -74,43 +73,42 @@ test('Back with an edit saves first, then returns', () => {
 });
 
 test('Back after a link to B from A’s rendered view returns to A, on its rendered view', () => {
-  const a = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { rendered: true }).state,
+  const a = land(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state,
     'docs/a.md', '[b](b.md)');
   expect(a.rendered).toBe(true);
   // A link tapped in the rendered view: the editor is not on screen.
-  const toB = leaveEditor(a, { kind: 'file', path: 'docs/b.md' });
+  const toB = openFile(a, M, 'docs/b.md', { kind: 'file', path: 'docs/a.md' }, { screen: 'screen2' });
   expect(toB.state.editor).toMatchObject({ path: 'docs/b.md', from: { kind: 'file', path: 'docs/a.md' } });
   expect(toB.state.fileStack).toEqual([{ modelId: M, path: 'docs/a.md', from: { kind: 'listing', folder: 'docs' } }]);
-  expect(toB.state.rendered).toBe(false);
-  const b = land(toB.state, 'docs/b.md', 'bbb');
+  const b = land(showRendered(toB.state, false).state, 'docs/b.md', 'bbb');
+  expect(b.rendered).toBe(false);
 
-  const backToA = back(b, clean);
+  const backToA = fileBack(b, clean);
   expect(backToA.state.editor).toMatchObject({ path: 'docs/a.md', from: { kind: 'listing', folder: 'docs' } });
   expect(backToA.state.rendered).toBe(true);
   expect(backToA.state.fileStack).toEqual([]);
   expect(backToA.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs/a.md', offset: 0 }]);
 
   const a2 = land(backToA.state, 'docs/a.md', '[b](b.md)');
-  const out = back(a2);
+  const out = fileBack(a2);
   expect(out.state.editor).toBeUndefined();
   expect(out.state.files?.path).toBe('docs');
 });
 
 test('forward opens the resident’s last file as if from its chat', () => {
   const chat = openSession(initialNavigation, M).state;
-  expect(forward(chat, M).state).toBe(chat);
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
+  expect(chat.lastFile[M]).toBeUndefined();
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
   const left = leaveEditor(s, { kind: 'chat' }, clean);
   expect(left.state.lastFile).toEqual({ [M]: 'docs/a.md' });
-  const t = forward(left.state, M);
+  const t = openFile(left.state, M, left.state.lastFile[M]!, { kind: 'chat' }, { screen: 'screen2' });
   expect(t.state.editor).toMatchObject({ modelId: M, path: 'docs/a.md', from: { kind: 'chat' } });
   expect(t.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs/a.md', offset: 0 }]);
-  // Back from it returns to the chat it was reopened from.
-  expect(back(land(t.state, 'docs/a.md', 'aaa'), clean).state.openModel).toBe(M);
+  expect(fileBack(land(t.state, 'docs/a.md', 'aaa'), clean).state.openModel).toBe(M);
 });
 
 test('a leave to another resident opens that resident’s chat', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
   const t = leaveEditor(s, { kind: 'resident', modelId: 'm2' }, clean);
   expect(t.state.openModel).toBe('m2');
   expect(t.state.editor).toBeUndefined();
@@ -118,7 +116,7 @@ test('a leave to another resident opens that resident’s chat', () => {
 });
 
 function appView(): NavigationState {
-  const opened = openApp(listing(), M, 'docs/page.html', 'screen1').state;
+  const opened = openFile(listing(), M, 'docs/page.html', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state;
   return appOpenSent(opened, 'screen1', 'n1');
 }
 
@@ -129,7 +127,6 @@ test('HTML source: App off opens the editor on the same path, App on leaves thro
   expect(off.state.rendered).toBe(false);
   expect(off.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs/page.html', offset: 0 }]);
   const src = land(off.state, 'docs/page.html', '<p>');
-  // Without the editor's report, the switch does nothing.
   expect(showRendered(src, true).state).toBe(src);
 
   const on = showRendered(src, true, edited('<p>hi'));
@@ -141,9 +138,9 @@ test('HTML source: App off opens the editor on the same path, App on leaves thro
   expect(done.state.app?.screen).toBe('screen1');
 });
 
-test('HTML source: Back leaves through a save and returns to the app’s view', () => {
+test('HTML source: App on leaves through a save and returns to the app’s view', () => {
   const src = land(showRendered(appView(), false).state, 'docs/page.html', '<p>');
-  const saving = back(src, edited('<p>!'));
+  const saving = showRendered(src, true, edited('<p>!'));
   expect(writes(saving.effects)).toHaveLength(1);
   const done = fileWrite(saving.state, { kind: 'file-write', modelId: M, path: 'docs/page.html', uploadId: 'up1', part: 0, outcome: 'saved' });
   expect(done.state.editor).toBeUndefined();
@@ -152,7 +149,7 @@ test('HTML source: Back leaves through a save and returns to the app’s view', 
 });
 
 test('a Markdown file keeps its document under the rendered view and shows the editor again on App off', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
   const on = showRendered(s, true, clean);
   expect(on.state.rendered).toBe(true);
   expect(on.state.editor?.loaded).toBe('aaa');
@@ -170,7 +167,7 @@ function run(s: AppState, ...events: AppEvent[]): AppState {
 
 function withFile(path = 'docs/a.md'): AppState {
   return run(initialState, { kind: 'ui-open-session', modelId: M },
-    { kind: 'ui-open-file', modelId: M, path, from: { kind: 'chat' } });
+    { kind: 'ui-open-file', modelId: M, path, from: { kind: 'chat' }, screen: 'ab'.repeat(16) });
 }
 
 test('a file resolve asked while a chat batch is outstanding is sent after it and answered to the file', () => {
@@ -209,7 +206,6 @@ test('seventy link candidates go in three batches', () => {
       { kind: 'resolve-paths', modelId: M, nonce: `n${i}`, answer: { nonce: `n${i}`, results: batch.candidates.map(() => null) } });
   }
   expect(sizes).toEqual([MAX_RESOLVE_CANDIDATES, MAX_RESOLVE_CANDIDATES, 70 - 2 * MAX_RESOLVE_CANDIDATES]);
-  // Asked once: drawing the file again asks nothing more.
   s = run(s, { kind: 'ui-file-resolve-wanted', modelId: M, path: 'docs/a.md', candidates });
   expect(nextFileBatch(s.pathLinks, M)).toBeNull();
 });
@@ -241,21 +237,21 @@ const keptWhole = { kind: 'whole' as const, text: 'mine', baseSha256: 'old', tex
 
 test('a kept draft survives a leave from the rendered view, where it was never shown', () => {
   const start = { ...listing(), drafts: { [KEY_A]: keptWhole } };
-  const opened = openFileInEditor(start, M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { rendered: true }).state;
+  const opened = openFile(start, M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state;
   const s = land(opened, 'docs/a.md', 'disk', 'h1');
   expect(s.rendered).toBe(true);
-  expect(back(s).state.drafts[KEY_A]).toEqual(keptWhole);
-  expect(leaveEditor(s, { kind: 'file', path: 'docs/b.md' }).state.drafts[KEY_A]).toEqual(keptWhole);
+  expect(fileBack(s).state.drafts[KEY_A]).toEqual(keptWhole);
+  expect(openFile(s, M, 'docs/b.md', { kind: 'file', path: 'docs/a.md' }, { screen: 'screen2' }).state.drafts[KEY_A]).toEqual(keptWhole);
 });
 
 test('a restored draft the operator undid in a shown editor is dropped on a clean leave', () => {
   const start = { ...listing(), drafts: { [KEY_A]: keptWhole } };
-  const s = land(openFileInEditor(start, M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'disk', 'h1');
-  expect(back(s, clean).state.drafts[KEY_A]).toBeUndefined();
+  const s = land(showRendered(openFile(start, M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'disk', 'h1');
+  expect(fileBack(s, clean).state.drafts[KEY_A]).toBeUndefined();
 });
 
-function largeFrom(from: Parameters<typeof openFileInEditor>[3], base: NavigationState, path = 'docs/big.log'): NavigationState {
-  const opened = openFileInEditor(base, M, path, from).state;
+function largeFrom(from: Parameters<typeof openFile>[3], base: NavigationState, path = 'docs/big.log'): NavigationState {
+  const opened = showRendered(openFile(base, M, path, from, { screen: 'screen1' }).state, false).state;
   return editorWindow(opened, win(path, 'head', 0, EDIT_MAX_BYTES + 1)).state;
 }
 
@@ -276,9 +272,9 @@ test('Back from a large file opened from the listing returns to the folder', () 
 });
 
 test('Back from a large file opened from a file link returns to that file, and the stack is not left behind', () => {
-  const a = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { rendered: true }).state,
+  const a = land(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state,
     'docs/a.md', '[big](big.log)');
-  const toBig = leaveEditor(a, { kind: 'file', path: 'docs/big.log' }).state;
+  const toBig = openFile(a, M, 'docs/big.log', { kind: 'file', path: 'docs/a.md' }, { screen: 'screen2' }).state;
   const s = editorWindow(toBig, win('docs/big.log', 'head', 0, EDIT_MAX_BYTES + 1)).state;
   expect(s.editor).toBeUndefined();
   expect(s.fileStack).toEqual([]);
@@ -286,31 +282,30 @@ test('Back from a large file opened from a file link returns to that file, and t
   expect(t.state.editor).toMatchObject({ path: 'docs/a.md', from: { kind: 'listing', folder: 'docs' } });
   expect(t.state.rendered).toBe(true);
   expect(t.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs/a.md', offset: 0 }]);
-  // Back from A still returns to the folder.
-  const out = back(land(t.state, 'docs/a.md', '[big](big.log)'));
+  const out = fileBack(land(t.state, 'docs/a.md', '[big](big.log)'));
   expect(out.state.files?.path).toBe('docs');
   expect(out.state.files?.file).toBeUndefined();
 });
 
 test('opening a session while a save is in flight keeps the edit as a draft', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa', 'h0');
-  const saving = back(s, edited('aaab')).state;
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa', 'h0');
+  const saving = fileBack(s, edited('aaab')).state;
   const away = openSession(saving, 'm2').state;
   const late = fileWrite(away, { kind: 'file-write', modelId: M, path: 'docs/a.md', uploadId: 'up1', part: 0, outcome: 'refused' });
   expect(late.state.drafts[KEY_A]).toEqual({ kind: 'whole', text: 'aaab', baseSha256: 'h0', textSha256: 'sha(aaab)' });
 });
 
 test('opening a session while the conflict sheet is open keeps the edit as a draft', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa', 'h0');
-  const saving = back(s, edited('aaab')).state;
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa', 'h0');
+  const saving = fileBack(s, edited('aaab')).state;
   const conflict = fileWrite(saving, { kind: 'file-write', modelId: M, path: 'docs/a.md', uploadId: 'up1', part: 0, outcome: 'changed', sha256: 'disk' }).state;
   const away = openSession(conflict, 'm2').state;
   expect(away.drafts[KEY_A]).toEqual({ kind: 'whole', text: 'aaab', baseSha256: 'h0', textSha256: 'sha(aaab)' });
 });
 
 test('a changed answer with no hash does not offer Save my version', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa', 'h0');
-  const saving = back(s, edited('aaab')).state;
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa', 'h0');
+  const saving = fileBack(s, edited('aaab')).state;
   const conflict = fileWrite(saving, { kind: 'file-write', modelId: M, path: 'docs/a.md', uploadId: 'up1', part: 0, outcome: 'changed' }).state;
   expect(conflict.editor?.conflict).toBeDefined();
   expect(resolveConflict(conflict, 'mine', save('aaab', 'up2')).state).toBe(conflict);
@@ -333,7 +328,7 @@ test('no resolve batch is sent for a file that has closed', () => {
 
 test('the app view Back from its source saves first, then stops the app', () => {
   const src = land(showRendered(appView(), false).state, 'docs/page.html', '<p>');
-  const saving = leaveEditor(src, { kind: 'close-app' }, edited('<p>!'));
+  const saving = fileBack(src, edited('<p>!'));
   expect(writes(saving.effects)).toHaveLength(1);
   expect(saving.state.app).toBeDefined();
   const done = fileWrite(saving.state, { kind: 'file-write', modelId: M, path: 'docs/page.html', uploadId: 'up1', part: 0, outcome: 'saved' });
@@ -345,48 +340,48 @@ test('the app view Back from its source saves first, then stops the app', () => 
 
 test('the app view Back from a clean source stops the app at once', () => {
   const src = land(showRendered(appView(), false).state, 'docs/page.html', '<p>');
-  const t = leaveEditor(src, { kind: 'close-app' }, clean);
+  const t = fileBack(src, clean);
   expect(t.state.app).toBeUndefined();
   expect(t.effects).toEqual([{ kind: 'send-close-app', modelId: M, path: 'docs/page.html', screen: 'screen1' }]);
 });
 
 test('a path typed on the file screen saves, then opens the explorer there', () => {
   const chat = openSession(initialNavigation, M).state;
-  const s = land(openFileInEditor(chat, M, 'README.md', { kind: 'chat' }).state, 'README.md', 'r');
-  const saving = leaveEditor(s, { kind: 'path', path: 'docs' }, edited('r!'));
+  const s = land(showRendered(openFile(chat, M, 'README.md', { kind: 'chat' }, { screen: 'screen1' }).state, false).state, 'README.md', 'r');
+  const saving = leaveEditor(s, { kind: 'path', path: 'docs', screen: 'screen2' }, edited('r!'));
   expect(writes(saving.effects)).toHaveLength(1);
   const done = fileWrite(saving.state, { kind: 'file-write', modelId: M, path: 'README.md', uploadId: 'up1', part: 0, outcome: 'saved' });
   expect(done.state.editor).toBeUndefined();
   expect(done.state.files).toMatchObject({ modelId: M, path: 'docs', loading: true });
   expect(done.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs' }]);
   // With the listing already open underneath, the typed path is read there.
-  const fromListing = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'a');
-  const typed = leaveEditor(fromListing, { kind: 'path', path: 'src' }, clean);
+  const fromListing = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'a');
+  const typed = leaveEditor(fromListing, { kind: 'path', path: 'src', screen: 'screen2' }, clean);
   expect(typed.state.files).toMatchObject({ modelId: M, path: 'docs', loading: true, entries: [{ name: 'a.md' }] });
   expect(typed.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'src' }]);
 });
 
 test('the reader Back returns where a large file was opened from, and to its folder otherwise', () => {
   const s = largeFrom({ kind: 'chat' }, openSession(initialNavigation, M).state);
-  const t = closeReader(s);
+  const t = fileBack(s);
   expect(t.state.files).toBeNull();
   expect(t.state.openModel).toBe(M);
   const plain = fileWindow(listing(), win('docs/a.md', 'aaa')).state;
   expect(plain.files?.file?.path).toBe('docs/a.md');
-  const up = closeReader(plain);
+  const up = fileBack(plain);
   expect(up.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs' }]);
-  expect(closeReader(listing()).state).toEqual(listing());
+  expect(fileBack(listing()).state).toEqual(listing());
 });
 
 test('a window still on its way when the editor closes never lands in the explorer', () => {
-  const s = openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state;
-  const left = back(s, clean).state;
+  const s = showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state;
+  const left = fileBack(s, clean).state;
   expect(left.editor).toBeUndefined();
   const late = fileWindow(left, win('docs/a.md', 'aaa'));
   expect(late.state.files?.file).toBeUndefined();
   expect(late.state).toBe(left);
   // A whole file left behind has no read in flight, so nothing is dropped.
-  const whole = back(land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa'), clean).state;
+  const whole = fileBack(land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa'), clean).state;
   expect(whole.orphanRead).toBeUndefined();
 });
 
@@ -402,10 +397,10 @@ test('App on over a too-large app file closes the reader and shows the app', () 
 
 test('a reply link to a path that answers as a folder, or as gone, lands in the explorer as a path link does', () => {
   const chat = openSession(initialNavigation, M).state;
-  const opened = openFileInEditor(chat, M, 'docs/gone.md', { kind: 'chat' }).state;
+  const opened = showRendered(openFile(chat, M, 'docs/gone.md', { kind: 'chat' }, { screen: 'screen1' }).state, false).state;
   const gone = editorListing(opened, { kind: 'file-listing', modelId: M, path: 'docs/gone.md', entries: [], error: 'nothing at that path' });
   expect(gone.state.editor).toBeUndefined();
-  expect(gone.state.files).toMatchObject({ modelId: M, pathLink: { path: 'docs', error: 'nothing at that path' } });
+  expect(gone.state.files).toMatchObject({ modelId: M, pathLink: { path: 'docs', error: 'Couldn’t open. Try again.', errorDetail: 'nothing at that path' } });
   expect(gone.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs' }]);
   const folder = editorListing(opened, {
     kind: 'file-listing', modelId: M, path: 'docs/gone.md', entries: [{ name: 'x', kind: 'file', size: 1, modified: 1 }],
@@ -418,7 +413,7 @@ test('a reply link to a path that answers as a folder, or as gone, lands in the 
 
 test('a reply link whose first window is refused walks up to the nearest folder, with the error', () => {
   const chat = openSession(initialNavigation, M).state;
-  const opened = openFileInEditor(chat, M, 'docs/a.bin', { kind: 'chat' }).state;
+  const opened = showRendered(openFile(chat, M, 'docs/a.bin', { kind: 'chat' }, { screen: 'screen1' }).state, false).state;
   const t = editorWindow(opened, { kind: 'file-window', modelId: M, path: 'docs/a.bin', total: 9, offset: 0, length: 0, text: '', refused: 'not_text' });
   expect(t.state.editor).toBeUndefined();
   expect(t.state.files?.pathLink).toMatchObject({ path: 'docs' });
@@ -428,7 +423,7 @@ test('a reply link whose first window is refused walks up to the nearest folder,
 /* Opening a typed path in the editor. */
 
 test('a typed path naming a text file opens it in the editor, with Back to its folder', () => {
-  const asked = openPath(listing(), M, 'src/x.rs');
+  const asked = openPath(listing(), M, 'src/x.rs', 'screen1');
   expect(asked.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'src/x.rs' }]);
   const t = fileWindow(asked.state, win('src/x.rs', 'fn x() {}\n'));
   expect(t.state.editor).toMatchObject({
@@ -438,16 +433,15 @@ test('a typed path naming a text file opens it in the editor, with Back to its f
   expect(t.state.files?.file).toBeUndefined();
   // The first window is the editor's: nothing is asked again.
   expect(t.effects).toEqual([]);
-  const out = back(land(t.state, 'src/x.rs', 'fn x() {}\n'), clean);
+  const out = fileBack(land(t.state, 'src/x.rs', 'fn x() {}\n'), clean);
   expect(out.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'src' }]);
-  // A Markdown file opens on its rendered view.
-  const md = fileWindow(openPath(listing(), M, 'docs/a.md').state, win('docs/a.md', '# A\n')).state;
+  const md = fileWindow(openPath(listing(), M, 'docs/a.md', 'screen1').state, win('docs/a.md', '# A\n')).state;
   expect(md.editor?.path).toBe('docs/a.md');
   expect(md.rendered).toBe(true);
 });
 
 test('a typed path naming a file too large to edit stays in the reader and says so', () => {
-  const t = fileWindow(openPath(listing(), M, 'big.log').state, win('big.log', 'head', 0, EDIT_MAX_BYTES + 1));
+  const t = fileWindow(openPath(listing(), M, 'big.log', 'screen1').state, win('big.log', 'head', 0, EDIT_MAX_BYTES + 1));
   expect(t.state.editor).toBeUndefined();
   expect(t.state.files?.file).toMatchObject({ path: 'big.log', tooLargeToEdit: true });
   // A later window of the same reader is the reader's, not a new open.
@@ -457,33 +451,38 @@ test('a typed path naming a file too large to edit stays in the reader and says 
 
 test('a path typed on the file screen that names a text file opens that file in the editor', () => {
   const chat = openSession(initialNavigation, M).state;
-  const s = land(openFileInEditor(chat, M, 'README.md', { kind: 'chat' }).state, 'README.md', 'r');
-  const left = leaveEditor(s, { kind: 'path', path: 'docs/b.txt' }, clean).state;
+  const s = land(showRendered(openFile(chat, M, 'README.md', { kind: 'chat' }, { screen: 'screen1' }).state, false).state, 'README.md', 'r');
+  const left = leaveEditor(s, { kind: 'path', path: 'docs/b.txt', screen: 'screen2' }, clean).state;
   const t = fileWindow(left, win('docs/b.txt', 'b'));
-  expect(t.state.editor).toMatchObject({ path: 'docs/b.txt', from: { kind: 'listing', folder: 'docs' } });
+  expect(t.state.editor).toMatchObject({ path: 'docs/b.txt', from: { kind: 'file', path: 'README.md' } });
 });
 
 test('App off in an app opened from a rendered Markdown link shows the page, and Back returns to the Markdown', () => {
-  const md = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { rendered: true }).state,
+  const md = land(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state,
     'docs/a.md', '[page](page.html)');
-  const app = appOpenSent(openApp(md, M, 'docs/page.html', 'screen1').state, 'screen1', 'n1');
+  const app = appOpenSent(openFile(md, M, 'docs/page.html', { kind: 'file', path: 'docs/a.md' }, { screen: 'screen1' }).state, 'screen1', 'n1');
   const off = showRendered(app, false);
   expect(off.state.editor).toMatchObject({ path: 'docs/page.html', from: { kind: 'app' } });
   expect(off.state.rendered).toBe(false);
   expect(off.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs/page.html', offset: 0 }]);
   const src = land(off.state, 'docs/page.html', '<p>');
-  // Back from the source is the app's view again, with the Markdown under it.
-  const toApp = back(src, clean);
+  // App on preserves the file below the app without reopening its editor.
+  const toApp = showRendered(src, true, clean);
   expect(toApp.state.app?.screen).toBe('screen1');
-  expect(toApp.state.editor).toMatchObject({ path: 'docs/a.md', from: { kind: 'listing', folder: 'docs' } });
-  expect(toApp.state.rendered).toBe(true);
-  // Back from the app is the Markdown file, on its rendered view.
-  const closed = closeApp(land(toApp.state, 'docs/a.md', '[page](page.html)'));
+  expect(toApp.state.editor).toBeUndefined();
+  expect(toApp.state.fileStack).toBe(src.fileStack);
+  expect(toApp.state.lastFile).toBe(src.lastFile);
+  expect(toApp.effects).toEqual([]);
+  const closed = fileBack(toApp.state);
   expect(closed.state.app).toBeUndefined();
   expect(closed.state.editor?.path).toBe('docs/a.md');
   expect(closed.state.rendered).toBe(true);
-  // The app's Back straight from its source also lands on the Markdown.
-  const direct = leaveEditor(src, { kind: 'close-app' }, clean);
+  expect(closed.state.editor?.from).toEqual({ kind: 'listing', folder: 'docs' });
+  expect(closed.effects).toEqual([
+    { kind: 'send-close-app', modelId: M, path: 'docs/page.html', screen: 'screen1' },
+    { kind: 'send-read', modelId: M, path: 'docs/a.md', offset: 0 },
+  ]);
+  const direct = fileBack(src, clean);
   expect(direct.state.app).toBeUndefined();
   expect(direct.state.editor?.path).toBe('docs/a.md');
   expect(direct.state.rendered).toBe(true);
@@ -492,8 +491,8 @@ test('App off in an app opened from a rendered Markdown link shows the page, and
 /* A typed path is dropped when it can no longer be the answer. */
 
 test('listing a folder, or a read with no answer, drops a typed path so a later first window is not taken for it', () => {
-  const typed = openPath(listing(), M, 'src/x.rs').state;
-  expect(typed.files?.typed).toBe('src/x.rs');
+  const typed = openPath(listing(), M, 'src/x.rs', 'screen1').state;
+  expect(typed.files?.typed?.path).toBe('src/x.rs');
   const listed = listDir(typed, M, 'docs').state;
   expect(listed.files?.typed).toBeUndefined();
   expect(fileWindow(listed, win('src/x.rs', 'x')).state.editor).toBeUndefined();
@@ -504,10 +503,10 @@ test('listing a folder, or a read with no answer, drops a typed path so a later 
 
 test('leaving an app source with nothing under it leaves no rendered view switched on', () => {
   const src = land(showRendered(appView(), false).state, 'docs/page.html', '<p>');
-  const closed = closeApp(src).state;
+  const closed = fileBack(src, clean).state;
   expect(closed.editor).toBeUndefined();
   expect(closed.rendered).toBe(false);
-  const backed = back(src, clean).state;
+  const backed = showRendered(src, true, clean).state;
   expect(backed.editor).toBeUndefined();
   expect(backed.rendered).toBe(false);
 });
@@ -515,7 +514,7 @@ test('leaving an app source with nothing under it leaves no rendered view switch
 // Hiding the app or a deploy reload saves in place: the editor stays open
 // on the file, and the saved text becomes its new base.
 test('a leave that stays on the file saves, keeps the editor open, and takes the saved text as its base', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
   const saving = leaveEditor(s, { kind: 'stay' }, edited('aaab'));
   expect(writes(saving.effects)).toHaveLength(1);
   expect(saving.state.editor?.saving).toBeDefined();
@@ -526,16 +525,14 @@ test('a leave that stays on the file saves, keeps the editor open, and takes the
   expect(done.state.editor?.saving).toBeUndefined();
   expect(done.state.rendered).toBe(false);
   expect(done.state.files?.file).toBeFalsy();
-  // The editor on screen is told its text is now the saved one.
   expect(done.effects).toEqual([{ kind: 'mark-editor-saved', modelId: M, path: 'docs/a.md' }]);
-  // A later Back with no new change goes at once and writes nothing.
-  const left = back(done.state, clean);
+  const left = fileBack(done.state, clean);
   expect(writes(left.effects)).toEqual([]);
   expect(left.state.editor).toBeUndefined();
 });
 
 test('a stay-on-file save that fails keeps the draft and the editor open, and a conflict shows its sheet there', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
   const saving = leaveEditor(s, { kind: 'stay' }, edited('aaab')).state;
   const failed = fileWrite(saving, { kind: 'write-unanswered', modelId: M, path: 'docs/a.md', uploadId: 'up1', part: 0 });
   expect(failed.state.editor).toMatchObject({ path: 'docs/a.md', failed: true });
@@ -544,16 +541,15 @@ test('a stay-on-file save that fails keeps the draft and the editor open, and a 
 
   const changed = fileWrite(saving, { kind: 'file-write', modelId: M, path: 'docs/a.md', uploadId: 'up1', part: 0, outcome: 'changed', sha256: 'f'.repeat(64) });
   expect(changed.state.editor?.conflict).toMatchObject({ leaveTo: { kind: 'stay' } });
-  // Use the version on disk: the file is read afresh, still open.
   const disk = resolveConflict(changed.state, 'disk');
   expect(disk.state.editor?.path).toBe('docs/a.md');
   expect(disk.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'docs/a.md', offset: 0 }]);
 });
 
 test('a stay-on-file leave of a clean editor, or of a file not yet whole, writes nothing and changes nothing', () => {
-  const s = land(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state, 'docs/a.md', 'aaa');
+  const s = land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state, 'docs/a.md', 'aaa');
   expect(leaveEditor(s, { kind: 'stay' }, clean).state).toBe(s);
-  const loading = editorWindow(openFileInEditor(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }).state,
+  const loading = editorWindow(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state,
     win('docs/a.md', 'aa', 0, 9)).state;
   const t = leaveEditor(loading, { kind: 'stay' }, { dirty: true, text: 'xaa', save: null });
   expect(t.state).toBe(loading);
@@ -568,19 +564,17 @@ function viaLink(text: string, offset = 0, total = utf8Bytes(text)): FileWindowE
 }
 
 test('a file opened through a link takes the answer to its own read and keeps the name tapped', () => {
-  let s: AppState = { ...initialState, navigation: openFileInEditor(listing(), M, 'TOP.md', { kind: 'listing', folder: '' }).state };
+  let s: AppState = { ...initialState, navigation: showRendered(openFile(listing(), M, 'TOP.md', { kind: 'listing', folder: '' }, { screen: 'screen1' }).state, false).state };
   const first = apply(s, viaLink('ab', 0, 4));
   expect(first.state.navigation.editor).toMatchObject({ path: 'TOP.md', loaded: 'ab', bytes: 2, complete: false });
-  // The next window is asked under the same name.
   expect(first.effects).toEqual([{ kind: 'send-read', modelId: M, path: 'TOP.md', offset: 2 }]);
   s = apply(first.state, viaLink('cd', 2, 4)).state;
   expect(s.navigation.editor).toMatchObject({ path: 'TOP.md', loaded: 'abcd', complete: true });
-  // The explorer's reader was not handed the window.
   expect(s.navigation.files?.file).toBeUndefined();
 });
 
 test('a typed path naming a link opens the editor under the typed name, from the link\'s folder', () => {
-  const asked = openPath(listing(), M, 'TOP.md');
+  const asked = openPath(listing(), M, 'TOP.md', 'screen1');
   const t = fileWindow(asked.state, viaLink('# Top\n'));
   expect(t.state.editor).toMatchObject({ path: 'TOP.md', from: { kind: 'listing', folder: '' }, loaded: '# Top\n', complete: true });
   expect(t.state.rendered).toBe(true);

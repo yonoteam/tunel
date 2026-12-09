@@ -30,8 +30,6 @@ pub const FALLBACK_INSTRUCTIONS: &str = include_str!("ollama-fallback-instructio
 /// `base_instructions`, which are filled per model.
 const ENTRY_TEMPLATE: &str = include_str!("ollama-catalog-entry.json");
 
-/// Returns `{"models":[…]}` with one entry per id, used as both its `slug`
-/// and its `display_name`.
 pub fn catalog_json(ids: &[String]) -> String {
     let template: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(ENTRY_TEMPLATE).expect("the entry template is a JSON object");

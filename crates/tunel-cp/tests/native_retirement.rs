@@ -11,6 +11,9 @@ use tunel_cp::registry::{
 use tunel_cp::store::TraceStore;
 use tunel_cp::testing::scratch_dir;
 
+#[path = "support/rebind.rs"]
+mod rebind;
+
 #[derive(Default)]
 struct NoProcessOperations;
 
@@ -53,24 +56,8 @@ fn config(scratch: &tempfile::TempDir) -> CpConfig {
     cfg
 }
 
-fn singleton_is_contended(cfg: &CpConfig, error: &anyhow::Error) -> bool {
-    // The lock and singleton wrappers convert the I/O error to text. Match
-    // the entire socket/pidfile-specific EWOULDBLOCK refusal, because its shared
-    // prefix also wraps permission and malformed-path failures.
-    error.to_string() == format!(
-        "another tunel-cp daemon already owns {} (could not lock {}: {}); refusing to start a second one",
-        cfg.adapter_socket.display(),
-        proto::lockfile::sibling(&cfg.adapter_socket, ".pid").display(),
-        std::io::Error::from_raw_os_error(libc::EWOULDBLOCK),
-    )
-}
-
 fn restart_probe(cfg: &CpConfig) -> Result<Option<Cp>, String> {
-    match Cp::new(cfg.clone(), Arc::new(NoProcessOperations)) {
-        Ok(cp) => Ok(Some(cp)),
-        Err(error) if singleton_is_contended(cfg, &error) => Ok(None),
-        Err(error) => Err(format!("{error:#}")),
-    }
+    rebind::probe(cfg, Cp::new(cfg.clone(), Arc::new(NoProcessOperations)))
 }
 
 #[test]
@@ -100,9 +87,13 @@ fn restart_probe_propagates_non_contention_singleton_errors() {
         Ok(_) => panic!("a held singleton must refuse startup"),
         Err(error) => error,
     };
-    assert!(singleton_is_contended(&held_cfg, &error));
+    let text = error.to_string();
+    assert!(matches!(
+        rebind::probe::<Cp>(&held_cfg, Err(anyhow::anyhow!("{text}"))),
+        Ok(None)
+    ));
     assert!(
-        !singleton_is_contended(&invalid_cfg, &error),
+        rebind::probe::<Cp>(&invalid_cfg, Err(error)).is_err(),
         "another socket's contention is not the expected fixture restart"
     );
     assert!(matches!(restart_probe(&held_cfg), Ok(None)));
@@ -1073,12 +1064,7 @@ fn startup_finishes_every_persisted_retirement_phase_without_redispatch_or_owner
             // The startup app sweep can retain ResidentSafety's singleton
             // claim after `Cp` drops. Await its release on restart.
             // every error other than singleton contention fails immediately.
-            let reopen = || {
-                proto::testing::wait(
-                    "the prior fixture's startup sweep to release its singleton",
-                    || restart_probe(&fixture.cfg),
-                )
-            };
+            let reopen = || rebind::wait(|| restart_probe(&fixture.cfg));
             let recovered = Arc::new(reopen());
             let registry = Registry::load_or_create(&fixture.cfg.registry_path).unwrap();
             assert_eq!(

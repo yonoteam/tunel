@@ -8,11 +8,11 @@ test('many requests inside one scheduling window produce a single render', () =>
   const request = coalesceRerender(() => { calls++; }, scheduleTick);
 
   for (let i = 0; i < 500; i++) request();
-  expect(ticks.length).toBe(1);   // only the first request() scheduled a tick
-  expect(calls).toBe(0);          // nothing has actually rendered yet
+  expect(ticks.length).toBe(1);
+  expect(calls).toBe(0);
 
   ticks[0]!();
-  expect(calls).toBe(1);          // the whole burst collapsed into one render
+  expect(calls).toBe(1);
 });
 
 test('a request after the pending tick fires schedules a fresh one', () => {
@@ -25,7 +25,7 @@ test('a request after the pending tick fires schedules a fresh one', () => {
   ticks[0]!();
   expect(calls).toBe(1);
 
-  request(); // a later, separate burst
+  request();
   expect(ticks.length).toBe(2);
   ticks[1]!();
   expect(calls).toBe(2);
@@ -37,8 +37,8 @@ test('a single request still renders promptly with the real default scheduler', 
   const request = coalesceRerender(() => { calls++; });
 
   request();
-  expect(calls).toBe(0); // not synchronous — but...
-  vi.runAllTimers();     // ...needs no more than the very next tick
+  expect(calls).toBe(0);
+  vi.runAllTimers();
   expect(calls).toBe(1);
 
   vi.useRealTimers();

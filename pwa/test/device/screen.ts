@@ -12,6 +12,18 @@ const REPO = path.resolve(__dirname, '../../..');
 const DIST = path.resolve(REPO, 'pwa', 'dist', 'app.js');
 const OUT = path.resolve(REPO, process.env.TUNEL_DEVICE_OUTPUT_ROOT ?? 'tmp/device');
 
+/** Use the Home Screen app's 414×896 CSS-pixel viewport from context creation.
+ * The iPhone 11 Safari preset is 715px tall. Resizing was measured to report
+ * `innerHeight` 896 while the fixed scroller and screenshot remained 715px.
+ * The iPhone XR preset supplies 414×896 mobile WebKit metrics from the start.
+ * Its pixel scale is 3 rather than 2, which does not change CSS box sizes. */
+export const HOME_SCREEN = { device: 'iPhone XR', height: 896 };
+
+/** Use the iPhone 11 portrait keyboard height with suggestion bar. Half the
+ * viewport exceeds the operator's keyboard height and tests unrealistically
+ * harsh geometry. */
+export const IPHONE_11_KEYBOARD = 336;
+
 /** Generate manual browser commands from the same device constant as the
  * stories so their viewports agree. */
 export const IPHONE = 'iPhone 11';
@@ -75,6 +87,7 @@ export class Screen {
     private readonly initScript?: (arg?: never) => void,
     private readonly initScriptArg?: unknown,
     private readonly device: string = IPHONE,
+    private readonly trace = true,
   ) {}
 
   get page(): Page {
@@ -91,7 +104,10 @@ export class Screen {
   /** Pair through the app’s `#pair=` enrolment flow against the real server when
    * no state is saved. Return after enrolment completes, or after the pairing
    * screen appears for an unpaired open. */
-  async open(opts: { unpaired?: boolean; standalone?: boolean } = {}): Promise<void> {
+  async open(opts: {
+    unpaired?: boolean; standalone?: boolean; viewport?: { width: number; height: number };
+    rewriteApp?: (source: string) => string;
+  } = {}): Promise<void> {
     // A launch timeout occurs before `this.browser` is assigned, so `close()`
     // cannot reach a partially started process. That case relies on Playwright’s
     // process-exit cleanup.
@@ -107,9 +123,16 @@ export class Screen {
     });
     this.context = await this.browser.newContext({
       ...devices[this.device],
+      ...(opts.viewport ? { viewport: opts.viewport } : {}),
+      ...(opts.rewriteApp ? { serviceWorkers: 'block' as const } : {}),
       // The stack’s scratch certificate authority is untrusted by WebKit even though
       // its certificate matches the requested origin.
       ignoreHTTPSErrors: true,
+    });
+    const rewriteApp = opts.rewriteApp;
+    if (rewriteApp) await this.context.route('**/app.js', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: rewriteApp(await response.text()) });
     });
     // Serialize configuration beside the init script because the function cannot
     // capture Node variables.
@@ -127,7 +150,7 @@ export class Screen {
     this.context.setDefaultTimeout(ACTION_TIMEOUT);
     // Save traces for review after the run so the operator need not watch a headed
     // browser live.
-    await this.context.tracing.start({ screenshots: true, snapshots: true, sources: true });
+    if (this.trace) await this.context.tracing.start({ screenshots: true, snapshots: true, sources: true });
     this.pageRef = await this.context.newPage();
     // Install the log listener before navigation to capture scripts that run
     // immediately on load.
@@ -203,8 +226,8 @@ export class Screen {
   /** Repeat locator resolution and measurement together when a rerender detaches
    * the resolved node. The two `Locator.boundingBox` protocol round trips can
    * otherwise return `null` for a previously present element. Control-frame
-   * rerenders and list-row replacement in `renderModelList`
-   * (`pwa/src/views/list.ts`) create that race after pairing.
+   * rerenders and landing replacement in `renderWorkspaces`
+   * (`pwa/src/views/workspaces.ts`) create that race after pairing.
    *
    * Measured on 21 August 2026: rebuilding a row every 30ms made single-shot
    * wait-then-measure return null 34 times in 300 on an idle machine. Retrying
@@ -392,6 +415,44 @@ export class Screen {
     }));
   }
 
+  /** Hold the app's link down, as the walkthrough's `takeLinkDown()` does, and
+   * return once the app has seen it go. Requires `linkHoldInit` as the story's
+   * `initScript`, which tracks the page's sockets and closes any the app opens
+   * while the hold lasts, so the app's reconnect cannot succeed. The session
+   * screen shows no link word, so the signal is the close event the app's
+   * transport reacts to, followed by a drawn frame. */
+  async takeLinkDown(): Promise<void> {
+    await this.page.evaluate(() => {
+      const hold = (window as unknown as { linkHold: LinkHold }).linkHold;
+      hold.down = true;
+      for (const rec of hold.sockets) if (rec.ws.readyState !== WebSocket.CLOSED) rec.ws.close();
+    });
+    await this.waitFor(
+      () => this.page.evaluate(() => (window as unknown as { linkHold: LinkHold }).linkHold
+        .sockets.every((rec) => rec.ws.readyState === WebSocket.CLOSED)),
+      'every socket of the app to be closed',
+    );
+    await this.nextFrame();
+  }
+
+  /** End the hold and return once the app is live again: a socket opened after
+   * the hold ended has delivered the server's handshake reply, which is what
+   * moves the app's connection to live. The wait outlasts the app's backoff. */
+  async restoreLink(): Promise<void> {
+    const before = await this.page.evaluate(() => {
+      const hold = (window as unknown as { linkHold: LinkHold }).linkHold;
+      hold.down = false;
+      return hold.sockets.length;
+    });
+    await this.waitFor(
+      () => this.page.evaluate((from) => (window as unknown as { linkHold: LinkHold }).linkHold
+        .sockets.slice(from).some((rec) => rec.ws.readyState === WebSocket.OPEN && rec.messages > 0), before),
+      'the app to reconnect once the hold ended',
+      30_000,
+    );
+    await this.nextFrame();
+  }
+
   /** Read the second window’s actual byte offset because the server cuts by
    * serialized fit. Treating `WINDOW_TARGET_BYTES` as that offset would assume
    * arithmetic the server does not use. */
@@ -519,6 +580,10 @@ export class Screen {
         const limit = box.right - inset;
         const range = document.createRange();
         range.selectNodeContents(e);
+        // The dismissal's 44px target ends at the box edge, inside the padding,
+        // by design. It is a control, not text.
+        const close = e.querySelector(':scope > [data-dismiss]');
+        if (close) range.setEndBefore(close);
         let furthest = -Infinity;
         for (const r of Array.from(range.getClientRects())) {
           if (r.width === 0 && r.height === 0) continue;
@@ -582,8 +647,6 @@ export class Screen {
       const layoutH = document.documentElement.clientHeight;
       const newH = vv.height - kb;
       if (newH <= 0) throw new Error(`a ${kb}px keyboard leaves no viewport at all`);
-      // Compute reveal distance from focus-time geometry. Use available document
-      // scroll first, then visual-viewport pan capped by `layoutH - newH`.
       const want = Math.max(0, focused.getBoundingClientRect().bottom + 12 - newH);
       const doc = document.scrollingElement!;
       const byScroll = Math.min(want, Math.max(0, doc.scrollHeight - layoutH));
@@ -736,7 +799,7 @@ export class Screen {
 
   async close(): Promise<void> {
     try {
-      await this.context?.tracing.stop({ path: path.join(this.dir, 'trace.zip') });
+      if (this.trace) await this.context?.tracing.stop({ path: path.join(this.dir, 'trace.zip') });
     } finally {
       await this.browser?.close();
       this.browser = null;
@@ -793,10 +856,10 @@ export async function deviceStory(
   name: string,
   f: (stack: Stack, screen: Screen) => Promise<void>,
   opts: StackOptions = {},
-  screenOptions: { initScript?: (arg?: never) => void; initScriptArg?: unknown; device?: string } = {},
+  screenOptions: { initScript?: (arg?: never) => void; initScriptArg?: unknown; device?: string; trace?: boolean } = {},
 ): Promise<void> {
   const stack = await startStack(name, opts);
-  const screen = new Screen(stack, name, screenOptions.initScript, screenOptions.initScriptArg, screenOptions.device);
+  const screen = new Screen(stack, name, screenOptions.initScript, screenOptions.initScriptArg, screenOptions.device, screenOptions.trace);
   const onSigint = () => {
     stack.stop();
     process.exit(130);
@@ -808,4 +871,38 @@ export async function deviceStory(
   } finally {
     await teardownLiveDeviceStory();
   }
+}
+
+/** The stack copies `process.env` into every resident it starts. */
+export async function withEnv(env: Record<string, string>, f: () => Promise<void>): Promise<void> {
+  const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  try {
+    await f();
+  } finally {
+    for (const [k, v] of Object.entries(before)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+interface LinkHold { down: boolean; sockets: { ws: WebSocket; messages: number }[] }
+
+/** Init script for a story that holds the link down (`Screen.takeLinkDown`).
+ * It wraps `WebSocket` to record each socket and its received messages, and to
+ * close at once any socket opened while `down` is set. */
+export function linkHoldInit(): void {
+  const Native = window.WebSocket;
+  const hold: LinkHold = { down: false, sockets: [] };
+  (window as unknown as { linkHold: LinkHold }).linkHold = hold;
+  window.WebSocket = class extends Native {
+    constructor(url: string | URL, protocols?: string | string[]) {
+      super(url, protocols);
+      const rec = { ws: this as WebSocket, messages: 0 };
+      hold.sockets.push(rec);
+      this.addEventListener('message', () => { rec.messages += 1; });
+      if (hold.down) this.close();
+    }
+  };
 }

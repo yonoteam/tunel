@@ -4,6 +4,7 @@ import {
   deployKeyRestored, deployKeyDone, enrollUnsent, enrollUnanswered, resending, KEY_MISMATCH, enrolling, enrollProgressed, enrollKeySaved, enrollSent, enrollFailed,
   installedExpired, installedDrawn, visibleResult, INSTALLED_VISIBLE_MS, INSTALLED_SEEN_KEEP,
   initialCommitWatch, commitConnected, commitSaw, moveToCandidate, type CommitWatch, type CommitStep,
+  deployDeclining, deployDeclineFailed,
 } from '../../src/model/deploy.js';
 import { initialState, apply } from '../../src/model/app-model.js';
 
@@ -20,6 +21,58 @@ function cardBody(overrides: Record<string, unknown> = {}): unknown {
     ...overrides,
   };
 }
+
+test('decline waits without a result and a refusal resets only the decline', () => {
+  const s = cardReceived(initialDeploy, cardBody()).state;
+  const pending = deployDeclining(s);
+  expect(pending.declining).toBe('req-1');
+  expect(pending.card).toBe(s.card);
+  expect(pending.result).toBeNull();
+  expect(deployDeclining(pending)).toBe(pending);
+  expect(deployDeclineFailed(pending)).toEqual(s);
+  expect(deployDeclining(initialDeploy)).toBe(initialDeploy);
+  const checking = approved(cardReceived(s, cardBody({ watchdog: true })).state);
+  expect(deployDeclining(checking)).toBe(checking);
+  expect(deployDeclining(approving(s)).declining).toBeNull();
+});
+
+test('cancel wins on both devices including checking and late approval cannot revive the card', () => {
+  const s = cardReceived(initialDeploy, cardBody({ watchdog: true })).state;
+  for (const device of [deployDeclining(s), approved(approving(s)), approving(s)]) {
+    const ended = resultReceived(device, { request_id: 'req-1', serial: 3, outcome: 'withdrawn', message: '' }).state;
+    expect(ended.card).toBeNull();
+    expect(ended.result).toBeNull();
+    expect(ended.checking).toBeNull();
+    expect(ended.declining).toBeNull();
+    expect(ended.verifying).toBe(false);
+    expect(approved(ended)).toEqual(ended);
+    expect(pinFailed(ended)).toEqual(ended);
+    expect(resultReceived(ended, { request_id: 'req-1', serial: 3, outcome: 'refused', message: '' }).state).toBe(ended);
+  }
+});
+
+test('an install that wins a declined request keeps its result after a late decline failure', () => {
+  const s = deployDeclining(cardReceived(initialDeploy, cardBody({ watchdog: true })).state);
+  const refused = deployDeclineFailed(s);
+  expect(refused.declining).toBeNull();
+  expect(refused.card).toBe(s.card);
+  expect(refused.result).toBeNull();
+  const installed = resultReceived(refused, { request_id: 'req-1', serial: 3, outcome: 'installed', message: '' }).state;
+  expect(installed.card).toBeNull();
+  expect(installed.declining).toBeNull();
+  expect(deployDeclineFailed(installed)).toBe(installed);
+  expect(visibleResult(installed)?.outcome).toBe('installed');
+});
+
+test('replayed withdrawal after phone reload ends the card and replacement clears decline', () => {
+  const pending = deployDeclining(cardReceived(initialDeploy, cardBody()).state);
+  expect(cardReceived(pending, cardBody()).state.declining).toBe('req-1');
+  expect(cardReceived(pending, cardBody({ request_id: 'req-2', serial: 4 })).state.declining).toBeNull();
+  const reload = cardReceived(initialDeploy, cardBody()).state;
+  const ended = resultReceived(reload, { request_id: 'req-1', serial: 3, outcome: 'withdrawn', message: '' }).state;
+  expect(ended.card).toBeNull();
+  expect(ended.result).toBeNull();
+});
 
 test('a fresh app has no staged build, no fingerprint, and no PIN attempt in flight', () => {
   expect(initialDeploy.card).toBeNull();
@@ -97,7 +150,6 @@ test('a deploy_result answering the card on screen settles it and clears verifyi
   expect(r.state.verifying).toBe(false);
 });
 
-// An older result for another request must not replace the held card.
 // Removing the mismatched-request serial guard in `resultReceived` would
 // overwrite the displayed request. The card is serial 3, the result serial 2.
 test('a deploy_result for an older request than the one shown is dropped', () => {
@@ -139,7 +191,6 @@ test('a superseding result keeps outstanding_rollback_failure', () => {
   expect(r.state.result?.outstanding_rollback_failure).toBe(true);
 });
 
-// Watchdog approval sets `checking` until a matching result arrives.
 // Mutation: have `approved` leave `checking` null — the first expectation fails. Mutation: leave
 // `checking` set in `resultReceived` — the last one fails.
 test('an approval on a watchdog card holds checking until its result arrives', () => {
@@ -240,14 +291,14 @@ test('submitting a PIN marks the attempt in flight and clears a previous error',
 });
 
 test('a successful approval retires the in-flight and error state', () => {
-  const s = approving(initialDeploy);
+  const s = approving(cardReceived(initialDeploy, cardBody()).state);
   const r = approved(s);
   expect(r.verifying).toBe(false);
   expect(r.pinError).toBe(false);
 });
 
 test('a failed PIN unwrap retires in-flight and raises the error, without touching the server', () => {
-  const s = approving(initialDeploy);
+  const s = approving(cardReceived(initialDeploy, cardBody()).state);
   const r = pinFailed(s);
   expect(r.verifying).toBe(false);
   expect(r.pinError).toBe(true);
@@ -270,8 +321,6 @@ test('deployKeyRestored does not disturb an enrolment already in progress', () =
   }
 });
 
-// A fresh attempt must not display the previous attempt's fingerprint or
-// error while generating a key.
 // Mutation: drop the `fingerprint: null` / `enrollError: null` reset from
 // `enrolling` — the second and third assertions below fail because the old
 // ceremony's leftovers are still on the slice.
@@ -293,7 +342,7 @@ test('progress ticks are recorded as they arrive', () => {
   const s = enrolling(initialDeploy);
   const r = enrollProgressed(s, 0.73);
   expect(r.enrollProgress).toBe(0.73);
-  expect(r.enrollBusy).toBe(true); // Progress does not establish completion.
+  expect(r.enrollBusy).toBe(true);
 });
 
 // The key exists in local storage before sending. Keep saving and sending
@@ -305,8 +354,8 @@ test('saving the key marks it held, independent of whether it is ever sent', () 
   const s = enrollProgressed(enrolling(initialDeploy), 1);
   const r = enrollKeySaved(s);
   expect(r.hasKey).toBe(true);
-  expect(r.enrollBusy).toBe(true); // Saving does not complete enrolment.
-  expect(r.enrollProgress).toBe(1); // Saving retains progress until sending.
+  expect(r.enrollBusy).toBe(true);
+  expect(r.enrollProgress).toBe(1);
 });
 
 // Sending records the pending nonce but must not change `hasKey`: saving
@@ -381,8 +430,6 @@ function run(frames: { channel: string; type: string; body: unknown }[], build =
   return { watch: w, steps };
 }
 
-// Commit only after this connection receives both `awaiting_commit` and
-// models, and only on the candidate build.
 // Mutation: drop the `models` condition — the first `toEqual([])` fails.
 // Mutation: drop the build comparison — the mismatched case sends a commit.
 test('a commit is sent once awaiting, models and a matching build all hold, in either order', () => {
@@ -424,8 +471,6 @@ test('awaiting with no candidate build does nothing', () => {
   expect(run([result('awaiting_commit'), MODELS]).steps).toEqual([]);
 });
 
-// On an old build, request the candidate once per connection and never
-// commit.
 // Mutation: emit the step on every
 // awaiting frame — the replayed one adds a second.
 test('an old build never commits and asks once to move to the candidate', () => {
@@ -584,7 +629,6 @@ test('an echo that differs from the own fingerprint is K6 and is never kept', ()
   expect(r.fingerprint).toBeNull();
   expect(JSON.stringify(r)).not.toContain('feedf00d');
   expect(r.enrollError).toBe(KEY_MISMATCH);
-  expect(KEY_MISMATCH).toBe('The server recorded a different key. Set up the key again.');
   expect(r.enrollBusy).toBe(false);
   expect(r.keyStage).toBe('none');
   // Clear the model's key together with storage (via `forget-deploy-key`) so
@@ -659,7 +703,6 @@ test('a withdrawn result for another request, or for none, changes nothing', () 
   expect(resultReceived(initialDeploy, { request_id: 'req-1', serial: 3, outcome: 'withdrawn', message: '' }).state).toBe(initialDeploy);
 });
 
-// Defer card expiry during PIN checking.
 // Mutation: drop the matching guard in `deployCardExpired` and the test for it fails.
 test('the expiry clock leaves a card alone while a PIN is being checked, and takes it if the attempt fails', () => {
   let s = approving(cardReceived(initialDeploy, cardBody()).state);

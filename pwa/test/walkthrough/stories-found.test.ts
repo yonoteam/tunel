@@ -189,7 +189,6 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
         expect(phone.$(selector), `the opened found screen carries ${selector}`).toBeNull();
       }
 
-      // A partial transcript append must not render before its line completes.
       const line = appendedLine(SESSION, residentDir);
       const half = Math.floor(line.length / 2);
       appendFileSync(transcript, line.slice(0, half));
@@ -230,7 +229,6 @@ runIf('a Claude Code started inside a resident shows under it, read-only, follow
         () => phone.activityState(foundId) === undefined, FOUND_ROW_WAIT_MS);
       await phone.until('the open screen says the process is no longer running',
         () => phone.$('[data-found-refusal="gone"]')?.textContent?.includes(FOUND_REFUSAL.gone), FOUND_REFRESH_MS * 3);
-      // Retain already rendered conversation after the process exits.
       expect(phone.screen()).toContain(ASSISTANT_TEXT);
       expect(phone.screen()).toContain(APPENDED_TEXT);
 

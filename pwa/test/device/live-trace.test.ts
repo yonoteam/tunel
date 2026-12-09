@@ -6,6 +6,7 @@
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { HISTORY_WINDOW_ROWS } from '../../src/model/history.js';
 import { testWindow } from '../helpers/test-window.js';
 
 // Vitest timeouts can leave `deviceStory` awaiting without running its
@@ -62,18 +63,18 @@ runIf('a reader scrolled back holds their place while the cache turns over', asy
       return e.scrollHeight - e.scrollTop - e.clientHeight < 8;
     }), 'the tail to be pinned beneath the last record');
 
-    const held = await screen.page.$eval('[data-tail]', (el) => el.querySelectorAll('[data-key]').length);
-    // A cache that never fills would exercise append only. Check the loaded row
-    // count before testing eviction.
-    expect(held).toBeGreaterThan(400);
+    const held = await screen.page.locator('[data-tail] > [data-history-row]').count();
+    expect(held).toBe(HISTORY_WINDOW_ROWS);
 
     // Position by script because this layer has no touch-drag primitive. See
     // `scrollBy` in `screen.ts`. The assertions concern preservation of that
     // position, not the input used to reach it.
-    const max = await screen.page.$eval(
-      '[data-tail]', (el) => (el as HTMLElement).scrollHeight - (el as HTMLElement).clientHeight,
-    );
-    await screen.page.$eval('[data-tail]', (el, top) => { (el as HTMLElement).scrollTop = top; }, Math.round(max * 0.4));
+    const readingPosition = await screen.page.$eval('[data-tail]', (el) => {
+      const reserve = el.querySelector('[data-history-spacer]')?.getBoundingClientRect().height ?? 0;
+      const travel = Math.max(0, el.scrollHeight - el.clientHeight - reserve);
+      return Math.round(reserve + travel * 0.4);
+    });
+    await screen.page.$eval('[data-tail]', (el, top) => { (el as HTMLElement).scrollTop = top; }, readingPosition);
     // Wait for the next frame to dispatch scroll and apply the app’s reaction.
     await screen.nextFrame();
 

@@ -438,7 +438,6 @@ fn a_tail_never_splits_a_record() {
         "the pieces rejoin to exactly what was appended"
     );
 
-    // Also include the preceding whole record while retaining every split piece.
     let got = store.tail_page("trace/m1", 0, 2, 512, 1 << 20).unwrap();
     assert_eq!(got[0].seq, 1);
     assert_eq!(got[0].body.as_ref().unwrap()["text"], "before");
@@ -712,23 +711,307 @@ fn a_second_close_is_a_no_op_and_appending_after_one_still_records() {
     );
 }
 
-/// The benchmark measures whole-channel history cost to support choosing a
+/// Every kind of read a phone can make of `channel`, through `store`, which
+/// may answer from its offset index, and through a store opened afresh on the
+/// same directory for each read, whose first read is always a full scan. The
+/// answers are compared as serialized JSON, so they must be byte-identical.
+fn assert_reads_agree(store: &TraceStore, dir: &std::path::Path, channel: &str) {
+    let fresh = || TraceStore::open(dir, u64::MAX).unwrap();
+    let json = |frames: Vec<Frame>| serde_json::to_string(&frames).unwrap();
+    let bounds = fresh().seq_bounds(channel).unwrap();
+    assert_eq!(store.seq_bounds(channel).unwrap(), bounds, "seq_bounds");
+    let (lo, hi) = bounds.unwrap_or((0, 0));
+    let mut seqs = vec![0, 1, lo, lo + 1, (lo + hi) / 2, hi, hi + 1, u64::MAX];
+    seqs.sort_unstable();
+    seqs.dedup();
+    for &from in &seqs {
+        for &to in &seqs {
+            assert_eq!(
+                json(store.range(channel, from, to).unwrap()),
+                json(fresh().range(channel, from, to).unwrap()),
+                "range {from}..{to}"
+            );
+        }
+    }
+    let limits = [(1, 1 << 20), (3, 4096), (512, 48 * 1024)];
+    for &from in &seqs {
+        for part in [0, 1, 3] {
+            for (frames, bytes) in limits {
+                assert_eq!(
+                    json(
+                        store
+                            .range_page(channel, from, u64::MAX, part, frames, bytes)
+                            .unwrap()
+                    ),
+                    json(
+                        fresh()
+                            .range_page(channel, from, u64::MAX, part, frames, bytes)
+                            .unwrap()
+                    ),
+                    "range_page from {from} part {part} limits {frames}/{bytes}"
+                );
+            }
+        }
+    }
+    for &after in &seqs {
+        for tail in [1, 2, 5, 1000] {
+            for (frames, bytes) in limits {
+                assert_eq!(
+                    json(
+                        store
+                            .tail_page(channel, after, tail, frames, bytes)
+                            .unwrap()
+                    ),
+                    json(
+                        fresh()
+                            .tail_page(channel, after, tail, frames, bytes)
+                            .unwrap()
+                    ),
+                    "tail_page after {after} tail {tail} limits {frames}/{bytes}"
+                );
+            }
+        }
+    }
+}
+
+/// A record cut into several pieces on delivery, so the reads under test
+/// cross records that page boundaries split.
+fn multipart_frame(channel: &str, n: usize) -> Frame {
+    let f = frame(channel, &format!("{n}-{}", "z".repeat(70_000)));
+    assert!(split_record(&f, MAX_DELIVER_BYTES).len() > 1);
+    f
+}
+
+#[test]
+fn a_read_through_the_index_matches_a_full_scan_as_the_channel_grows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
+    for i in 0..30 {
+        if i == 4 {
+            store.append(multipart_frame("trace/m1", i)).unwrap();
+        } else {
+            store.append(frame("trace/m1", &format!("r{i}"))).unwrap();
+        }
+        store
+            .append(frame("trace/m2", &format!("other-{i}")))
+            .unwrap();
+    }
+
+    store
+        .range_page("trace/m1", 1, u64::MAX, 0, 5, 4096)
+        .unwrap();
+    let scans = store.full_scans();
+    assert_reads_agree(&store, dir.path(), "trace/m1");
+    assert_eq!(
+        store.full_scans(),
+        scans,
+        "a read after the first parsed the whole file again"
+    );
+
+    for i in 30..40 {
+        if i == 36 {
+            store.append(multipart_frame("trace/m1", i)).unwrap();
+        } else {
+            store.append(frame("trace/m1", &format!("r{i}"))).unwrap();
+        }
+    }
+    assert_reads_agree(&store, dir.path(), "trace/m1");
+    assert_eq!(
+        store.full_scans(),
+        scans,
+        "an append dropped the index instead of extending it"
+    );
+}
+
+/// The store's file can hold lines that are not this channel's records: a line
+/// of another channel (which `file_for` makes impossible, and the reads refuse
+/// anyway), an unparseable line, and a last line a killed writer left without
+/// its newline. An index read spans such lines and must skip them as a scan
+/// does.
+#[test]
+fn foreign_and_torn_lines_are_skipped_through_the_index_as_by_a_scan() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = {
+        let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
+        store.channel_path("trace/m1")
+    };
+    {
+        let mut fh = std::fs::File::create(&path).unwrap();
+        for seq in 1..=6u64 {
+            let mut f = frame("trace/m1", &format!("own-{seq}"));
+            f.seq = seq;
+            writeln!(fh, "{}", serde_json::to_string(&f).unwrap()).unwrap();
+            if seq == 3 {
+                let mut foreign = frame("trace/other", "not this channel's");
+                foreign.seq = 4;
+                writeln!(fh, "{}", serde_json::to_string(&foreign).unwrap()).unwrap();
+                writeln!(fh, "not a frame").unwrap();
+            }
+        }
+        let mut torn = frame("trace/m1", "cut off");
+        torn.seq = 7;
+        let line = serde_json::to_string(&torn).unwrap();
+        write!(fh, "{}", &line[..line.len() / 2]).unwrap();
+    }
+
+    let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
+    store.seq_bounds("trace/m1").unwrap();
+    let scans = store.full_scans();
+    assert_reads_agree(&store, dir.path(), "trace/m1");
+    assert_eq!(store.full_scans(), scans, "the index was not used");
+    assert_eq!(
+        store.range("trace/m1", 4, 5).unwrap()[0]
+            .body
+            .as_ref()
+            .unwrap()["text"],
+        "own-4",
+        "a frame of another channel was returned at this channel's sequence"
+    );
+
+    // The first append in this process ends the torn line, which changes the
+    // file under the index.
+    store.append(frame("trace/m1", "after the tear")).unwrap();
+    assert_reads_agree(&store, dir.path(), "trace/m1");
+}
+
+#[test]
+fn the_index_follows_an_eviction_from_the_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TraceStore::open(dir.path(), 10_000).unwrap();
+    for i in 0..60 {
+        store
+            .append(frame("trace/x", &format!("record-{i:04}")))
+            .unwrap();
+    }
+    store
+        .range_page("trace/x", 1, u64::MAX, 0, 5, 4096)
+        .unwrap();
+    for i in 60..400 {
+        store
+            .append(frame("trace/x", &format!("record-{i:04}")))
+            .unwrap();
+    }
+    store.close();
+    assert!(
+        store.seq_bounds("trace/x").unwrap().unwrap().0 > 1,
+        "nothing was evicted"
+    );
+    assert_reads_agree(&store, dir.path(), "trace/x");
+}
+
+#[test]
+fn the_index_follows_a_prune_of_an_oversized_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_channel(dir.path(), "control.jsonl", 40_000);
+    let store = TraceStore::open(dir.path(), 20_000).unwrap();
+    store
+        .range_page("control", 1, u64::MAX, 0, 5, 4096)
+        .unwrap();
+    store.prune_oversized().unwrap();
+    store.close();
+    assert!(
+        store.seq_bounds("control").unwrap().unwrap().0 > 1,
+        "nothing was pruned"
+    );
+    assert_reads_agree(&store, dir.path(), "control");
+}
+
+#[test]
+fn the_index_follows_a_removed_and_recreated_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
+    for i in 0..10 {
+        store
+            .append(frame("trace/m1", &format!("first-{i}")))
+            .unwrap();
+    }
+    store
+        .range_page("trace/m1", 1, u64::MAX, 0, 5, 4096)
+        .unwrap();
+    store.remove_channel("trace/m1").unwrap();
+    assert_eq!(store.seq_bounds("trace/m1").unwrap(), None);
+    for i in 0..4 {
+        store
+            .append(frame("trace/m1", &format!("second-{i}")))
+            .unwrap();
+    }
+    assert_reads_agree(&store, dir.path(), "trace/m1");
+}
+
+/// A scan reads the file without the channel lock, so this daemon can append
+/// while it runs. The index the scan installs must still hold those records,
+/// or every later read through it would miss them.
+#[test]
+fn records_appended_while_a_scan_reads_are_in_the_index_it_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
+    for i in 0..5 {
+        store
+            .append(frame("trace/m1", &format!("before-{i}")))
+            .unwrap();
+    }
+    let fired = std::sync::atomic::AtomicBool::new(false);
+    store.after_scan_read_for_test(move |store| {
+        if !fired.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            store.append(frame("trace/m1", "during-0")).unwrap();
+            store.append(frame("trace/m1", "during-1")).unwrap();
+        }
+    });
+
+    assert_eq!(
+        store.seq_bounds("trace/m1").unwrap(),
+        Some((1, 5)),
+        "the scan answers from what it read"
+    );
+    let scans = store.full_scans();
+    assert_eq!(store.seq_bounds("trace/m1").unwrap(), Some((1, 7)));
+    assert_eq!(store.full_scans(), scans, "the index was not installed");
+    store.append(frame("trace/m1", "after")).unwrap();
+    assert_reads_agree(&store, dir.path(), "trace/m1");
+    assert_eq!(store.full_scans(), scans, "the index was dropped");
+}
+
+/// A one-shot `tunel-cp` command opens its own store on the same directory,
+/// and its appends never pass through this store's index.
+#[test]
+fn an_append_from_another_store_on_the_directory_is_not_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TraceStore::open(dir.path(), u64::MAX).unwrap();
+    for i in 0..10 {
+        store
+            .append(frame("trace/m1", &format!("here-{i}")))
+            .unwrap();
+    }
+    store.seq_bounds("trace/m1").unwrap();
+
+    let other = TraceStore::open(dir.path(), u64::MAX).unwrap();
+    other.append(frame("trace/m1", "from elsewhere")).unwrap();
+    assert_eq!(store.seq_bounds("trace/m1").unwrap(), Some((1, 11)));
+    assert_reads_agree(&store, dir.path(), "trace/m1");
+}
+
+/// The benchmark measures history cost by channel size to support choosing a
 /// trace cap on another machine. This ignored benchmark asserts nothing and
 /// writes up to 256 MiB. Run it deliberately with an independent address-space
 /// bound:
 ///
 /// ```text
-/// cargo test -p tunel-cp --test store --no-run
+/// cargo test --release -p tunel-cp --test store --no-run
 /// ( ulimit -v 4194304
-///   ./target/debug/deps/store-<hash> --ignored --nocapture --test-threads=1 \
+///   ./target/release/deps/store-<hash> --ignored --nocapture --test-threads=1 \
 ///       range_page_cost_by_channel_size )
 /// ```
 ///
 /// The kernel enforces the four-gigabyte address-space bound even if the
 /// reader allocates too much, protecting the machine's login slice.
-/// History cost includes the entire file: `range` reads and parses it, and
-/// `range_page`, `tail_page` and `seq_bounds` filter that result. Each tail
-/// reply also calls `seq_bounds`, which reads `range(channel, 0, u64::MAX)`.
+/// The first read of a channel parses the entire file and builds the store's
+/// offset index (`first page`). Later reads seek through the index: a page
+/// from a third of the way in (`next page`), one from the middle of the
+/// channel (`range_page`), `seq_bounds`, which every tail reply also calls,
+/// and a tail. The two pages are timed separately because the read right
+/// after a scan has measured slower than every later one, and slower the
+/// larger the scan was.
 #[test]
 #[ignore = "a measurement, not a check: writes up to 256 MiB and takes minutes"]
 fn range_page_cost_by_channel_size() {
@@ -764,17 +1047,36 @@ fn range_page_cost_by_channel_size() {
         let page = store
             .range_page(channel, 0, u64::MAX, 0, 512, 48 * 1024)
             .unwrap();
+        let first_page = started.elapsed();
+
+        let started = std::time::Instant::now();
+        store
+            .range_page(channel, records / 3, u64::MAX, 0, 512, 48 * 1024)
+            .unwrap();
+        let next_page = started.elapsed();
+
+        let started = std::time::Instant::now();
+        let middle = store
+            .range_page(channel, records / 2, u64::MAX, 0, 512, 48 * 1024)
+            .unwrap();
         let range_page = started.elapsed();
 
         let started = std::time::Instant::now();
         let bounds = store.seq_bounds(channel).unwrap();
         let seq_bounds = started.elapsed();
 
+        let started = std::time::Instant::now();
+        let tail = store.tail_page(channel, 0, 100, 512, 48 * 1024).unwrap();
+        let tail_page = started.elapsed();
+
         println!(
-            "{mib} MiB: {records} records, {} bytes on disk — range_page {range_page:?} \
-             ({} frames back), seq_bounds {seq_bounds:?} {bounds:?}",
+            "{mib} MiB: {records} records, {} bytes on disk — first page {first_page:?} \
+             ({} frames back), next page {next_page:?}, range_page {range_page:?} ({} frames back), \
+             seq_bounds {seq_bounds:?} {bounds:?}, tail_page {tail_page:?} ({} frames back)",
             store.disk_bytes(channel),
             page.len(),
+            middle.len(),
+            tail.len(),
         );
 
         // Release each file before seeding the next size to avoid holding

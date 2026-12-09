@@ -33,6 +33,7 @@ vi.mock('../src/conn.js', () => ({
     on(cb: (event: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
     subscribe(): void {}
+    historyBounds(): undefined { return undefined; }
     setPushSubscription(): void {}
     dispose(): void {}
   },

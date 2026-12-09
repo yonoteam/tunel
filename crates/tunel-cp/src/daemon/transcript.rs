@@ -118,8 +118,25 @@ pub enum Boundary {
         unreadable_lines: usize,
     },
     /// The transcript could not be found, opened or read, and this record
-    /// says so in place of the imported records.
-    Unreadable { reason: String },
+    /// says so in place of the imported records. `reason` is prose for the
+    /// log and for an app that predates `cause`. `cause` is the closed word an
+    /// app maps to its own sentence. A record written by an older control
+    /// plane has no `cause`, and the key is omitted when there is none.
+    Unreadable {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<UnreadableCause>,
+    },
+}
+
+/// Why a transcript could not be imported, as a closed word. Only a file past
+/// the read bound is told apart, because it is the one failure the app can
+/// state precisely. Every other failure is `Unreadable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableCause {
+    TooLarge,
+    Unreadable,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -215,11 +232,10 @@ pub(crate) struct HeldRecord {
     /// the import.
     pub at: u64,
     pub role: Role,
-    /// Whether a person typed this at the keyboard. True only for a `user`
-    /// record whose content is a plain string, which is the shape the harness
-    /// writes for a typed prompt. A `user` record with a content *array* is a
-    /// tool result or an injected note the harness wrote into its own
-    /// conversation, and must not be shown as the operator's text.
+    /// Whether a person typed this at the keyboard, classified from the
+    /// transcript's origin and prompt-source markers, with a content-shape
+    /// fallback for older transcripts. Program prompts and harness notes
+    /// must not be shown as the operator's text.
     pub typed: bool,
     /// The harness's own object for this record, copied unchanged, so a tool
     /// call made at the keyboard reaches the phone as a tool call. It is a
@@ -231,8 +247,8 @@ pub(crate) struct HeldRecord {
     pub message: serde_json::Value,
 }
 
-/// A held period, split into the records shown inline and the records behind
-/// the gap marker.
+/// A held period, split into the records shown inline and the records left
+/// in older history.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldPeriod {
     pub records: Vec<HeldRecord>,
@@ -248,13 +264,35 @@ pub(crate) struct HeldPeriod {
     pub unreadable_lines: usize,
 }
 
-/// Why an import produced only the unreadable note.
+/// Why an import produced only the unreadable note: the closed cause and the
+/// prose account written beside it.
 #[derive(Debug)]
-pub(crate) struct Unreadable(pub String);
+pub(crate) struct Unreadable {
+    pub cause: UnreadableCause,
+    pub text: String,
+}
+
+impl Unreadable {
+    /// The transcript is past the size this will read.
+    pub(crate) fn too_large(text: String) -> Self {
+        Self {
+            cause: UnreadableCause::TooLarge,
+            text,
+        }
+    }
+
+    /// Any other failure to find, open or read the transcript.
+    pub(crate) fn other(text: String) -> Self {
+        Self {
+            cause: UnreadableCause::Unreadable,
+            text,
+        }
+    }
+}
 
 impl std::fmt::Display for Unreadable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -370,7 +408,7 @@ pub(crate) fn locate(home: &Path, dir: &Path, session_id: &str) -> Result<PathBu
         return Ok(derived);
     }
     let entries = std::fs::read_dir(&projects).map_err(|e| {
-        Unreadable(format!(
+        Unreadable::other(format!(
             "the harness's transcript directory {} could not be read ({e})",
             projects.display()
         ))
@@ -381,7 +419,7 @@ pub(crate) fn locate(home: &Path, dir: &Path, session_id: &str) -> Result<PathBu
             return Ok(candidate);
         }
     }
-    Err(Unreadable(format!(
+    Err(Unreadable::other(format!(
         "no transcript for session {session_id} was found under {}",
         projects.display()
     )))
@@ -455,9 +493,7 @@ fn held_record(rec: &serde_json::Value) -> Option<HeldRecord> {
         .to_string();
     let message = rec.get("message")?;
     let content = message.get("content")?;
-    // A typed prompt is written as a plain string. Content the harness wrote
-    // into its own conversation is written as a block array.
-    let typed = matches!(role, Role::User) && content.is_string();
+    let typed = matches!(role, Role::User) && typed_by_a_person(rec);
     let message = match content.as_str() {
         // Normalised to the block shape the live path carries, so the phone
         // needs one renderer.
@@ -483,17 +519,18 @@ fn held_record(rec: &serde_json::Value) -> Option<HeldRecord> {
 /// of order in the file (measured), so a scan that stopped at the first
 /// decreasing timestamp would silently truncate a held period.
 pub(crate) fn read_after(path: &Path, since: &Since) -> Result<HeldPeriod, Unreadable> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| Unreadable(format!("{} could not be examined ({e})", path.display())))?;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        Unreadable::other(format!("{} could not be examined ({e})", path.display()))
+    })?;
     if meta.len() > MAX_TRANSCRIPT_BYTES {
-        return Err(Unreadable(format!(
+        return Err(Unreadable::too_large(format!(
             "the transcript at {} is {} bytes, past the {MAX_TRANSCRIPT_BYTES} this will read",
             path.display(),
             meta.len()
         )));
     }
     let text = std::fs::read_to_string(path)
-        .map_err(|e| Unreadable(format!("{} could not be read ({e})", path.display())))?;
+        .map_err(|e| Unreadable::other(format!("{} could not be read ({e})", path.display())))?;
     let mut records = Vec::new();
     let mut unreadable_lines = 0usize;
     for line in text.lines() {
@@ -549,7 +586,7 @@ fn split_tail(records: &[HeldRecord]) -> (usize, Option<usize>) {
         // No record in the period was typed by a person, for example a
         // terminal that only ran work. There is no exchange to show, so the
         // tail is the final record, and the period shows at least one record
-        // inline instead of only a gap marker.
+        // inline instead of nothing.
         return (records.len().saturating_sub(1), None);
     };
     let answered = records[last..]
@@ -710,8 +747,7 @@ pub(crate) fn record_body(rec: &HeldRecord, unanswered: bool) -> serde_json::Val
         role: rec.role,
         at: rec.at,
         message: rec.message.clone(),
-        // `deliver_chat` puts the same marker on the operator's own text, so
-        // the phone's one rule for operator text, as opposed to content the
+        // The phone's one rule for operator text, as opposed to content the
         // harness wrote itself, also covers imported records.
         tunel_origin: rec.typed.then_some(Origin::Operator),
         unanswered,
@@ -747,12 +783,13 @@ pub(crate) fn boundary_body(at: u64, unreadable_lines: usize) -> serde_json::Val
 /// The note written in place of the imported records. It shows the operator
 /// that records are missing, instead of a conversation that resumes as if
 /// nothing happened in between.
-pub(crate) fn unreadable_body(at: u64, why: &str) -> serde_json::Value {
+pub(crate) fn unreadable_body(at: u64, why: &Unreadable) -> serde_json::Value {
     body(&ImportedBoundary {
         kind: RecordKind::Imported,
         source: Source::Terminal,
         boundary: Boundary::Unreadable {
-            reason: why.to_string(),
+            reason: why.text.clone(),
+            cause: Some(why.cause),
         },
         at,
     })
@@ -815,7 +852,7 @@ pub(crate) struct FoundPage {
 }
 
 fn os_error(what: &str) -> Unreadable {
-    Unreadable(format!(
+    Unreadable::other(format!(
         "{what} failed ({})",
         std::io::Error::last_os_error()
     ))
@@ -872,7 +909,7 @@ fn entry_names(dir: std::os::fd::BorrowedFd<'_>) -> Result<Vec<std::ffi::CString
             let err = std::io::Error::last_os_error();
             break match err.raw_os_error() {
                 Some(0) => Ok(()),
-                _ => Err(Unreadable(format!(
+                _ => Err(Unreadable::other(format!(
                     "listing the projects directory failed ({err})"
                 ))),
             };
@@ -908,12 +945,12 @@ pub(crate) fn open_found_transcript(
     // single path component, so it cannot leave a project directory whatever
     // a caller passes.
     if uuid.is_empty() || uuid.contains('/') || uuid.starts_with('.') {
-        return Err(Unreadable(format!("{uuid:?} is not a session id")));
+        return Err(Unreadable::other(format!("{uuid:?} is not a session id")));
     }
     let leaf = c_name(&format!("{uuid}.jsonl"))
-        .ok_or_else(|| Unreadable(format!("{uuid:?} is not a session id")))?;
+        .ok_or_else(|| Unreadable::other(format!("{uuid:?} is not a session id")))?;
     let root_name = std::ffi::CString::new(projects.as_os_str().as_bytes())
-        .map_err(|_| Unreadable(format!("{} is not a path", projects.display())))?;
+        .map_err(|_| Unreadable::other(format!("{} is not a path", projects.display())))?;
     let root = match open_at(
         libc::AT_FDCWD,
         &root_name,
@@ -922,7 +959,7 @@ pub(crate) fn open_found_transcript(
         Ok(fd) => fd,
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
         Err(e) => {
-            return Err(Unreadable(format!(
+            return Err(Unreadable::other(format!(
                 "the harness's transcript directory {} could not be opened ({e})",
                 projects.display()
             )))
@@ -946,19 +983,19 @@ pub(crate) fn open_found_transcript(
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
             Err(e) => {
-                return Err(Unreadable(format!(
+                return Err(Unreadable::other(format!(
                     "the transcript for session {uuid} could not be opened ({e})"
                 )))
             }
         };
         let file = std::fs::File::from(fd);
         let meta = file.metadata().map_err(|e| {
-            Unreadable(format!(
+            Unreadable::other(format!(
                 "the transcript for session {uuid} could not be examined ({e})"
             ))
         })?;
         if !meta.is_file() {
-            return Err(Unreadable(format!(
+            return Err(Unreadable::other(format!(
                 "the transcript for session {uuid} is not a regular file"
             )));
         }
@@ -967,7 +1004,6 @@ pub(crate) fn open_found_transcript(
     Ok(None)
 }
 
-/// The classification of one transcript line for a found session.
 enum FoundLine {
     Record(serde_json::Value),
     /// A record the harness wrote about its own state, or a sidecar type.
@@ -992,7 +1028,7 @@ fn classify(line: &serde_json::Value) -> FoundLine {
             "type": held.role.as_wire(),
             "message": held.message,
             "timestamp": line.get("timestamp").cloned().unwrap_or_default(),
-            "typed": matches!(held.role, Role::User) && typed_by_a_person(line),
+            "typed": held.typed,
         })),
         None => FoundLine::Unplaceable,
     }
@@ -1054,7 +1090,7 @@ fn read_range(file: &std::fs::File, from: u64, to: u64) -> Result<Vec<u8>, Unrea
     use std::os::unix::fs::FileExt;
     let mut buf = vec![0u8; (to - from) as usize];
     file.read_exact_at(&mut buf, from)
-        .map_err(|e| Unreadable(format!("the transcript could not be read ({e})")))?;
+        .map_err(|e| Unreadable::other(format!("the transcript could not be read ({e})")))?;
     Ok(buf)
 }
 
@@ -1136,7 +1172,7 @@ fn first_cwd(file: &std::fs::File, complete: u64) -> Result<Option<Option<String
         pos = next;
     }
     if limit < complete {
-        return Err(Unreadable(format!(
+        return Err(Unreadable::other(format!(
             "no conversation in the first {FIRST_LINE_SCAN_BYTES} bytes of the transcript"
         )));
     }
@@ -1226,10 +1262,10 @@ pub(crate) fn found_page(
 ) -> Result<Option<FoundPage>, Unreadable> {
     let size = file
         .metadata()
-        .map_err(|e| Unreadable(format!("the transcript could not be examined ({e})")))?
+        .map_err(|e| Unreadable::other(format!("the transcript could not be examined ({e})")))?
         .len();
     if size > MAX_TRANSCRIPT_BYTES {
-        return Err(Unreadable(format!(
+        return Err(Unreadable::other(format!(
             "the transcript is {size} bytes, past the {MAX_TRANSCRIPT_BYTES} this will read"
         )));
     }
@@ -1238,7 +1274,7 @@ pub(crate) fn found_page(
         None => return Ok(None),
         Some(Some(cwd)) if Path::new(&cwd) == expect_cwd => {}
         Some(_) => {
-            return Err(Unreadable(
+            return Err(Unreadable::other(
                 "the transcript was started in another directory".to_string(),
             ))
         }
@@ -1255,7 +1291,7 @@ pub(crate) fn found_page(
             let end = match cursor {
                 PageCursor::Before(at) => {
                     if !is_line_start(file, at, complete)? {
-                        return Err(Unreadable(format!(
+                        return Err(Unreadable::other(format!(
                             "{at} is not the start of a line in the transcript"
                         )));
                     }
@@ -1276,7 +1312,7 @@ pub(crate) fn found_page(
         }
         PageCursor::After(at) => {
             if !is_line_start(file, at, complete)? {
-                return Err(Unreadable(format!(
+                return Err(Unreadable::other(format!(
                     "{at} is not the start of a line in the transcript"
                 )));
             }

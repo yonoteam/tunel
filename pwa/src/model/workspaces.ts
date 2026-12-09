@@ -3,7 +3,7 @@ import type {
 } from './types.js';
 import { nativeMeasuredActive, nativeTerminal, spawnedPresentation } from './lifecycle-facts.js';
 
-/** The function preserves activity-map order. Derive ancestry from parent ids, never
+/** Derive ancestry from parent ids, never
  * a native child's cwd, which is metadata only. */
 export function directChildren(rows: readonly ActivityRow[], parentId: string): ActivityRow[] {
   return rows.filter((row) => row.parent_id === parentId);

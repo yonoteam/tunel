@@ -275,7 +275,6 @@ fn a_closed_connection_withdraws_its_request_so_a_reload_can_submit() {
 
 #[test]
 fn close_and_approve_each_report_the_outcome_that_won() {
-    // Closing after approval returns `CloseOutcome::AlreadyPaired` and preserves enrolment.
     let (s, id, g) = opened(Instant::now());
     let _t = submit(&s, g, peer(), request("482913")).unwrap();
     assert!(matches!(
@@ -290,8 +289,6 @@ fn close_and_approve_each_report_the_outcome_that_won() {
     );
     assert!(matches!(s.close(&id), CloseOutcome::AlreadyPaired { .. }));
 
-    // Approving after closure returns `ApproveOutcome::NoSession` without enrolment, and
-    // the waiter receives `PairRefusal::Expired`.
     let (s, id, g) = opened(Instant::now());
     let mut ticket = submit(&s, g, peer(), request("482913")).unwrap();
     assert_eq!(s.close(&id), CloseOutcome::Cancelled);
@@ -373,7 +370,6 @@ fn one_session_at_a_time_and_open_checks_what_it_is_given() {
         s.open(peer(), "x", Duration::ZERO, SUBNET, now).err(),
         Some(OpenRefusal::BadTtl)
     );
-    // An expired session must release capacity for the next open.
     s.open(peer(), "x", TTL, SUBNET, now).unwrap();
     assert!(s.open(peer(), "y", TTL, SUBNET, now + TTL).is_ok());
 }
@@ -405,8 +401,6 @@ fn a_withdrawal_before_any_decision_frees_the_request() {
     assert_eq!(approve(&s, &id, "482913"), ApproveOutcome::NoRequest);
 }
 
-/// A retry from the session peer with the paired keys returns `Submitted::AlreadyPaired`.
-/// Different keys or a different peer must not recover that enrolment.
 #[test]
 fn the_paired_keys_asking_again_from_the_peer_are_told_paired() {
     let now = Instant::now();

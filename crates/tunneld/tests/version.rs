@@ -69,7 +69,6 @@ enum Answer {
     /// Closure without a message would leave the app disconnected without explaining the
     /// version refusal.
     Closed,
-    /// An accepted resume keeps the socket open without an unsolicited response.
     Silent,
 }
 

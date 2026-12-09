@@ -17,3 +17,7 @@ pub mod stage;
 pub mod store;
 pub mod verify;
 pub mod watchdog;
+
+pub(crate) fn lock_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}

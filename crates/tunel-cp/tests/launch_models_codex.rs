@@ -131,7 +131,6 @@ fn real_clock() -> i64 {
     now_ms() as i64
 }
 
-/// The helper treats an unreaped zombie as gone.
 fn gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -284,7 +283,6 @@ fn two_asks_inside_the_cache_start_one_codex() {
     assert_eq!(f.spawns("codex"), 2);
 }
 
-/// Model discovery shares one probe result among concurrent callers rather than starting multiple app-servers.
 #[test]
 fn concurrent_asks_share_one_start() {
     let f = Fakes::new();
@@ -374,7 +372,6 @@ fn the_configured_model_follows_the_selected_profile_then_the_top_level_key() {
     );
     assert_eq!(configured_model(home.path()).as_deref(), Some("codex-mini"));
 
-    // Fall back to the top-level model when the selected profile omits it.
     write(
         "model = \"gpt-5.6-sol\"\nprofile = \"fast\"\n\
          [profiles.fast]\nmodel_reasoning_effort = \"low\"\n\
@@ -385,11 +382,9 @@ fn the_configured_model_follows_the_selected_profile_then_the_top_level_key() {
         Some("gpt-5.6-sol")
     );
 
-    // A profile affects selection only when the top-level profile key selects it.
     write("[profiles.deep]\nmodel = \"gpt-5.6-terra\"\n");
     assert_eq!(configured_model(home.path()), None);
 
-    // Fall back to the top-level model when the selected profile does not exist.
     write("model = \"gpt-5.6-sol\"\nprofile = \"gone\"\n");
     assert_eq!(
         configured_model(home.path()).as_deref(),

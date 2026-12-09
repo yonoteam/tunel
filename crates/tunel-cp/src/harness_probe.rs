@@ -207,7 +207,6 @@ fn make_fresh_folder(parent: &Path, tag: &str) -> Option<PathBuf> {
     None
 }
 
-/// Writes one JSON message as a line and flushes it.
 pub fn send(stdin: &mut ChildStdin, message: &Value) -> std::io::Result<()> {
     let mut line = message.to_string();
     line.push('\n');
@@ -312,7 +311,6 @@ pub fn converse<T>(
     }
 }
 
-/// Kills a child's whole process group when dropped, then reaps the child.
 struct GroupKill<'a>(&'a mut Child);
 
 impl Drop for GroupKill<'_> {

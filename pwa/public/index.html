@@ -2,11 +2,11 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <!-- maximum-scale=1 is meant to stop iOS zooming when the editor's 13px
-       text takes focus, without raising that size. Assumed, not yet
-       measured on a phone: iOS still allows a pinch with it. -->
+  <!-- maximum-scale=1 stops a pinch on the operator's phone (measured 25 November)
+       and keeps the editor's 13px text from zooming on focus. app.ts lifts it
+       only while a simple page's frame is shown. -->
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
-  <title>tunel</title>
+  <title>Tunel</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/app.css" />
   <!-- iOS uses this link rather than the manifest for home-screen icons.
@@ -17,10 +17,10 @@
   <meta name="theme-color" content="#E7EAE5" media="(prefers-color-scheme:light)" />
   <meta name="theme-color" content="#0A1211" media="(prefers-color-scheme:dark)" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-title" content="tunel" />
+  <meta name="apple-mobile-web-app-title" content="Tunel" />
 </head>
 <body>
-  <main id="app">loading…</main>
+  <main id="app">Loading…</main>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

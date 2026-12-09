@@ -9,6 +9,7 @@ import path from 'node:path';
 import { binariesBuilt, until, type Stack } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
+import { added, demand, keys, start } from './history-demand.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { Conn, type ConnEvent, type Transport } from '../../src/conn.js';
 import { generateDeviceKeys, signedBody, type DeviceKeys } from '../../src/identity.js';
@@ -72,7 +73,6 @@ runIf('a resident whose death cannot be confirmed offers a stop, not a pick up',
       25000,
     );
     expect(phone.screen()).toContain('Nothing was running to stop');
-    // Confirmed `stopped` must replace Stop with pick-up on screen.
     await phone.until('the settled session offers to be picked up', () => phone.$('[data-pick-up]'), 20000);
     expect(phone.$('[data-stop]')).toBeNull();
     expect(stack.registryState(modelId)).toBe('stopped');
@@ -211,56 +211,24 @@ runIf('opening a long conversation shows the end of it, and unfolds the rest on 
     await second.until('the end of the conversation is on screen',
       () => second.screen().includes('record-600'), 20000);
 
-    // Opening-tail truncation must omit older records and announce the omission.
     expect(second.screen()).not.toContain('record-450');
     expect(second.screen()).not.toContain('record-001');
 
-    // Check both bounded-page and full-history controls, including their counts.
-    const some = second.$('[data-expand-some]');
-    const all = second.$('[data-expand-all]');
-    expect(some?.textContent).toContain('100');
-    expect(all?.textContent).toContain('Load all');
-    // Read the first number for either "Load all 512" or "Show 512 earlier".
-    const missing = (): number => {
-      const text = second.$('[data-expand-all]')?.textContent ?? '';
-      const digits = text.match(/\d+/);
-      return digits ? Number(digits[0]) : -1;
-    };
-    const before = missing();
-    expect(before).toBeGreaterThan(100);
-
-    // A bounded request must load exactly one hundred records, retain the older
-    // gap, and reduce its count by one hundred instead of fetching the full span.
-    second.tap('[data-expand-some]');
-    await second.until('the previous page of records arrives',
-      () => second.screen().includes('record-450'), 30000);
-    expect(second.screen()).not.toContain('record-001');
-    expect(second.$('.gapmark')).toBeTruthy();
-    expect(missing()).toBe(before - 100);
-
-    second.tap('[data-expand-all]');
-    // Await gap removal before checking both ends. During backfill, an undersized
-    // cache can briefly display the beginning then evict it as later pages arrive.
-    // A mid-fetch assertion would pass despite that loss.
-    await second.until('nothing is left behind the marker', () => !second.$('.gapmark'), 60000);
+    const before = keys(second);
+    demand(second);
+    expect(await added(second, before)).toBe(100);
+    expect(second.screen()).toContain('record-450');
+    for (let i = 0; i < 10 && !start(second); i++) {
+      const current = keys(second);
+      demand(second);
+      await added(second, current);
+    }
+    expect(start(second)).toBe(true);
     expect(second.screen()).toContain('record-001');
-    expect(second.screen()).toContain('record-600');
+    expect(second.screen()).not.toContain('record-600');
   });
 }, 240000);
 
-/** Read the first number from either marker label, returning -1 without one. */
-function missingBehindMarker(p: Phone): number {
-  const text = p.$('[data-expand-all]')?.textContent ?? '';
-  const digits = text.match(/\d+/);
-  return digits ? Number(digits[0]) : -1;
-}
-
-// History expansion requires a marker click or an already active fetch.
-// On device a reopened session loaded its entire history twice without a tap.
-// Replies are keyed by device rather than view, so a delayed response from a
-// previous app instance could match a newly announced gap and fetch the rest.
-// Inject the reply through `deliverRawFrame` rather than timing a real
-// force-close to reproduce that ordering.
 runIf('a history reply nobody asked for does not walk the gap', async () => {
   await story('gap-waits', async (stack) => {
     const first = new Phone(stack);
@@ -288,11 +256,8 @@ runIf('a history reply nobody asked for does not walk the gap', async () => {
     // cursor and move the marker for an unrelated reason.
     await phone.until('the end of the conversation is on screen',
       () => phone.screen().includes('record-600'), 20000);
-    expect(phone.$('[data-expand-some]')).toBeTruthy();
-    expect(phone.$('[data-expand-all]')).toBeTruthy();
+    const before = keys(phone);
     expect(phone.screen()).not.toContain('record-001');
-    const before = missingBehindMarker(phone);
-    expect(before).toBeGreaterThan(100);
 
     // Inject near the beginning of the missing span, as an interrupted
     // "Load all" would reply. Distinct injected text ensures later assertions
@@ -307,29 +272,12 @@ runIf('a history reply nobody asked for does not walk the gap', async () => {
       }],
     });
 
-    // The helper `advanceGap` updates the span and requests the next page
-    // synchronously. Check immediately and after the window to distinguish
-    // starting a fetch from completing it.
-    expect(missingBehindMarker(phone)).toBe(before);
-
-    // Allow enough time for all pages. The positive one-page control below
-    // completes well within this window.
-    await testWindow(5000, 'a walk nobody asked for would have run every page of the span in this');
-
-    // Without a tap, retain both controls and the original missing count.
-    expect(phone.$('[data-expand-some]')).toBeTruthy();
-    expect(missingBehindMarker(phone)).toBe(before);
-    // Choose a record outside the tail but retained after a full fetch.
-    // Absence then establishes no unsolicited load, rather than later eviction.
-    expect(phone.screen()).not.toContain('record-100');
-
-    // Verify a real click still fetches one page to exclude a disabled expansion path.
-    phone.tap('[data-expand-some]');
-    await phone.until('one page of earlier records arrives',
-      () => phone.screen().includes('record-450'), 30000);
-    expect(phone.screen()).not.toContain('record-001');
-    expect(phone.$('.gapmark')).toBeTruthy();
-    expect(missingBehindMarker(phone)).toBe(before - 100);
+    expect(keys(phone)).toEqual(before);
+    expect(phone.screen()).not.toContain('a-page-from-a-walk-nobody-started');
+    demand(phone);
+    expect(await added(phone, before)).toBe(100);
+    expect(phone.screen()).toContain('record-450');
+    expect(start(phone)).toBe(false);
   });
 }, 240000);
 
@@ -446,15 +394,14 @@ runIf('a resident blocked on a permission asks the phone, and a tap lets it go',
     await phone.until('the resident was let go',
       () => phone.screen().includes('decision-was-allow'), 20000);
 
-    // Require the interrupted turn to continue, beyond reporting receipt of a decision.
     await phone.until('the turn the question interrupted continues',
       () => phone.screen().includes('echo: ask-permission'), 20000);
 
     // Record the decision so replay and other devices can distinguish it from
     // a still-pending request.
     await phone.until('the outcome is in the trace',
-      () => phone.$('[data-approval-resolved="walkthrough-req-1"]'), 20000);
-    expect(phone.$('[data-approval-resolved="walkthrough-req-1"]')?.getAttribute('data-approval-outcome'))
+      () => phone.$('[data-approval="walkthrough-req-1"][data-approval-settled]'), 20000);
+    expect(phone.$('[data-approval="walkthrough-req-1"][data-approval-settled]')?.getAttribute('data-approval-settled'))
       .toBe('allowed');
     expect(phone.$('[data-approve]')).toBeNull();
   });
@@ -491,8 +438,8 @@ runIf('a resident asked about a command the operator will not allow is told so',
       () => phone.screen().includes('echo: ask-permission'), 20000);
 
     await phone.until('the outcome is in the trace',
-      () => phone.$('[data-approval-resolved="walkthrough-req-1"]'), 20000);
-    expect(phone.$('[data-approval-resolved="walkthrough-req-1"]')?.getAttribute('data-approval-outcome'))
+      () => phone.$('[data-approval="walkthrough-req-1"][data-approval-settled]'), 20000);
+    expect(phone.$('[data-approval="walkthrough-req-1"][data-approval-settled]')?.getAttribute('data-approval-settled'))
       .toBe('declined');
     expect(phone.$('[data-decline]')).toBeNull();
     expect(phone.$('[data-approve]')).toBeNull();
@@ -596,7 +543,6 @@ runIf('a note on a card that asks three things reaches the harness as a note, no
     await phone.until('the card offers one box for the card as a whole',
       () => phone.$(`${card} input[data-answer-note]`), 15000);
     expect(phone.all(`${card} input[data-answer-note]`)).toHaveLength(1);
-    // Option-bearing questions must not acquire per-question text fields.
     expect(phone.all(`${card} input[data-answer-text]`)).toHaveLength(0);
     // The fixture remains blocked on stdin until the decision arrives.
     expect(phone.screen()).not.toContain('echo: ask-three-questions');
@@ -623,7 +569,6 @@ runIf('a note on a card that asks three things reaches the harness as a note, no
     expect(handed.startsWith('decision-was-deny')).toBe(true);
     expect(handed).not.toContain('The operator declined this from the phone');
 
-    // Preserve selected option order and keep the note under its distinct label.
     expect(handed).toContain(`${ANSWER_PREFIX}Postgres, Later`);
     expect(handed).toContain(`${NOTE_PREFIX}${NOTE}`);
 
@@ -634,22 +579,20 @@ runIf('a note on a card that asks three things reaches the harness as a note, no
       handed.indexOf(NOTE_PREFIX),
     );
     expect(answered.trim()).toBe('Postgres, Later');
-    // Exclude the note as an answer in its own right.
     expect(handed).not.toContain(`${ANSWER_PREFIX}${NOTE}`);
     // Check the reply span for the short label `On`, which could otherwise
     // match unrelated words elsewhere in the screen.
     expect(answered).not.toContain('On');
     expect(answered).not.toContain('SQLite');
 
-    // Require continuation of the interrupted turn after the answer.
     await phone.until('the turn the question interrupted continues',
       () => phone.screen().includes('echo: ask-three-questions'), 20000);
 
     // The transcript must report `answered` even though the transport uses `deny`.
     await phone.until('the outcome is in the trace',
-      () => phone.$('[data-approval-resolved="walkthrough-req-6"]'), 20000);
-    expect(phone.$('[data-approval-resolved="walkthrough-req-6"]')
-      ?.getAttribute('data-approval-outcome')).toBe('answered');
+      () => phone.$('[data-approval="walkthrough-req-6"][data-approval-settled]'), 20000);
+    expect(phone.$('[data-approval="walkthrough-req-6"][data-approval-settled]')
+      ?.getAttribute('data-approval-settled')).toBe('answered');
     expect(phone.$(`${card} [data-answer]`)).toBeNull();
   });
 }, 90000);
@@ -726,7 +669,7 @@ runIf('a session waiting on the operator says so from the list', async () => {
       20000,
     );
     // Require visible waiting text, not only an attribute unreadable by the operator.
-    expect(phone.$(`[data-model="${modelId}"]`)?.textContent).toContain('waiting for you');
+    expect(phone.$(`[data-model="${modelId}"]`)?.textContent).toContain('Waiting for you');
 
     // After answering, clear the waiting count. A badge that never clears
     // would falsely label every session that has asked a question.
@@ -742,7 +685,7 @@ runIf('a session waiting on the operator says so from the list', async () => {
       () => phone.$(`[data-model="${modelId}"]`) && !phone.$(`[data-model="${modelId}"][data-pending-approvals]`),
       20000,
     );
-    expect(phone.$(`[data-model="${modelId}"]`)?.textContent).not.toContain('waiting for you');
+    expect(phone.$(`[data-model="${modelId}"]`)?.textContent).not.toContain('Waiting for you');
   });
 }, 90000);
 
@@ -788,7 +731,7 @@ runIf('a question asked while the phone was away is there, and answerable, when 
     await phone.until('the turn the question interrupted continues',
       () => phone.screen().includes('echo: ask-in-a-moment'), 20000);
     await phone.until('the outcome is in the trace',
-      () => phone.$('[data-approval-resolved="walkthrough-req-1"]'), 20000);
+      () => phone.$('[data-approval="walkthrough-req-1"][data-approval-settled]'), 20000);
   });
 }, 120000);
 
@@ -817,12 +760,10 @@ runIf('a request nothing could answer reads as words, not as a line of JSON', as
     // Check readable content independently of `data-failure`, which could
     // be present on an otherwise empty row.
     const row = phone.$('[data-failure="unknown_control_request"]')!;
-    expect(row.textContent).toContain('NOT UNDERSTOOD');
-    expect(row.textContent).toContain(
-      'The harness asked for something tunel can’t answer.',
-    );
-    // Preserve this occurrence's detail in addition to the generic sentence.
-    expect(row.querySelector('[data-failure-reason]')?.textContent)
+    expect(row.textContent).toContain('Not understood');
+    expect(row.textContent).toContain('Request not understood.');
+    expect(row.querySelector('[data-failure-reason]')).toBeNull();
+    expect(row.querySelector('details.unfold [data-unfold-text]')?.textContent)
       .toContain('does not understand');
     // Keep adapter failure distinct from lifecycle events recorded by the
     // control plane. It does not establish a session state transition.
@@ -971,15 +912,13 @@ runIf('a stop whose target was never signed for is refused, and the session says
         25000,
       );
 
-      // Render refusal as a lifecycle rule, not conversational speech. Compose
-      // its sentence from the command and reason enum values, not sender text.
+      // Render refusal as a record bubble, not conversational speech. Compose
+      // its words from the command and reason enum values, not sender text.
       const mark = phone.$('[data-lifecycle="refused"]')!;
-      expect(mark.className).toContain('lifemark');
-      expect(mark.querySelector('.rule')).not.toBeNull();
+      expect(mark.classList.contains('record-bubble')).toBe(true);
       expect(mark.querySelector('.tbubble')).toBeNull();
-      expect(mark.textContent).toContain('REFUSED');
-      expect(mark.textContent).toContain('Stop');
-      expect(mark.textContent).toContain('something it needs was missing');
+      expect(mark.querySelector('[data-record-title]')?.textContent).toBe('Stop refused');
+      expect(mark.querySelector('[data-record-preview]')?.textContent).toBe('It was not understood.');
 
       // Check the authoritative registry and a fresh reply. Screen state alone
       // could remain `running` on a stale activity snapshot after an actual kill.
@@ -1035,12 +974,10 @@ runIf('a blank answer to a question decides nothing, and leaves the card waiting
       ).then((e) => expect(e.result).toBe('invalid'));
 
       // The fixture blocks in `await_decision` and reports every response.
-      // Require no decision report, answer or continuation before a valid response.
       expect(phone.screen()).not.toContain('decision-was-');
       expect(phone.screen()).not.toContain('approval channel:');
       expect(phone.screen()).not.toContain('echo: ask-a-question');
-      // No resolution record may imply that the blank reply settled the request.
-      expect(phone.$('[data-approval-resolved="walkthrough-req-2"]')).toBeNull();
+      expect(phone.$('[data-approval="walkthrough-req-2"][data-approval-settled]')).toBeNull();
 
       // Answer through the retained card to exclude a card that remains
       // visible but whose request is no longer active.
@@ -1050,9 +987,9 @@ runIf('a blank answer to a question decides nothing, and leaves the card waiting
       await phone.until('the turn the question interrupted continues',
         () => phone.screen().includes('echo: ask-a-question'), 20000);
       await phone.until('the outcome is in the trace',
-        () => phone.$('[data-approval-resolved="walkthrough-req-2"]'), 20000);
-      expect(phone.$('[data-approval-resolved="walkthrough-req-2"]')
-        ?.getAttribute('data-approval-outcome')).toBe('answered');
+        () => phone.$('[data-approval="walkthrough-req-2"][data-approval-settled]'), 20000);
+      expect(phone.$('[data-approval="walkthrough-req-2"][data-approval-settled]')
+        ?.getAttribute('data-approval-settled')).toBe('answered');
     } finally {
       other.dispose();
     }
@@ -1104,10 +1041,9 @@ runIf('a malformed notify is refused, and the bell does not move', async () => {
         );
         await phone.until('both refusal diagnostics arrive', () => diagnostic.mock.calls.length === 2);
         const mark = phone.$('[data-lifecycle="refused"]')!;
-        expect(mark.textContent).toContain('Alerts');
-        expect(mark.textContent).toContain('a value was of the wrong kind');
+        expect(mark.querySelector('[data-record-title]')?.textContent).toBe('Alerts refused');
+        expect(mark.querySelector('[data-record-preview]')?.textContent).toBe('It was not understood.');
 
-        // Return to the original screen and verify the bell retains enabled state.
         phone.tap('[data-back]');
         await phone.until('the list is back', () => phone.$(`[data-model="${modelId}"]`), 10000);
         expect(bell()).toBe('on');
@@ -1185,7 +1121,6 @@ runIf('a client speaking the old schema is refused, and told which versions', as
     expect(paired.deviceId.length).toBeGreaterThan(0);
     current.dispose();
 
-    // Enrol with the current schema, then resume with the old greeting.
     const keys = generateDeviceKeys();
     const enrol = new Conn({ keys, cache: new TraceCache(4), connect: () => wsTransport(stack.wsUrl) });
     const state = await enrol.pair(bundle(stack.token()));

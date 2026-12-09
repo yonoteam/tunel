@@ -118,8 +118,8 @@ pub struct NotifyScope {
 /// notify every subscribed device for a server-wide event. Keep target
 /// selection independent of network sends for testing.
 pub fn targets_for(app: &App, scope: NotifyScope) -> Vec<(String, String)> {
-    // Keep registry reads synchronous. Retaining its file lock across an
-    // await would block all other writers during suspension.
+    // Retaining the registry's file lock across an await would block all
+    // other writers during suspension.
     let reg = match crate::registry::Registry::load_or_create(&app.registry_path) {
         Ok(r) => r,
         Err(e) => {
@@ -146,30 +146,31 @@ pub fn targets_for(app: &App, scope: NotifyScope) -> Vec<(String, String)> {
 
 pub use proto::push::{NotifyKind, PushKind};
 
-/// Send only an event kind, with no device or resident content. Although
-/// the service carries ciphertext, the worker decrypts it on the app
-/// origin alongside extractable keys in IndexedDB. Restricting plaintext
-/// limits content processed there. The phone opens the app for details.
+/// The event kind and optional resident name are end-to-end encrypted for
+/// the subscribed device with RFC 8291. The worker decrypts them on the app
+/// origin alongside extractable keys in IndexedDB. Their influence is
+/// restricted to notification text. The phone opens the app for details.
 ///
 /// Use a string to preserve unknown kind words from newer control
 /// planes instead of rejecting them as unknown [`PushKind`] variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushPayload {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl PushPayload {
     pub fn of(kind: PushKind) -> Self {
-        Self {
-            kind: kind.as_wire().to_string(),
-        }
+        Self::for_word(kind.as_wire(), None)
     }
 
     /// The constructor preserves kind words absent from this build's
     /// vocabulary. See [`PushKind`] for the compatibility rule.
-    pub fn for_word(word: &str) -> Self {
+    pub fn for_word(word: &str, name: Option<&str>) -> Self {
         Self {
             kind: word.to_string(),
+            name: name.map(str::to_owned),
         }
     }
 
@@ -197,7 +198,7 @@ impl PushPayload {
 }
 
 /// Delivery is best effort: log and drop failures. No state depends on it.
-pub async fn dispatch(app: &App, scope: NotifyScope, kind: &NotifyKind) {
+pub async fn dispatch(app: &App, scope: NotifyScope, kind: &NotifyKind, name: Option<&str>) {
     let kind = match kind {
         NotifyKind::Known(known) => known.as_wire(),
         NotifyKind::Unrecognised(word) => {
@@ -210,7 +211,7 @@ pub async fn dispatch(app: &App, scope: NotifyScope, kind: &NotifyKind) {
             word.as_str()
         }
     };
-    let payload = PushPayload::for_word(kind).to_json();
+    let payload = PushPayload::for_word(kind, name).to_json();
     let subs = targets_for(app, scope.clone());
     if subs.is_empty() {
         tracing::info!(

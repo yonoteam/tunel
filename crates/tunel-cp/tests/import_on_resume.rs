@@ -256,7 +256,6 @@ fn a_pick_up_from_the_phone_carries_the_keyboards_words_into_the_trace() {
         "picking the session up did not bring back what was said at the keyboard"
     );
 
-    // Persist the import cursor and clear `import_owed` after successful copying.
     let rec = record(&cfg, "proj-aaaa");
     assert_eq!(
         rec.imported_through.as_ref().map(|c| c.uuids.clone()),
@@ -358,7 +357,6 @@ fn a_pick_up_in_a_one_shot_process_writes_nothing_and_the_daemon_carries_the_wor
         Some(vec!["a-1".to_string()])
     );
 
-    // A repeated drain must not copy an already-completed import.
     tunel_cp::testing::drain_marks_once(&daemon);
     assert_eq!(
         channel(&cfg, "proj-aaaa"),
@@ -389,7 +387,6 @@ fn a_one_shot_handle_never_appends_to_any_trace_channel() {
     // Provide the keyboard period that an incorrectly writing one-shot resume would import.
     write_transcript(&home, &proj.canonicalize().unwrap(), "sess-cli-surface");
 
-    // Exercise the sequence of commands an operator can run against one resident.
     let _ = cp.handoff(&id);
     let _ = cp.resume(&id);
     let _ = cp.stop_resident(&id, tunel_cp::daemon::StopMode::Stop);
@@ -453,7 +450,6 @@ fn a_codex_pick_up_owes_a_period_no_claude_transcript_may_discharge() {
         "the relaunch was not recorded, so this test says nothing about the import"
     );
 
-    // Run the daemon's file-import drain after the one-shot command queues the request.
     let daemon = with_home(&home, || {
         Cp::new(cfg.clone(), Arc::new(InertLauncher)).unwrap()
     });
@@ -501,5 +497,94 @@ fn resuming_a_claude_resident_still_owes_the_period_a_keyboard_held() {
     assert!(
         record(&cfg, "proj-claude").import_owed.is_some(),
         "a Claude pick-up stopped owing the trace what was said at the keyboard"
+    );
+}
+
+fn imported_bodies(cfg: &CpConfig, model_id: &str) -> Vec<serde_json::Value> {
+    let store = TraceStore::open(&cfg.store_dir, u64::MAX).unwrap();
+    store
+        .range(&format!("trace/{model_id}"), 0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter_map(|f| f.body)
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("imported"))
+        .collect()
+}
+
+fn transcript_path(home: &Path, dir: &Path, session_id: &str) -> PathBuf {
+    home.join(".claude/projects")
+        .join(slug(dir))
+        .join(format!("{session_id}.jsonl"))
+}
+
+/// Picks the session up from the phone and returns the one imported body it wrote.
+fn pick_up_and_take_the_note(scratch: &Path, home: &Path, dir: &Path) -> serde_json::Value {
+    let cfg = config(scratch);
+    let cp = with_home(home, || {
+        Cp::new(cfg.clone(), Arc::new(InertLauncher)).unwrap()
+    });
+    register(&cfg, "proj-aaaa", "sess-1", dir, ResidentState::Stopped);
+    tunel_cp::testing::resume_resident(&cp, "proj-aaaa", None).unwrap();
+    let bodies = imported_bodies(&cfg, "proj-aaaa");
+    assert_eq!(
+        bodies.len(),
+        1,
+        "a transcript that could not be read produced records: {bodies:?}"
+    );
+    assert_eq!(bodies[0]["subtype"], "unreadable", "{:?}", bodies[0]);
+    bodies.into_iter().next().unwrap()
+}
+
+/// A transcript past the read bound is the one failure the app can name
+/// precisely, so its note carries the closed word for size. The prose stays
+/// beside it for an older app and for the log.
+#[test]
+fn an_oversized_transcript_boundary_says_too_large_and_keeps_its_reason() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home");
+    let dir = scratch.path().join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_transcript(&home, &dir, "sess-1");
+    // Enlarge an existing transcript past the read bound, so the note cannot
+    // come from the missing-file path.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(transcript_path(&home, &dir, "sess-1"))
+        .unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    drop(file);
+
+    let note = pick_up_and_take_the_note(scratch.path(), &home, &dir);
+
+    assert_eq!(note["cause"], "too_large", "{note:?}");
+    assert!(
+        note["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("past the")),
+        "the note lost the account an older app draws: {note:?}"
+    );
+}
+
+/// Any other read failure carries the generic word, never the size word.
+#[test]
+fn an_unreadable_transcript_boundary_says_unreadable() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home");
+    let dir = scratch.path().join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_transcript(&home, &dir, "sess-1");
+    // Bytes that are not UTF-8 fail the read itself, well inside the bound.
+    std::fs::write(
+        transcript_path(&home, &dir, "sess-1"),
+        [0xff, 0xfe, 0x00, 0x80],
+    )
+    .unwrap();
+
+    let note = pick_up_and_take_the_note(scratch.path(), &home, &dir);
+
+    assert_eq!(note["cause"], "unreadable", "{note:?}");
+    assert!(
+        note["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "the note lost its account: {note:?}"
     );
 }

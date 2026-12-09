@@ -1,7 +1,4 @@
 // @vitest-environment jsdom
-// Verify `run()` passes connection frames to the deploy model, executes confirmation
-// effects, and displays a result without a card on the landing. Mock the connection and
-// inspect real view DOM.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -25,7 +22,7 @@ vi.mock('../src/conn.js', () => ({
     subscribe(): void {}
     setPushSubscription(): void {}
     sendDeployCommit(requestId: string): boolean { mocks.commits.push(requestId); return true; }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -84,8 +81,7 @@ async function openApp(): Promise<HTMLElement> {
 }
 
 // A candidate build confirms after receiving both `awaiting_commit` and a models frame,
-// once per connection. Reconnect must permit another confirmation. Check the status
-// line's wording on the landing when no card is present.
+// once per connection. Reconnect must permit another confirmation.
 // Mutations: omit `commitSaw` from the `app.ts` connection dispatcher and no commit is
 // sent. Omit `drawDeployStatus` and the status query finds no line.
 test('the new app confirms once per connection and draws the result with no card', async () => {
@@ -96,7 +92,7 @@ test('the new app confirms once per connection and draws the result with no card
   deliver(MODELS);
   expect(mocks.commits).toEqual(['req-1']);
   const status = root.querySelector('[data-deploy-status]');
-  expect(status?.textContent).toContain('Checking the new build…');
+  expect(status?.textContent).toContain('Checking the new version…');
 
   mocks.onCb!({ kind: 'status', state: 'reconnecting' });
   mocks.onCb!({ kind: 'status', state: 'live' });
@@ -109,7 +105,7 @@ test('the new app confirms once per connection and draws the result with no card
   // assertion.
   mocks.onCb!({ kind: 'frame', frame: { ...result('installed', OURS), seq: 2 } });
   vi.advanceTimersByTime(100);
-  expect(root.querySelector('[data-deploy-status]')?.textContent).toContain('Update installed.');
+  expect(root.querySelector('[data-deploy-status]')?.textContent).toContain('Deploy installed.');
 
   vi.advanceTimersByTime(INSTALLED_VISIBLE_MS);
   expect(root.querySelector('[data-deploy-status]')).toBeNull();
@@ -236,7 +232,7 @@ test('a newer deploy\'s result supersedes a stale card, and its failure warning 
   const status = root.querySelector('[data-deploy-status="req-b"]');
   expect(status?.querySelector('[data-deploy-result="rolled_back"]')).toBeTruthy();
   expect(status?.querySelector('[data-deploy-rollback-warning]')?.textContent)
-    .toBe('Rollback failed. The previous build could not be restored.');
+    .toBe('Rollback failed. The previous version could not be restored.');
 });
 
 // Measure card lifetime from arrival rather than comparing server expiry with the phone

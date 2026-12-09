@@ -256,8 +256,6 @@ const ASKED: &str = "phone-a";
 const OTHER: &str = "phone-b";
 const RESIDENT: &str = "tunel-w1";
 
-/// A control plane with one resident working in `work/`, which holds
-/// `notes.md` with `before` in it.
 fn daemon(before: &str) -> (TestCp, PathBuf) {
     let cp = CpBuilder::new_temp_collecting();
     let dir = cp.dir.path().join("work");
@@ -313,7 +311,6 @@ fn send(cp: &TestCp, device: &str, keys: &Keys, p: &Part) {
     deliver_and_settle(&cp.cp, device, part_frame(keys, p));
 }
 
-/// Every `file_write` answer, with the device it went to and its envelope.
 fn answers(cp: &TestCp) -> Vec<(String, FileWrite, Frame)> {
     answers_in(cp.sent())
 }

@@ -1,9 +1,9 @@
 import type {
-  CoordinatorOrigin, CoordinatorProjection, TraceState, Transition,
+  CoordinatorOrigin, CoordinatorProjection, TraceState,
 } from './types.js';
 
 export const initialTrace: TraceState = {
-  gaps: new Map(), harnessModels: new Map(), coordinatorMessages: new Map(),
+  harnessModels: new Map(), coordinatorMessages: new Map(),
   unidentifiedOwners: new Set(), projectionRevisions: new Map(),
 };
 
@@ -113,56 +113,6 @@ export function foldProjection(s: TraceState, event: ProjectionEvent): TraceStat
   }
 
   return withRevision;
-}
-
-/** The transition accepts gap fields without requiring the caller to construct an unused
- * `ConnEvent.kind` discriminator. */
-export function gapSeen(
-  s: TraceState,
-  g: { channel: string; from: number; to: number; count: number },
-): Transition<TraceState> {
-  return { state: { ...s, gaps: new Map(s.gaps).set(g.channel, g) }, effects: [] };
-}
-
-export function gapFor(
-  s: TraceState,
-  channel: string,
-): { channel: string; from: number; to: number; count: number } | null {
-  return s.gaps.get(channel) ?? null;
-}
-
-/** The transition preserves state identity when the named channel has no gap, allowing
- * callers to detect no change without a deep comparison. Other gaps remain. */
-export function gapClosed(s: TraceState, channel: string): TraceState {
-  if (!s.gaps.has(channel)) return s;
-  const gaps = new Map(s.gaps);
-  gaps.delete(channel);
-  return { ...s, gaps };
-}
-
-/** Navigation clears gaps on leaving or replacing the resident tree, including session or
- * workspace selection and return to lists. Retain parent and child gaps while
- * navigating within the tree through Spawned, child conversations, and Back. */
-export function clearGap(s: TraceState): TraceState {
-  return s.gaps.size === 0 ? s : { ...s, gaps: new Map() };
-}
-
-/** Emit `reserve-cache` before `expand-gap`. Pagination fetches oldest-first,
- * so front eviction could discard fetched pages as subsequent pages arrive.
- * Reserve once per expansion, not per reply, to avoid repeatedly increasing
- * capacity by the remaining span.
- * Bound the reserve to the smaller of `limit` and the tracked gap count, so
- * a page request cannot reserve an entire conversation.
- * Request expansion even without a local gap: the server may have a gap whose
- * announcement this device missed. Reserve only against tracked local gaps. */
-export function expandGap(s: TraceState, channel: string, limit?: number): Transition<TraceState> {
-  const effects: Transition<TraceState>['effects'] = [];
-  const tracked = s.gaps.get(channel);
-  if (tracked) {
-    effects.push({ kind: 'reserve-cache', channel, count: Math.min(limit ?? tracked.count, tracked.count) });
-  }
-  effects.push({ kind: 'expand-gap', channel, limit });
-  return { state: s, effects };
 }
 
 /** Capture the model from per-turn `system`/`init` records, which the

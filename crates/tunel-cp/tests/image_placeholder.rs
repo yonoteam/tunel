@@ -76,8 +76,6 @@ fn child_line(agent: &str) -> serde_json::Value {
     })
 }
 
-/// The helper requires a placeholder and unchanged adjacent text while excluding the encoded image payload
-/// from stored records.
 #[track_caller]
 fn assert_placeholdered(body: &serde_json::Value) {
     let result = &body["message"]["content"][0];

@@ -47,12 +47,10 @@ pub enum RegistryError {
     MalformedModelId,
     #[error("no such device")]
     UnknownDevice,
-    /// This device already holds [`MAX_NOTIFY_MODELS`] opt-ins.
     #[error("a device may follow at most {MAX_NOTIFY_MODELS} sessions")]
     TooManyNotify,
     #[error("a device name cannot be blank")]
     BlankName,
-    /// A device name longer than [`proto::payload::DEVICE_NAME_MAX`] characters.
     #[error(
         "a device name is at most {} characters",
         proto::payload::DEVICE_NAME_MAX
@@ -110,8 +108,8 @@ pub struct Registry {
     path: PathBuf,
     store: Store,
     /// The lock is held across load, modification and save to serialize against
-    /// other processes. Never retain a `Registry` across an await.
-    _lock: FileLock,
+    /// other processes. Not `Send`, so no spawned task keeps one across an await.
+    _lock: (FileLock, std::marker::PhantomData<*const ()>),
 }
 
 #[cfg(unix)]
@@ -182,7 +180,7 @@ impl Registry {
         Ok(Self {
             path: path.to_path_buf(),
             store,
-            _lock,
+            _lock: (_lock, std::marker::PhantomData),
         })
     }
 
@@ -433,7 +431,6 @@ impl Registry {
         self.save()
     }
 
-    /// Return an empty set for an unknown device as well as one without opt-ins.
     pub fn notify_models(&self, device_id: &str) -> BTreeSet<String> {
         self.device(device_id)
             .map(|d| d.notify_models.clone())

@@ -1,4 +1,4 @@
-//! Validate requests before removing a peer. The caller checks enrolment
+//! The caller checks enrolment
 //! against the registry on disk, which root can read and the sender cannot
 //! replace with values from the request.
 

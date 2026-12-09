@@ -86,7 +86,6 @@ const targets = [
 // or reached through an external test module's declarations.
 const MOD = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([{;])/;
 const PATH_ATTR = /^#\[path\s*=\s*"([^"]+)"\]/;
-// Associate each `mod` with its attributes and enclosing inline modules.
 // Assume rustfmt's closing-brace layout: a standalone `}` at the indentation
 // where the inline module opened.
 function modItems(lines) {

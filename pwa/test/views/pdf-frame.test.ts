@@ -5,6 +5,7 @@
 // `pdf-viewer-protocol.test.ts`.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mountPdfFrame, releaseDetachedPdfFrames } from '../../src/views/pdf-frame.js';
+import { LOADING } from '../../src/views/parts.js';
 
 let fetched: string[] = [];
 let answer: () => Promise<Response>;
@@ -30,7 +31,6 @@ function slot(): HTMLElement {
   return s;
 }
 
-/** A message as the browser delivers it, from `source`. */
 function from(source: Window | null, data: unknown): void {
   window.dispatchEvent(new MessageEvent('message', { data, source }));
 }
@@ -43,6 +43,34 @@ async function settled(): Promise<void> {
 function frameIn(s: HTMLElement): HTMLIFrameElement {
   return s.querySelector('iframe[data-pdf-frame]') as HTMLIFrameElement;
 }
+
+describe('the word over the viewer', () => {
+  const wait = (s: HTMLElement) => s.querySelector('[data-pdf-loading]');
+
+  it('says Loading until the viewer says its first pages are drawn', async () => {
+    const s = slot();
+    mountPdfFrame(s, 'tok');
+    const f = frameIn(s);
+    expect(wait(s)?.textContent).toBe(LOADING);
+    from(f.contentWindow, { t: 'ready' });
+    await settled();
+    expect(wait(s), 'a ready viewer has drawn nothing yet').not.toBe(null);
+    from(window, { t: 'rendered', numPages: 1 });
+    expect(wait(s), 'only the frame itself can end the wait').not.toBe(null);
+    from(f.contentWindow, { t: 'rendered', numPages: 1 });
+    expect(wait(s)).toBe(null);
+  });
+
+  it('is gone once the viewer fails, and with the frame', () => {
+    const a = slot();
+    mountPdfFrame(a, 'a', { onFailed: () => {} });
+    from(frameIn(a).contentWindow, { t: 'fatal' });
+    expect(wait(a)).toBe(null);
+    const b = slot();
+    mountPdfFrame(b, 'b')();
+    expect(wait(b)).toBe(null);
+  });
+});
 
 describe('mountPdfFrame', () => {
   it('frames the viewer with scripts and nothing else: no same-origin', () => {

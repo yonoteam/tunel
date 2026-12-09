@@ -4,37 +4,44 @@ import {
   loadPairedState, savePairedState, parseBundle, loadDisplayPrefs, saveDisplayPrefs, DEFAULT_DISPLAY_PREFS,
   type DisplayPrefs, type PairedState,
   loadExplorerLocation, saveExplorerLocation, forgetExplorerLocation,
-  loadDeployKey, saveDeployKey, markDeployKey, forgetDeployKey,
+  loadDeployKey, saveDeployKey, markDeployKey, forgetDeployKey, loadDiagnostics, saveDiagnostics,
 } from './store.js';
 import { generateDeployKey, wrapDeployKey, deployFingerprint, deployFingerprintOfHex } from './deploy-identity.js';
 import { TraceCache } from './cache.js';
 import { Conn, type Transport, type ConnEvent } from './conn.js';
+import { isUnjoinedBody } from './conn-rejoin.js';
 import { renderSettings } from './views/settings.js';
 import { versionLabel } from './model/version.js';
-import { renderPairing } from './views/pairing.js';
+import { Recorder } from './diagnostics/recorder.js';
+import { DIAG } from './diagnostics/schema.js';
+import { installHistoryDiagnostics } from './diagnostics/history.js';
+import { attachActivity, attachInteractions, browserVersion, noteDiagnosticAction } from './diagnostics/sources.js';
+import { isStandalone, renderPairing } from './views/pairing.js';
 import { renameAsked } from './model/devices.js';
-import { renderSession } from './views/session.js';
+import { DOCUMENT_NUDGES, renderSession, WINDOW_NUDGES } from './views/session.js';
+import { ResidentHistoryWindow } from './views/session-tail.js';
 import { renderBrowser } from './views/browse.js';
 import { renderWorkspaces } from './views/workspaces.js';
-import { opensAsApp, renderFiles } from './views/files.js';
+import { renderFiles } from './views/files.js';
 import { renderPreview } from './views/preview.js';
 import { releaseDetachedPdfFrames } from './views/pdf-frame.js';
 import { renderAppFrame } from './views/app-frame.js';
 import {
-  clearEditor, editorCaughtUp, editorIn, editorSaved, hasRenderedView, linkSpellings, linkTargets, renderEditorScreen,
+  clearEditor, editorCaughtUp, editorIn, editorSaved, linkSpellings, linkTargets, renderEditorScreen,
   type EditorModule, type EditorScreenView,
 } from './views/editor-screen.js';
 import { pathCandidates } from './views/markdown.js';
-import { residentDisplayName } from './views/parts.js';
+import { pruneUnfolded, residentDisplayName } from './views/parts.js';
 import { fitsWithWorstCase, prepareSave, sha256Hex } from './upload.js';
 import { EDIT_MAX_BYTES } from './model/editor-limits.js';
 import { isMarkdown, switchable, texPdfSibling, utf8Bytes } from './model/editor-doc.js';
 import type { PreparedSave } from './model/editor-save.js';
-import type { EditorDoc } from './model/types.js';
+import { originLabel } from './model/file-view.js';
+import type { EditorDoc, Origin } from './model/types.js';
 import { FoundFollow, renderFoundConversation } from './views/found-conversation.js';
 import type { WindowHeight } from './views/reader-span.js';
 import type {
-  ApprovalDecision, Harness, LaunchOn, LaunchRow, ListView,
+  ApprovalDecision, Handlers, Harness, LaunchOn, LaunchRow, ListView,
 } from './views/types.js';
 import { renderDeployStatus, type DeployOverlayView } from './views/deploy.js';
 import type { RootOverlayView } from './views/root-card.js';
@@ -43,7 +50,7 @@ import {
   rootCardExpired, rootNoKey,
   type RootCommand,
 } from './model/root.js';
-import { frameAffectsView } from './wire.js';
+import { frameAffectsView, type Frame } from './wire.js';
 import { coalesceRerender } from './render-schedule.js';
 import { isLive } from './state.js';
 import { initialState, apply, type AppEvent } from './model/app-model.js';
@@ -55,14 +62,16 @@ import {
   PathMessageCache, nextCandidates, nextFileBatch, pathRequestAllowed, performPathEffect,
 } from './model/path-links.js';
 import {
-  closeBrowser, clearBrowseError, openFiles, closeFiles, listDir, openPath, openPathLink, readerIdle,
+  closeBrowser, clearBrowseError, openFiles, closeFiles, listDir, openPath, readerIdle,
   openCompact, closeCompact, openModelPicker, closeModelPicker,
-  openPreview, closePreview,
-  openApp, reopenApp, closeApp, closeReader, NOT_EDITED, type EditedReport,
+  reopenApp, pageZoomAllowed, NOT_EDITED, chatOnScreen, arrivedAtChat, type EditedReport,
 } from './model/navigation.js';
-import { expandGap } from './model/trace.js';
+import { applyViewport } from './viewport.js';
 import { send as sendChat, recordSent, notSent, draftChanged } from './model/chat.js';
-import { requestStop, requestResume } from './model/lifecycle.js';
+import { requestStop, requestResume, expireStop } from './model/lifecycle.js';
+import { expireModelSwitch } from './model/harness-model.js';
+import { INSTALLED_VISIBLE_MS } from './model/deploy.js';
+import { stopBannerClass } from './views/session-status.js';
 import { send as sendApproval } from './model/approvals.js';
 import { toggleEdit } from './model/removal.js';
 import {
@@ -77,7 +86,7 @@ import { predictLaunchName, registeredNames } from './model/default-name.js';
 import type { BulkRemovalScope } from './model/bulk-removal.js';
 import { setNotify, pushResult } from './model/alerts.js';
 import {
-  approving, approved, pinFailed,
+  approving, approved, pinFailed, deployDeclining, deployDeclineFailed,
   installedExpired, deployCardExpired, installedDrawn, visibleResult, deployKeyRestored, deployKeyDone,
   initialCommitWatch, commitConnected, commitSaw, moveToCandidate, type CommitStep, type CandidateEnv,
 } from './model/deploy.js';
@@ -114,11 +123,11 @@ export function wsTransport(url: string): Transport {
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   const bin: ((b: Uint8Array) => void)[] = [];
-  const closeCbs: (() => void)[] = [];
+  const closeCbs: ((code?: number) => void)[] = [];
   ws.addEventListener('message', (ev) => {
     if (ev.data instanceof ArrayBuffer) for (const cb of bin) cb(new Uint8Array(ev.data));
   });
-  ws.addEventListener('close', () => { for (const cb of closeCbs) cb(); });
+  ws.addEventListener('close', (event) => { for (const cb of closeCbs) cb(event.code); });
   const ready = new Promise<void>((r) => ws.addEventListener('open', () => r()));
   return {
     send: (d) => { void ready.then(() => ws.send(d)); },
@@ -225,7 +234,7 @@ async function main(): Promise<void> {
   reloadWhenTheWorkerChanges();
   const root = document.getElementById('app')!;
   try { assertCrypto(); } catch (e) {
-    if (e instanceof CryptoUnsupportedError) { root.textContent = `This browser can't run the secure client: ${e.message}`; return; }
+    if (e instanceof CryptoUnsupportedError) { root.textContent = 'This browser can’t run Tunel. Open it from the Home Screen in Safari.'; return; }
     throw e;
   }
   const keys = await loadOrCreateDeviceKeys();
@@ -302,6 +311,8 @@ let displayPrefsAtStart: Promise<DisplayPrefs> | null = readDisplayPrefs().then(
 // without access to that connection.
 export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPairedState>>>, keys: Awaited<ReturnType<typeof loadOrCreateDeviceKeys>>, cache: TraceCache, root: HTMLElement, opts: {
   installedVisibleMs?: number;
+  /** Lifetime of a green Stop line from its first visible draw. */
+  stopVisibleMs?: number;
   /** Loads the editor bundle, once, when a file is first opened. */
   loadEditor?: () => Promise<EditorModule>;
   /** Reloads the page for a new build. */
@@ -322,7 +333,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     root: { ...initialState.root, done: loadRootDone() },
   };
   const currentRows = () => rowsUnion(appState.activity.models, appState.finished);
-  /** Persist completed root-result ids only when the transition changes them. */
   const settleRoot = (next: AppState['root']): void => {
     const before = appState.root.done;
     appState = { ...appState, root: next };
@@ -342,7 +352,68 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   // identifier rather than ship a constant build name.
   const buildId: string = __BUILD_ID__;
   const settingsBuildLabel = versionLabel(__APP_VERSION__, __APP_RELEASED__, buildId);
-  const conn = new Conn({ keys, cache, connect: () => wsTransport(state.wsUrl) });
+  const conn: Conn = new Conn({
+    keys, cache, connect: () => wsTransport(state.wsUrl),
+    diagnosticsLink: (link) => { if (recorder.on) recorder.record(DIAG.link({ t: 0, ...link })); },
+  });
+  let diagnosticsActivity: ReturnType<typeof attachActivity> | undefined;
+  let diagnosticsInteractions: ReturnType<typeof attachInteractions> | undefined;
+  let diagnosticsRouteKey = '';
+  const shownRouteKey = () => {
+    const n = appState.navigation;
+    return JSON.stringify([n.settings, n.browsing !== null, n.openModel, n.conversationPane,
+      n.found?.foundId, n.editor?.path, n.files?.file?.path, n.preview?.token, n.app?.screen]);
+  };
+  const recorder = new Recorder({
+    now: Date.now, clock: () => performance.now(), send: (piece) => conn.sendDiagnostics(piece),
+    load: loadDiagnostics, save: saveDiagnostics,
+    later: (ms, action) => {
+      const timer = setTimeout(action, ms);
+      return () => clearTimeout(timer);
+    },
+    randomHex32: () => hex(crypto.getRandomValues(new Uint8Array(16))),
+    attach: (recording) => {
+      const size = (n: number) => Math.min(16_384, Math.max(0, Math.round(n)));
+      diagnosticsActivity = attachActivity(document, window, (event) => recording.record(event), {
+        build: buildId, display: isStandalone() ? 'home-screen' : 'browser',
+        ...browserVersion(navigator.userAgent),
+        screen_w: size(window.screen.width), screen_h: size(window.screen.height),
+        viewport_w: size(window.innerWidth), viewport_h: size(window.innerHeight),
+        dpr_pct: Math.min(800, Math.max(50, Math.round(window.devicePixelRatio * 100))),
+        format_messages: displayPrefs.formatMessages, thinking_animation: displayPrefs.thinkingAnimation,
+      }, (node) => {
+        if (!root.contains(node)) return undefined;
+        if (node.hasAttribute('data-found-tail')) {
+          const id = node.closest('[data-found]')?.getAttribute('data-found');
+          return id ? { pane: 'found', at: id } : undefined;
+        }
+        if (node.hasAttribute('data-reader-scroll')) {
+          const path = node.closest('[data-reader]')?.getAttribute('data-reader');
+          return path ? { pane: 'file', at: path } : undefined;
+        }
+        const shell = node.closest('[data-session]');
+        const modelId = shell?.getAttribute('data-session');
+        if (!modelId || node.hidden) return undefined;
+        const child = node.hasAttribute('data-spawned-pane') || shell?.hasAttribute('data-native-generation')
+          || currentRows().some((row) => row.id === modelId && row.parent_id !== undefined);
+        return { pane: child ? 'subagent' : 'resident', at: conversationChannel(modelId) };
+      });
+      const uninstallHistoryDiagnostics = installHistoryDiagnostics(
+        document, (event) => recording.record(event), diagnosticsActivity.paneNumber, () => performance.now(),
+      );
+      diagnosticsRouteKey = shownRouteKey();
+      diagnosticsInteractions = attachInteractions(root, window, (event) => recording.record(event), DOCUMENT_NUDGES, WINDOW_NUDGES);
+      return () => {
+        uninstallHistoryDiagnostics();
+        diagnosticsActivity?.close();
+        diagnosticsInteractions?.close();
+        diagnosticsActivity = undefined;
+        diagnosticsInteractions = undefined;
+        diagnosticsRouteKey = '';
+      };
+    },
+  });
+
   // Keep rendered-message path results outside the model. The view cannot
   // dispatch while rendering, so it and path effects update this cache.
   // Request identity remains in `appState.pathLinks`.
@@ -410,7 +481,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     pendingRestore = null;
     handle.restore(r.text);
   };
-  // Markdown link candidates, read once per loaded text.
   let candidatesFor: { text: string; candidates: string[] } | null = null;
   const markdownCandidates = (ed: EditorDoc): string[] => {
     if (!ed.complete || !isMarkdown(ed.path)) return [];
@@ -463,14 +533,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     const row = currentRows().find((m) => m.id === modelId);
     return row ? residentDisplayName(row) : modelId;
   };
-  const editorBack = (ed: EditorDoc): string => {
-    switch (ed.from.kind) {
-      case 'listing': return 'Files';
-      case 'chat': return 'Chat';
-      case 'file': return ed.from.path.slice(ed.from.path.lastIndexOf('/') + 1);
-      case 'app': return 'Back';
-    }
-  };
+  const editorBack = (ed: EditorDoc): string => originLabel(ed.from.kind === 'app'
+    ? appState.navigation.app?.from ?? { kind: 'listing', folder: '' } : ed.from);
   const editorView = (ed: EditorDoc): EditorScreenView => ({
     modelId: ed.modelId, path: ed.path, resident: residentName(ed.modelId), back: editorBack(ed),
     doc: ed, rendered: appState.navigation.rendered, switchable: switchable(ed),
@@ -512,13 +576,15 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   // `Effect` branch fail compilation. A void-returning switch without that
   // check can silently omit a new union member.
   // Overloads expose synchronous nonces for chat, launch and app open,
-  // including null when chat cannot send. Other effects return void.
+  // including null when chat cannot send. `send-resume` returns its nonce, or
+  // null when nothing left the phone. Other effects return void.
   // Narrow the effect kind before using a nonce. Push subscription has a
   // separate `Promise<boolean>` overload. Its caller awaits the result and
   // applies `pushResult`, rather than allowing subscription code to mutate
   // model state inside its promise.
   function perform(effect: Extract<Effect, { kind: 'subscribe-push' }>): Promise<boolean>;
   function perform(effect: Extract<Effect, { kind: 'send-chat' }>): string | null;
+  function perform(effect: Extract<Effect, { kind: 'send-resume' }>): string | null;
   function perform(effect: Extract<Effect, { kind: 'send-launch' }>): string;
   function perform(effect: Extract<Effect, { kind: 'send-open-app' }>): string;
   function perform(effect: Effect): void;
@@ -533,6 +599,13 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         // developer tools.
         console.error(effect.message);
         break;
+      case 'refetch-unjoined': {
+        // Ask once for each record this phone could not join. The answer
+        // arrives as history and replaces the note (see `repairUnjoined`).
+        const channel = conversationChannel(effect.modelId);
+        for (const f of cache.frames(channel)) if (isUnjoinedBody(f.body)) conn.refetchRecord(channel, f.seq);
+        break;
+      }
       case 'send-browse':
         conn.sendBrowse(effect.path);
         break;
@@ -598,12 +671,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       case 'forget-explorer-location':
         void forgetExplorerLocation(effect.modelId);
         break;
-      case 'reserve-cache':
-        cache.reserve(effect.channel, effect.count);
-        break;
-      case 'expand-gap':
-        conn.expandGap(effect.channel, effect.limit);
-        break;
       case 'send-chat':
         return conn.sendChat(effect.modelId, effect.text, effect.nativeGeneration);
       case 'send-launch':
@@ -615,8 +682,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         conn.sendStop(effect.modelId);
         break;
       case 'send-resume':
-        conn.sendResume(effect.modelId, effect.prompt);
-        break;
+        return conn.sendResume(effect.modelId, effect.prompt);
       case 'send-approval':
         // Ignore the return nonce. Approval progress and completion use the
         // synchronous `approval` connection event, as consumed by model/approvals.ts.
@@ -657,7 +723,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
           rerender();
         }, opts.installedVisibleMs ?? effect.after_ms));
         break;
-      // Interpret the root card's `expires_at` against the wall clock.
       case 'expire-root-card':
         installedTimers.add(setTimeout(() => {
           const t = rootCardExpired(appState.root, effect.request_id);
@@ -703,7 +768,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         drawIfChanged({ kind: 'enroll-sent', attempt: effect.attempt, nonce });
         break;
       }
-      // Remove each enrolment deadline from the timer set when it fires.
       // The model applies it only to the current waiting attempt.
       case 'expire-enroll': {
         const timer = setTimeout(() => {
@@ -713,7 +777,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         installedTimers.add(timer);
         break;
       }
-      // Mark Settings requests for retry only when send returns false or null.
       // The status handler retries those unsent requests on the next live link.
       case 'send-list-devices':
         dispatch({ kind: 'devices-ask-sent', sent: conn.sendListDevices() !== false });
@@ -727,7 +790,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
           rerender();
         }, opts.installedVisibleMs ?? effect.after_ms));
         break;
-      // Apply path outcomes to the rendered-message cache outside model state.
       case 'apply-path-results':
       case 'release-path-messages':
         performPathEffect(pathMessages, effect);
@@ -740,9 +802,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       case 'found-silence':
         found?.silence();
         break;
-      case 'found-history-wanted':
-        found?.historyNow();
-        break;
       default: {
         const _exhaustive: never = effect;
         throw new Error(`unhandled effect: ${JSON.stringify(_exhaustive)}`);
@@ -753,6 +812,40 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   /** Delays greater than this `setTimeout` bound fire immediately. */
   const MAX_TIMER_MS = 2 ** 31 - 1;
   const installedTimers = new Set<ReturnType<typeof setTimeout>>();
+  // Nonces whose line lifetime has started. Each line is timed once from its
+  // first visible draw; a later redraw leaves the running timer alone.
+  const lineTimers = new Set<string>();
+  const startLineTimer = (nonce: string, expire: () => void): void => {
+    if (lineTimers.has(nonce)) return;
+    lineTimers.add(nonce);
+    const timer = setTimeout(() => {
+      installedTimers.delete(timer);
+      expire();
+      rerender();
+    }, opts.stopVisibleMs ?? INSTALLED_VISIBLE_MS);
+    installedTimers.add(timer);
+  };
+  // A green Stop line or a busy model-switch line whose lifetime has not started.
+  const hasUntimedLine = (): boolean =>
+    [...appState.lifecycle.stops.values()].some((s) => s.nonce !== undefined && !lineTimers.has(s.nonce)
+      && stopBannerClass(s) === 'is-ok')
+    || [...appState.lifecycle.harnessModelSwitches.values()].some((w) => w.nonce !== undefined
+      && !lineTimers.has(w.nonce) && w.result === 'busy');
+  const startDrawnLineTimers = (session: Pick<Parameters<typeof renderSession>[2], 'stop' | 'harnessModelSwitch'>): void => {
+    if (document.visibilityState === 'hidden') return;
+    const drawnStop = session.stop;
+    if (drawnStop?.nonce !== undefined && stopBannerClass(drawnStop) === 'is-ok'
+      && root.querySelector('[data-stop-result]')) {
+      const nonce = drawnStop.nonce;
+      startLineTimer(nonce, () => { appState = { ...appState, lifecycle: expireStop(appState.lifecycle, nonce) }; });
+    }
+    const drawnSwitch = session.harnessModelSwitch;
+    if (drawnSwitch?.nonce !== undefined && drawnSwitch.result === 'busy'
+      && root.querySelector('[data-model-switch-result="busy"]')) {
+      const nonce = drawnSwitch.nonce;
+      startLineTimer(nonce, () => { appState = { ...appState, lifecycle: expireModelSwitch(appState.lifecycle, nonce) }; });
+    }
+  };
   // Unawaited startup reads check this flag so results arriving after
   // `stop()` do not redraw a stopped app.
   let stopped = false;
@@ -761,6 +854,21 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   const armLimitsTick = (ms: number) => {
     if (limitsTick) clearTimeout(limitsTick);
     limitsTick = setTimeout(() => { limitsTick = null; rerender(); }, ms);
+  };
+  // The session tail redraws every row, focused fields included, when its
+  // handlers object changes identity. A field that leaves the document takes
+  // the iOS keyboard with it. The session's handlers are rebuilt on each
+  // render (to add the last file, or to drop controls a native session does
+  // not offer), so reuse the previous object while every entry is the same.
+  let lastSessionHandlers: Handlers | null = null;
+  const stableSessionHandlers = (next: Handlers): Handlers => {
+    const prev = lastSessionHandlers;
+    if (prev !== null) {
+      const keys = Object.keys(next) as (keyof Handlers)[];
+      if (keys.length === Object.keys(prev).length && keys.every((k) => k in prev && prev[k] === next[k])) return prev;
+    }
+    lastSessionHandlers = next;
+    return next;
   };
 
   // Keep found-conversation pages and refresh timers beside the connection.
@@ -792,10 +900,14 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     }
   };
 
+  // The conversation the last draw put on screen, if any.
+  let drawnChat: string | null = null;
+  let residentHistory: { modelId: string; window: ResidentHistoryWindow } | null = null;
   const rerender = () => {
     if (limitsTick) { clearTimeout(limitsTick); limitsTick = null; }
     syncFound();
     const { activity, link, navigation, trace, chat, lifecycle, approvals, removal, alerts, errors, refusals, deploy, root: rootState, devices, bulkRemoval, limits } = appState;
+    applyViewport(document, pageZoomAllowed(navigation));
     const rows = currentRows();
     const { openModel, browsing, files, preview } = navigation;
     // Cancel dictation before navigation hides or replaces its composer.
@@ -804,6 +916,16 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     const composerModel = openModel !== null && !files && !preview && !navigation.app && !navigation.found
       && !navigation.editor
       && navigation.conversationPane !== 'spawned' ? openModel : null;
+    if (residentHistory && residentHistory.modelId !== composerModel) {
+      residentHistory.window.close();
+      residentHistory = null;
+    }
+    if (composerModel !== null && residentHistory === null) {
+      residentHistory = {
+        modelId: composerModel,
+        window: new ResidentHistoryWindow(conn, conversationChannel(composerModel), composerModel, () => rerender()),
+      };
+    }
     // The editor's microphone belongs to the editor on screen. Another file,
     // or the rendered view, has none.
     const shownEditor = navigation.editor;
@@ -832,9 +954,10 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
           verifying: deploy.verifying,
           pinError: deploy.pinError,
           checking: deploy.checking === deploy.card.request_id,
+          declining: deploy.declining === deploy.card.request_id,
+          approved: deploy.approvedRequest === deploy.card.request_id,
         }
       : undefined;
-    // Name a root command's requesting session while its row is available.
     const rootName = rootState.card?.model_id !== undefined
       ? rows.find((m) => m.id === rootState.card!.model_id)?.name : undefined;
     const rootView: RootOverlayView | undefined = rootState.card || rootState.result
@@ -851,8 +974,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         }
       : undefined;
     const now = Date.now();
-    // App and preview routes take priority over their source screen. Keep
-    // the source route loaded so Back returns without requesting it again.
+    const conversationLink = { state: link.connState, recording: recorder.on };
+    // Draw the file's selected view over its retained origin. The one Back
+    // route returns there without requesting the source screen again.
     const ed = navigation.editor;
     const appSource = ed !== undefined && navigation.app !== undefined && ed.from.kind === 'app';
     const editorScreen = ed !== undefined && !navigation.app && ed.from.kind !== 'app';
@@ -872,9 +996,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     else if (files) {
       // Back from a file the editor would not take says where it goes.
       const ret = files.file ? files.readerReturn?.from : undefined;
-      const readerBack = ret === undefined ? undefined
-        : ret.kind === 'chat' ? 'Chat' : ret.kind === 'file' ? ret.path.slice(ret.path.lastIndexOf('/') + 1)
-          : ret.kind === 'app' ? 'Back' : 'Files';
+      const readerBack = ret === undefined ? undefined : originLabel(ret);
       renderFiles(root, readerBack !== undefined ? { ...files, readerBack } : files, handlers);
     }
     // Keep the owner's Spawned pane open for Back. If the found process
@@ -884,9 +1006,10 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       const row = rows.find((m) => m.id === navigation.found!.foundId);
       if (!row) found.rowGone();
       else found.rowBack();
+      found.setDisplay(displayPrefs);
       renderFoundConversation(root, {
-        ...found.state, display: displayPrefs, ...(row ? { row } : {}),
-      }, handlers);
+        ...found.state, display: displayPrefs, link: conversationLink, ...(row ? { row } : {}),
+      }, handlers, found);
     }
     // Settings opens only from the list and other openers clear it. Give
     // conversation routes priority while retaining Settings above the list.
@@ -901,7 +1024,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
           error: deploy.enrollError, fingerprint: deploy.fingerprint, stage: deploy.keyStage,
         },
         devices,
-        display: displayPrefs,
+        display: displayPrefs, diagnostics: recorder.on,
         ...(limits.view ? { limits: limits.view } : {}),
         now,
       }, handlers);
@@ -950,12 +1073,16 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         onOpenFiles: nativePolicy.fileRoot ? handlers.onOpenFiles : undefined,
       } : handlers;
       const lastFile = navigation.lastFile[openModel];
-      renderSession(root, openModel, { ...session, pathMessages },
-        lastFile !== undefined ? { ...sessionHandlers, lastFile } : sessionHandlers);
+      renderSession(root, openModel, { ...session, pathMessages, link: conversationLink },
+        stableSessionHandlers(lastFile !== undefined ? { ...sessionHandlers, lastFile } : sessionHandlers),
+        residentHistory?.window ?? null);
+      // A green Stop line and a grey busy line are each timed from their first
+      // draw on a visible page.
+      startDrawnLineTimers(session);
       resolveNextPaths(openModel);
     } else {
       renderWorkspaces(root, groupWorkspaces(rows), handlers, {
-        connState: link.connState, notice: activity.notice, warnings: activity.warnings, list: homeList, deploy: deployView, root: rootView, now,
+        connState: link.connState, recording: recorder.on && recorder.sending, notice: activity.notice, warnings: activity.warnings, list: homeList, deploy: deployView, root: rootView, now,
         bulkRemoval, allModels: rows, canCommitBulk: link.connState === 'live',
       });
       drawDeployStatus(root, deploy.card ? null : visibleResult(deploy));
@@ -967,7 +1094,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         appState = { ...appState, deploy: t.state };
         for (const eff of t.effects) perform(eff);
       }
-      // Start root-result expiry only after it is rendered on a visible page.
       if (appState.root.timed !== null && !appState.root.timed.started && document.visibilityState !== 'hidden'
         && root.querySelector('[data-root-result]')) {
         const t = rootResultDrawn(appState.root);
@@ -979,10 +1105,37 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     // without disposing it.
     releaseDetachedPdfFrames();
     syncEditor();
+    // Every message still on screen has now been drawn, so an open
+    // disclosure whose message has gone is forgotten here. Every view
+    // draws under `root`, which is also what a test shell renders into.
+    pruneUnfolded(root);
+    // A conversation on screen now that was not at the last draw has just
+    // been returned to, whichever route led here.
+    const arrived = arrivedAtChat(drawnChat, navigation);
+    drawnChat = chatOnScreen(navigation);
+    for (const eff of arrived) perform(eff);
+    diagnosticsActivity?.drawn();
+    if (diagnosticsInteractions) {
+      const key = shownRouteKey();
+      diagnosticsInteractions.drawn(key !== diagnosticsRouteKey);
+      diagnosticsInteractions.cards();
+      diagnosticsRouteKey = key;
+    }
   };
   // Coalesce frame bursts while keeping interaction, status and action
   // outcome renders synchronous.
   const scheduleRerender = coalesceRerender(rerender);
+  // Appending skips a record the cache already holds, so a record fetched
+  // again for a note the phone could not join replaces that note here. An
+  // answer that is itself still unjoined leaves the note for the next return.
+  const repairUnjoined = (frames: readonly Frame[]): void => {
+    const repairs = frames.filter((f) => !isUnjoinedBody(f.body)
+      && isUnjoinedBody(cache.rangeFromCache(f.channel, f.seq, f.seq)[0]?.body));
+    if (repairs.length === 0) return;
+    void Promise.all(repairs.map((f) => cache.replace(f.channel, f.seq, f))).then(() => {
+      if (!stopped) scheduleRerender();
+    });
+  };
   // Route cross-slice handlers and connection events through `apply` so
   // their shared rules remain in one place. Reader requests also use this
   // path. Single-slice handlers call their model module directly.
@@ -1005,8 +1158,11 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     if (changed) rerender();
     for (const eff of effects) perform(eff);
   };
+  // The shell supplies a fresh screen id for every open; reopens retain it.
+  const newScreenId = (): string => hex(crypto.getRandomValues(new Uint8Array(16)));
+
   const handlers = {
-    // Opening a session clears the previous route's gap and list-visit
+    // Opening a session clears the previous route's list-visit
     // removal feedback across model slices.
     onOpenModel: (id: string) => {
       // From a file on screen, opening a session is a leave, so it saves.
@@ -1036,12 +1192,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       dispatch({ kind: 'ui-open-found', ownerId, foundId });
       rerender();
     },
-    onFoundEarlier: (foundId: string) => { if (found?.foundId === foundId) found.earlier(); },
-    onFoundLatest: (foundId: string) => { if (found?.foundId === foundId) found.latest(); },
-    // Clear the departed trace route's gap through `apply`, since Back
-    // updates both navigation and trace state.
-    onBack: () => { dispatch({ kind: 'ui-back' }); rerender(); },
+    onBack: () => { dispatch({ kind: 'ui-back' }); rerender(); noteDiagnosticAction(document); },
     onSend: (modelId: string, text: string, nativeGeneration?: number) => {
+      if (residentHistory?.modelId === modelId) residentHistory.window.jumpToNewest();
       const t = sendChat(appState.chat, modelId, text, nativeGeneration);
       appState = { ...appState, chat: t.state };
       // Record the synchronous send nonce before an acknowledgement can
@@ -1082,7 +1235,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     onAskParentRelay: (ownerId: string, childId: string) => {
       const child = currentRows().find((m) => m.id === childId);
       if (!child) return;
-      // Preserve any existing parent draft after the relay prefix.
       const typed = appState.chat.drafts.get(ownerId);
       const draft = typed ? `${relayDraft(child)}${typed}` : relayDraft(child);
       appState = { ...appState, chat: draftChanged(appState.chat, ownerId, draft) };
@@ -1097,6 +1249,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       const t = requestStop(appState.lifecycle, modelId);
       appState = { ...appState, lifecycle: t.state };
       for (const eff of t.effects) perform(eff);
+      if (t.effects.length > 0) noteDiagnosticAction(document);
     },
     onCancelNative: (modelId: string, nativeGeneration: number) => {
       const rows = currentRows();
@@ -1113,15 +1266,14 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     onResume: (modelId: string, prompt?: string) => {
       const t = requestResume(appState.lifecycle, modelId, prompt);
       appState = { ...appState, lifecycle: t.state };
-      for (const eff of t.effects) perform(eff);
-    },
-    // The connection paginates gaps and reports the remaining range. The
-    // model's `expandGap` orders cache reservation before fetching. Reserving
-    // after replies arrive would allow fetched history to be evicted.
-    onExpandGap: (channel: string, limit?: number) => {
-      const t = expandGap(appState.trace, channel, limit);
-      appState = { ...appState, trace: t.state };
-      for (const eff of t.effects) perform(eff);
+      // True only when the request left the phone, so the composer keeps
+      // its words after a send with no link.
+      let sent = true;
+      for (const eff of t.effects) {
+        if (eff.kind === 'send-resume') { if (perform(eff) === null) sent = false; }
+        else perform(eff);
+      }
+      return sent;
     },
     // Leaving removal mode also clears its confirmation and outcome.
     onToggleEdit: () => {
@@ -1242,13 +1394,16 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       const t = sendApproval(appState.approvals, modelId, requestId, decision, targetKind);
       appState = { ...appState, approvals: t.state };
       for (const eff of t.effects) perform(eff);
+      if (t.effects.length > 0 && decision.decision !== 'decline') {
+        noteDiagnosticAction(document);
+        diagnosticsInteractions?.answered(requestId);
+      }
     },
     // Opening the browser clears the launch notice and removal feedback
     // for the previous list visit.
-    onOpenBrowser: () => { dispatch({ kind: 'ui-open-browser' }); rerender(); },
+    onOpenBrowser: () => { dispatch({ kind: 'ui-open-browser' }); rerender(); noteDiagnosticAction(document); },
     onBrowse: (path: string) => { perform({ kind: 'send-browse', path }); },
     onLaunch: (path: string, create: boolean, harness: Harness, name: string, coordinator: boolean, on?: LaunchOn) => {
-      // Clear the previous attempt's error before sending the new launch.
       appState = { ...appState, navigation: clearBrowseError(appState.navigation).state };
       // Record the nonce in the send's turn before an acknowledgement can
       // arrive. The send's first synchronous pending event has no matching
@@ -1302,6 +1457,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       dispatch({ kind: 'revoke-sent', deviceId, nonce });
       rerender();
     },
+    onSetDiagnostics: (on: boolean) => { void recorder.setOn(on); },
     onSetDisplayPref: (key: keyof DisplayPrefs, on: boolean) => {
       displayPrefsChosen = true;
       displayPrefs = { ...displayPrefs, [key]: on };
@@ -1364,28 +1520,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       };
       void loadExplorerLocation(modelId).then(open, () => open(null));
     },
-    // Open page and app-manifest links through the same route as listing
-    // rows, showing the app first with the App switch on. Other links open
-    // the resident's explorer at that path. The control plane checks
-    // existence and path confinement.
-    onOpenPathLink: (modelId: string, path: string) => {
-      const name = path.slice(path.lastIndexOf('/') + 1);
-      if (opensAsApp(name)) {
-        handlers.onOpenApp(modelId, path);
-        return;
-      }
-      // A text file opens in the editor, and Back returns to the chat. A
-      // PDF still goes through the explorer.
-      if (!name.toLowerCase().endsWith('.pdf')) {
-        dispatch({ kind: 'ui-open-file', modelId, path, from: { kind: 'chat' }, rendered: hasRenderedView(path) });
-        rerender();
-        return;
-      }
-      const t = openPathLink(appState.navigation, modelId, path);
-      appState = { ...appState, navigation: t.state };
-      for (const eff of t.effects) perform(eff);
-      rerender();
-    },
     // Listing, opening and reading differ by offset semantics, described
     // by `send-read` in model/types.ts. They update only navigation. The
     // control plane determines the returned content.
@@ -1395,34 +1529,13 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       for (const eff of t.effects) perform(eff);
       rerender();
     },
-    // A listing row opens the file in the editor, on its rendered view
-    // when it has one. Back returns to this folder.
-    onOpenFile: (modelId: string, path: string) => {
-      const folder = appState.navigation.files?.path ?? '';
-      dispatch({ kind: 'ui-open-file', modelId, path, from: { kind: 'listing', folder }, rendered: hasRenderedView(path) });
+    onOpenFile: (modelId: string, path: string, from: Origin, size?: number) => {
+      dispatch({ kind: 'ui-open-file', modelId, path, from, screen: newScreenId(),
+        ...(size !== undefined ? { size } : {}), edited: editorReport() });
       rerender();
     },
-    onReaderBack: () => {
-      const t = closeReader(appState.navigation);
-      appState = { ...appState, navigation: t.state };
-      for (const eff of t.effects) perform(eff);
-      rerender();
-    },
-    // The forward bracket reopens the resident's last file. A page opens as
-    // its app, as a tap on it does.
-    onOpenLastFile: (modelId: string) => {
-      const path = appState.navigation.lastFile[modelId];
-      if (path === undefined) return;
-      if (opensAsApp(path.slice(path.lastIndexOf('/') + 1))) {
-        handlers.onOpenApp(modelId, path);
-        return;
-      }
-      dispatch({ kind: 'ui-forward', modelId, rendered: hasRenderedView(path) });
-      rerender();
-    },
-    // Every way out of a shown editor carries the editor's report.
-    onEditorBack: () => {
-      dispatch({ kind: 'ui-back', edited: editorReport() });
+    onFileBack: () => {
+      dispatch({ kind: 'ui-file-back', edited: editorReport() });
       rerender();
     },
     onEditorSwitch: (on: boolean) => {
@@ -1435,19 +1548,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       if (appState !== before) rerender();
     },
     onEditorPath: (path: string) => {
-      dispatch({ kind: 'ui-leave-editor', to: { kind: 'path', path }, edited: editorReport() });
-      rerender();
-    },
-    // A link in the rendered view. A page or an app opens as its app, over
-    // this file, and Back from the app returns here.
-    onEditorLink: (path: string) => {
-      const ed = appState.navigation.editor;
-      if (!ed) return;
-      if (opensAsApp(path.slice(path.lastIndexOf('/') + 1))) {
-        handlers.onOpenApp(ed.modelId, path);
-        return;
-      }
-      dispatch({ kind: 'ui-leave-editor', to: { kind: 'file', path, rendered: hasRenderedView(path) }, edited: editorReport() });
+      dispatch({ kind: 'ui-leave-editor', to: { kind: 'path', path, screen: newScreenId() }, edited: editorReport() });
       rerender();
     },
     onEditorRetry: () => {
@@ -1490,7 +1591,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       rerender();
     },
     onOpenPath: (modelId: string, path: string) => {
-      const t = openPath(appState.navigation, modelId, path);
+      const t = openPath(appState.navigation, modelId, path, newScreenId());
       appState = { ...appState, navigation: t.state };
       for (const eff of t.effects) perform(eff);
       rerender();
@@ -1499,46 +1600,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       appState = { ...appState, navigation: closeFiles(appState.navigation).state };
       rerender();
     },
-    // Carry the tapped row's size so the preview can display it before a
-    // reply. Reject files above the server's ceiling locally: the wire
-    // refusal has no size-specific explanation for the operator. A size
-    // rejection logged without a reply would reach `previewAnswerTimeoutMs`
-    // before displaying the generic unanswered message instead of the size.
-    onPreview: (modelId: string, path: string, total: number) => {
-      const t = openPreview(appState.navigation, modelId, path, total);
-      appState = { ...appState, navigation: t.state };
-      for (const eff of t.effects) perform(eff);
-      rerender();
-    },
     // Called from the viewer's message, outside any handler that draws.
     onPdfFailed: (token: string) => drawIfChanged({ kind: 'ui-pdf-failed', token }),
-    onClosePreview: () => {
-      appState = { ...appState, navigation: closePreview(appState.navigation).state };
-      rerender();
-    },
-    // Generate the 128-bit screen id in the shell because the pure model
-    // cannot call `crypto`. Preserve it across automatic reopens and close.
-    onOpenApp: (modelId: string, path: string) => {
-      const screen = hex(crypto.getRandomValues(new Uint8Array(16)));
-      const t = openApp(appState.navigation, modelId, path, screen);
-      appState = { ...appState, navigation: t.state };
-      for (const eff of t.effects) perform(eff);
-      rerender();
-    },
-    // Back returns to the source screen and stops the app. With the app's
-    // file in the editor, Back is a leave: it saves first.
-    onCloseApp: () => {
-      const ed = appState.navigation.editor;
-      if (ed && ed.from.kind === 'app' && !appState.navigation.rendered) {
-        dispatch({ kind: 'ui-leave-editor', to: { kind: 'close-app' }, edited: editorReport() });
-        rerender();
-        return;
-      }
-      const t = closeApp(appState.navigation);
-      appState = { ...appState, navigation: t.state };
-      for (const eff of t.effects) perform(eff);
-      rerender();
-    },
     // PIN unwrapping is local asynchronous Argon2id work, not a pure
     // transition. Failed unwrapping sends no frame or `ConnEvent`. Mark
     // verifying before `sendDeployResponse` unwraps, signs and sends, then
@@ -1551,9 +1614,27 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         // to the original request so it cannot restore verifying or PIN-error
         // state on an unrelated card.
         if (appState.deploy.card?.request_id !== requestId) return;
+        if (nonce !== null) diagnosticsInteractions?.answered(requestId);
         appState = { ...appState, deploy: (nonce !== null ? approved : pinFailed)(appState.deploy) };
         rerender();
       });
+      noteDiagnosticAction(document);
+    },
+    // A decline is unsigned and carries no PIN. The card waits for the
+    // updater's `withdrawn`; a link that could not send it, like a refusal,
+    // resets the slider and leaves the card as it was.
+    onDeployDecline: (requestId: string) => {
+      if (appState.deploy.card?.request_id !== requestId) return;
+      const deploy = deployDeclining(appState.deploy);
+      if (deploy === appState.deploy) return;
+      appState = { ...appState, deploy };
+      rerender();
+      void conn.sendDeployDecline(requestId).then((sent) => {
+        if (sent || appState.deploy.declining !== requestId) return;
+        appState = { ...appState, deploy: deployDeclineFailed(appState.deploy) };
+        rerender();
+      });
+      noteDiagnosticAction(document);
     },
     // Root approval also brackets a slow local unwrap. A wrong PIN sends
     // nothing, so completion must be applied locally.
@@ -1563,6 +1644,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       rerender();
       void conn.answerRoot(command, 'approve', pin).then((sent) => {
         if (appState.root.card?.request_id !== requestId) return;
+        if (sent) diagnosticsInteractions?.answered(requestId);
         // Report a wrong PIN only for unwrap failure. A changed card reports
         // send failure, while a missing key uses the Settings no-key explanation.
         const next = 'nonce' in sent ? rootSent
@@ -1572,6 +1654,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         appState = { ...appState, root: next(appState.root) };
         rerender();
       });
+      noteDiagnosticAction(document);
     },
     onRootResultDismissed: (requestId: string) => {
       settleRoot(rootResultDismissed(appState.root, requestId));
@@ -1654,7 +1737,16 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     },
   };
 
+  const unsubscribeDiagnostics = recorder.subscribe(() => scheduleRerender());
   conn.on((e: ConnEvent) => {
+    if (e.kind === 'diagnostics-refused') {
+      recorder.refusedOnThisLink();
+      return;
+    }
+    if (e.kind === 'status') {
+      if (e.state === 'live') recorder.linkUp();
+      else recorder.linkDown();
+    }
     // Evaluate deploy confirmation before model transitions, based on this
     // connection's received frames without waiting for screen work.
     if (e.kind === 'status' && e.state === 'live') commitWatch = commitConnected(commitWatch);
@@ -1680,10 +1772,19 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       return;
     }
     // Keep the bounded trace cache outside pure model state. Append history
-    // here and return evicted frames to the connection so its gap count
-    // continues to include them.
-    if (e.kind === 'history') for (const f of e.frames) conn.noteEvicted(f.channel, cache.append(f));
-    const { state: next, effects } = apply(appState, e);
+    // here so the window can see replacements and new cache contents.
+    if (e.kind === 'history') {
+      for (const f of e.frames) cache.append(f);
+      repairUnjoined(e.frames);
+    }
+    let transition = apply(appState, e);
+    if ((e.kind === 'forget' || e.kind === 'forget-many') && e.state === 'acknowledged'
+      && appState.navigation.editor !== undefined && transition.state.navigation.editor === undefined) {
+      // Capture DOM-held text only when this result closes its editor. Apply
+      // again with the report before committing state or running effects.
+      transition = apply(appState, e, editorReport());
+    }
+    const { state: next, effects } = transition;
     // Suppress unchanged listing, reader and found-transcript replies so
     // late answers cannot redraw a closed route or an unrelated session.
     // Name these event families explicitly. Other events, such as an
@@ -1696,18 +1797,13 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     appState = next;
     for (const f of effects) perform(f);
     settleSaveWaiters();
-    // After applying resolved path results to the cache, request the next
-    // candidate batch for the resident.
     if (e.kind === 'resolve-paths') resolveNextPaths(e.modelId);
     // Coalesce content frames into a paint of the newest state. Do not
     // render heartbeat frames: timer-driven tail rebuilds can destroy input
-    // and dismiss the iOS keyboard. Coalesce eviction gap events too, since
-    // a full cache emits one for every live record. Other events render
-    // synchronously, subject to the unchanged-reply checks.
-    if (e.kind === 'frame' || (e.kind === 'gap' && e.evicted)) {
-      if (e.kind === 'gap' || frameAffectsView(e.frame)) scheduleRerender();
-    }
-    else if (!quiet || changed) rerender();
+    // and dismiss the iOS keyboard.
+    if (e.kind === 'frame') {
+      if (frameAffectsView(e.frame)) scheduleRerender();
+    } else if (!quiet || changed) rerender();
   });
 
   // On returning to a visible page, reopen the current app with its
@@ -1720,7 +1816,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   // takes a recording's unchecked words out before the recording stops.
   const onVisible = (): void => {
     if (document.visibilityState === 'hidden') { void saveInPlace(); return; }
-    if (document.visibilityState === 'visible' && appState.deploy.installedPending !== null) rerender();
+    recorder.resumed();
+    if (document.visibilityState === 'visible' && (appState.deploy.installedPending !== null
+      || hasUntimedLine())) rerender();
     if (document.visibilityState !== 'visible' || !appState.navigation.app) return;
     const down = appState.link.connState === 'connecting' || appState.link.connState === 'reconnecting'
       || appState.link.connState === 'unpaired';
@@ -1732,6 +1830,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   };
   document.addEventListener('visibilitychange', onVisible);
 
+  const onDiagnosticsPageShow = () => recorder.resumed();
+  window.addEventListener('pageshow', onDiagnosticsPageShow);
+  void recorder.boot();
   await conn.resume(state);
   conn.subscribe('control', 'live');
   // Subscribe to deploy state at startup, independently of the current
@@ -1786,10 +1887,15 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       for (const t of installedTimers) clearTimeout(t);
       if (limitsTick) { clearTimeout(limitsTick); limitsTick = null; }
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('pageshow', onDiagnosticsPageShow);
+      unsubscribeDiagnostics();
+      recorder.dispose();
       // Close the refresh timer so it cannot outlive this app.
       found?.close();
       found = null;
       dispatch({ kind: 'found-closed' });
+      residentHistory?.window.close();
+      residentHistory = null;
       dictation.dispose();
       clearEditor(root);
       conn.dispose();

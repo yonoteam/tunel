@@ -111,7 +111,6 @@ fn ignores_duplicate_and_lower_prestamped_seq() {
     older.seq = 5;
     assert_eq!(log.append(older).seq, 5);
 
-    // Neither redelivery was inserted, so the sequence did not go backward.
     assert_eq!(log.last_seq(), 41);
     match log.replay_from(0) {
         Replay::Truncated {
@@ -155,7 +154,6 @@ fn every_piece_of_a_split_record_is_held() {
 
 #[test]
 fn a_genuine_replay_of_a_whole_record_is_still_dropped() {
-    // The sequence check still drops a whole record delivered twice.
     let mut log = ChannelLog::new(64);
     let mut fr = f(7);
     fr.seq = 7;
@@ -275,7 +273,6 @@ fn a_redelivered_piece_whose_record_was_fully_evicted_is_not_re_admitted_out_of_
     part1.parts = Some(2);
     log.append(part1);
 
-    // Two more whole records push both pieces of seq 1 out of a 2-slot ring.
     let mut w2 = f(2);
     w2.seq = 2;
     log.append(w2);

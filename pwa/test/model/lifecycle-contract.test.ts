@@ -13,7 +13,7 @@ const independent = [
   ['starting', true, true, false, true, 'active', false, false, false, 'child is still active'],
   ['running', true, true, false, true, 'active', false, false, false, 'child is still active'],
   ['handing-off', true, true, false, false, 'active', false, false, false, 'child is still active'],
-  ['handed-off', false, false, true, false, 'inactive', true, false, false, 'child is held at a keyboard'],
+  ['handed-off', false, false, true, false, 'inactive', true, false, false, 'child is handed off'],
   ['stopped', false, false, true, false, 'inactive', true, true, true, undefined],
   ['reconfiguring', true, true, false, false, 'unknown', false, false, false, 'child is still active'],
   ['unreachable', true, true, false, false, 'unknown', false, false, false, 'child has an unknown status'],

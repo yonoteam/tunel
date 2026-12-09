@@ -2872,6 +2872,7 @@ fn an_outbox_full_of_unevictable_messages_still_stops_growing() {
                 device_id: None,
                 model_id: None,
                 kind: proto::push::NotifyKind::from_word(&format!("push-{n}")),
+                name: None,
             },
         );
     }
@@ -3033,6 +3034,7 @@ fn a_long_history_is_answered_in_pages_the_phone_can_walk() {
         let encoded = serde_json::to_string(&proto::wire::ServerMsg::History {
             channel: "trace/m1".into(),
             frames: frames.clone(),
+            rid: Some(u64::MAX),
         })
         .unwrap();
         assert!(
@@ -3140,7 +3142,7 @@ fn a_tail_request_is_answered_with_the_newest_records_and_the_span_it_leaves_out
 }
 
 /// The daemon does not report gaps for records never written: range requests would return empty forever and
-/// the phone could not clear the gap marker.
+/// the phone could not settle where its history starts.
 #[test]
 fn a_channel_shorter_than_the_tail_says_nothing_is_missing() {
     let tunnel = FakeTunnel::bind();
@@ -3177,7 +3179,7 @@ fn a_channel_shorter_than_the_tail_says_nothing_is_missing() {
 }
 
 /// Choose the newest records within the byte budget. Cutting an oldest-first tail page can
-/// omit the channel end without a gap marker, since the reply marks only the older omitted
+/// omit the channel end without saying so, since the reply marks only the older omitted
 /// range.
 #[test]
 fn a_tail_of_large_records_still_reaches_the_end_of_the_channel() {
@@ -3866,6 +3868,7 @@ fn a_row(model_id: &str) -> proto::payload::ModelRow {
         context_threshold_pct: None,
         harness_model: None,
         harness_models: None,
+        harness_model_entries: None,
         provider: None,
         stopping: false,
         stopping_note: None,

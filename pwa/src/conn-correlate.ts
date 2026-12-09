@@ -23,7 +23,6 @@ export interface PendingEntry<T> {
 export class PendingRequests<K, T> {
   private readonly pending = new Map<K, PendingEntry<T>>();
 
-  /** Duplicate keys leave the existing entry intact and cancel the rejected timer. */
   arm(key: K, value: T, timer: ReturnType<typeof setTimeout>): void {
     if (this.pending.has(key)) {
       clearTimeout(timer);

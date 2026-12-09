@@ -1,7 +1,7 @@
 // The file screen in WebKit at the Home Screen app's size (414×896): the
 // rendered Markdown under the App switch, the editor with the reader's own
 // text, the microphone alone and centred in a bar spaced like the chat's,
-// Undo in the switch's place, landscape giving the code the height, and a
+// Undo to the left of the App switch, landscape giving the editor height, and a
 // keyboard edit saved by Back. A pass here is confirmed in simulator (WebKit,
 // iPhone metrics). The iOS keyboard, focus zoom and touch feel are the
 // phone's to confirm.
@@ -19,7 +19,7 @@ const runIf = test.runIf(deviceCanRun(deviceReady(), process.env.TUNEL_REQUIRE_D
 
 const IDEAS = `# Weekly review tool
 
-Rough skeleton. Build on this, do not rewrite it.
+Rough skeleton. Build on this, do not rewrite it. The weekly review brings together the residents' work, the files they changed, and the notes I dictate at the end of the week.
 
 ## What it is for
 
@@ -52,7 +52,6 @@ runIf('editor-screen: a Markdown file, rendered, then edited from the keyboard a
     await screen.waitForText('ideas.md');
     await screen.tap('ideas.md');
 
-    // Rendered: the switch on at the bar's right end, no bottom bar.
     await screen.waitForSelector('[data-file-rendered] h3');
     const sw = await target(screen, '[data-editor-screen] .word-switch');
     const bar = await screen.box('[data-editor-screen] > .filesnav');
@@ -66,6 +65,11 @@ runIf('editor-screen: a Markdown file, rendered, then edited from the keyboard a
     // The editor: the reader's own text, the microphone alone and centred.
     await screen.page.locator('[data-editor-screen] .word-switch').tap();
     await screen.waitForSelector('[data-editor-host] .cm-content');
+    const paragraph = screen.page.locator('[data-editor-host] .cm-line').filter({ hasText: 'Rough skeleton.' });
+    expect(await paragraph.evaluate((line) => line.getBoundingClientRect().height))
+      .toBeGreaterThan(13 * 1.6);
+    const scroller = screen.page.locator('[data-editor-host] .cm-scroller');
+    expect(await scroller.evaluate((el) => el.scrollWidth)).toBe(await scroller.evaluate((el) => el.clientWidth));
     const font = await screen.page.evaluate(() => {
       const line = document.querySelector('[data-editor-host] .cm-line') as HTMLElement;
       const cs = getComputedStyle(line);
@@ -80,25 +84,23 @@ runIf('editor-screen: a Markdown file, rendered, then edited from the keyboard a
     expect(Math.round(mic.height)).toBe(52);
     expect(Math.round(editBar.height), 'padding 10px above and below a 52px control, and the top line').toBe(73);
     const viewport = screen.page.viewportSize()!;
-    // At the bottom of the screen, not merely on it.
     expect(Math.abs(editBar.y + editBar.height - viewport.height), 'the bottom bar sits on the bottom edge').toBeLessThan(1);
     expect(viewport).toEqual({ width: 414, height: 896 });
     expect(await screen.count('[data-edit-bar] button')).toBe(1);
     await screen.assertNoOverflow();
     await screen.shot('editor-clean', { fullPage: false });
 
-    // A real keyboard edit at the end of the first line.
     await screen.page.locator('[data-editor-host] .cm-line').first().click();
     await screen.page.keyboard.press('End');
     await screen.page.keyboard.type(', week 48');
     await screen.waitForSelector('[data-file-undo]');
-    expect(await screen.count('[data-editor-screen] .word-switch')).toBe(0);
     const undo = await target(screen, '[data-file-undo]');
-    expect(bar.x + bar.width - (undo.x + undo.width), 'Undo stands where the switch was').toBeLessThan(24);
+    const app = await target(screen, '[data-editor-screen] .word-switch');
+    expect(undo.x + undo.width).toBeLessThanOrEqual(app.x);
+    expect(app.x + app.width).toBeCloseTo(sw.x + sw.width);
     await screen.page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     await screen.shot('editor-changed', { fullPage: false });
 
-    // Landscape on a phone: no path field, and a slimmer bar.
     await screen.page.setViewportSize({ width: 896, height: 414 });
     await screen.waitFor(async () => !(await screen.page.locator('[data-editor-screen] > .pathfield').isVisible()),
       'the path field to go in landscape');
@@ -111,7 +113,6 @@ runIf('editor-screen: a Markdown file, rendered, then edited from the keyboard a
     await screen.shot('editor-landscape', { fullPage: false });
     await screen.page.setViewportSize({ width: 414, height: 896 });
 
-    // Back saves, and returns to the folder.
     await screen.page.locator('[data-file-back]').tap();
     await screen.waitForSelector('[data-files-shell] [data-entry="ideas.md"]');
     expect(readFileSync(file, 'utf8')).toBe(IDEAS.replace('# Weekly review tool', '# Weekly review tool, week 48'));
@@ -192,13 +193,13 @@ const WIDE = 'x'.repeat(200);
 runIf('editor-no-wrap: a 200-character line stays one row, and the code scrolls sideways inside the editor', async () => {
   await deviceStory('editor-no-wrap', async (stack, screen) => {
     await stack.startResident('weekly');
-    writeFileSync(path.join(stack.dir, 'work', 'weekly', 'wide.txt'), `short\n${WIDE}\nshort again\n`);
+    writeFileSync(path.join(stack.dir, 'work', 'weekly', 'wide.rs'), `short\n${WIDE}\nshort again\n`);
     await screen.open();
     await screen.tap('weekly');
     await screen.waitForSelector('[data-open-files]');
     await screen.page.locator('[data-open-files]').first().tap();
-    await screen.waitForText('wide.txt');
-    await screen.tap('wide.txt');
+    await screen.waitForText('wide.rs');
+    await screen.tap('wide.rs');
     await screen.waitForSelector('[data-editor-host] .cm-line:nth-child(3)');
     expect(screen.page.viewportSize()).toEqual({ width: 414, height: 896 });
     const m = await screen.page.evaluate(() => {
@@ -221,7 +222,6 @@ runIf('editor-no-wrap: a 200-character line stays one row, and the code scrolls 
     await screen.assertNoOverflow();
     await screen.shot('editor-no-wrap', { fullPage: false });
 
-    // Scrolling sideways moves the code, and the page stays where it is.
     const moved = await screen.page.evaluate(async () => {
       const scroller = document.querySelector('[data-editor-host] .cm-scroller') as HTMLElement;
       scroller.scrollLeft = 600;

@@ -35,7 +35,7 @@ vi.mock('../src/conn.js', () => ({
     sendForget(): string { return ''; }
     hasPendingForget(): boolean { return false; }
     sendNotify(modelId: string, on: boolean): void { mocks.notified.push({ modelId, on }); }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -180,7 +180,7 @@ test('the set the server sends is the set the list draws from', async () => {
   expect([...lastRender().list.notify].sort()).toEqual(['m1', 'm3']);
 });
 
-// Replace the complete opt-in set. Merging would make notification removal ineffective.
+// Merging would make notification removal ineffective.
 test('a later set replaces the earlier one rather than adding to it', async () => {
   const { cache } = await openApp();
   deliver(cache, notifyStateFrame(['m1', 'm3']));
@@ -247,8 +247,6 @@ test('a bell turned on establishes the subscription a first run could not', asyn
   expect(mocks.pushedToServer).toHaveLength(1);
 });
 
-// Once push is established, later bell taps change routing without requesting another
-// browser subscription.
 test('a bell turned on again leaves a subscription that already took alone', async () => {
   const push = pushEnv();
   const { h } = await openApp();
@@ -327,7 +325,7 @@ test('an activity map whose models is not a list of rows is ignored, and the lis
     deliver(cache, modelsFrame(updated, 3));
     expect(lastRender().models).toEqual(asRendered(updated));
     expect(lastRender().list.frameError).toBeFalsy();
-    expect(diagnostic.mock.calls).toEqual([["the session list could not be read: models must be an array"]]);
+    expect(diagnostic.mock.calls).toEqual([["the resident list could not be read: models must be an array"]]);
   } finally {
     diagnostic.mockRestore();
   }
@@ -353,7 +351,7 @@ test('a notify_state whose models is not a list of ids is ignored, and the bells
     deliver(cache, notifyStateFrame(['m1', 'm2']));
     expect([...lastRender().list.notify].sort()).toEqual(['m1', 'm2']);
     expect(lastRender().list.frameError).toBeFalsy();
-    expect(diagnostic.mock.calls).toEqual([["this device's alerts could not be read: models must be a list of session ids"]]);
+    expect(diagnostic.mock.calls).toEqual([["this device’s alerts could not be read: models must be a list of session ids"]]);
   } finally {
     diagnostic.mockRestore();
   }

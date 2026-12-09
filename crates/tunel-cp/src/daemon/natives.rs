@@ -29,7 +29,7 @@ pub(super) struct Natives {
     projection: Mutex<()>,
 }
 
-/// The held native projection gate. The only way to obtain one is
+/// The only way to obtain one is
 /// [`Natives::project`]. Binding changes, and the functions that change
 /// bindings while the caller owns this gate, take it as a parameter.
 pub(super) struct NativeProjectionGuard<'a> {
@@ -38,7 +38,7 @@ pub(super) struct NativeProjectionGuard<'a> {
     _held: MutexGuard<'a, ()>,
 }
 
-/// A guard over the locked native store. It exposes only the operations the
+/// It exposes only the operations the
 /// daemon performs on native identity.
 pub(super) struct NativesLocked<'a> {
     store: MutexGuard<'a, NativeStore>,

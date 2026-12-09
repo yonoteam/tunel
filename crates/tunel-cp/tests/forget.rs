@@ -268,7 +268,6 @@ fn forgetting_a_resident_that_is_still_starting_is_refused() {
     assert!(cp.record("m1").is_some());
 }
 
-/// Remove both trace and record when a handed-off session has no detected terminal holder.
 #[test]
 fn a_handed_off_session_with_no_terminal_is_removed() {
     let cp = cp_for_test();
@@ -602,7 +601,6 @@ fn spawn_codex(dir: &Path, verb: &str, args: &[&str]) -> Group {
     child
 }
 
-/// Create a real cwd for the process holder fixture.
 fn work_dir(cp: &tunel_cp::testing::TestCp, name: &str) -> PathBuf {
     let path = cp.dir.path().join(name);
     std::fs::create_dir_all(&path).unwrap();

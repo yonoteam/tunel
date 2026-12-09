@@ -7,6 +7,8 @@
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+// `assertTargets` cannot measure elements in this WebKit page.
+import { MIN_TARGET_PX as FINGER } from '../../src/views/parts.js';
 
 // A timeout can leave `deviceStory` suspended inside an await before its
 // `finally` runs. This hook stops the daemons and resident in that case.
@@ -16,10 +18,6 @@ afterEach(async () => {
 
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
-
-// Match the 44px minimum enforced by `assertTargets` in Chromium. That helper
-// cannot measure elements in this WebKit page.
-const FINGER = 44;
 
 
 // The folder button exists even without a gauge, so it signals that the header
@@ -64,7 +62,6 @@ runIf('the gauge is a real touch target and a long session id does not break the
       .toBe('none');
 
     // The gauge is a button so `assertTargets` can measure it in Chromium.
-    // Measure its target here in WebKit too.
     await assertFingerTarget(screen, `[data-context-gauge="${modelId}"]`);
 
     // Adding the gauge could shrink the adjacent folder target or push it off screen.
@@ -199,7 +196,6 @@ runIf('the gear opens Settings, which shows the build id and the deploy key, and
       /tunel-shell-[a-f0-9]{12}/,
     );
 
-    // Require an explicit deploy-key status, not merely a mounted control.
     const hasKey = await screen.page.locator('[data-has-deploy-key]').first().getAttribute('data-has-deploy-key');
     expect(hasKey, 'the deploy-key status says one of the two things it can say').not.toBeNull();
     expect(['true', 'false']).toContain(hasKey);

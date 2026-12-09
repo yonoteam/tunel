@@ -24,8 +24,6 @@ impl Harness {
         matches!(self, Harness::ClaudeCode)
     }
 
-    /// Every harness except this one.
-    ///
     /// A resident runs one harness and often runs another as a tool, so
     /// several decisions concern the other harnesses. The launcher's write
     /// boundary is the one where an omission matters: a nested harness with
@@ -67,7 +65,7 @@ impl Provider {
         }
     }
 
-    /// Returns `None` for a word this build does not recognise. A launch
+    /// A launch
     /// carries the provider as a string so that an unknown word reaches the
     /// launch path and is refused there with a reason.
     pub fn from_word(word: &str) -> Option<Provider> {

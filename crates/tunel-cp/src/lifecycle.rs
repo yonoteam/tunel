@@ -70,7 +70,6 @@ impl ResidentState {
 pub enum Event {
     DiskEmergency,
     DiskEmergencyStopConfirmed,
-    /// A launch was issued for this record.
     Launched,
     /// Any message from the harness other than the shim's own `Hello`.
     HarnessSpoke,
@@ -108,8 +107,6 @@ pub enum Event {
     Swept {
         liveness: Liveness,
     },
-    /// The unit was stopped at one of its resource ceilings.
-    ///
     /// Raised only for a unit the caller has already confirmed gone, and only
     /// when the service manager's journal reports the ceiling kill. It is a
     /// narrower claim than `Swept { Gone }` about the same probe, and the
@@ -163,8 +160,6 @@ const REASON_NEVER_ARRIVED_UNKNOWN: &str = "Never started";
 const REASON_SWEPT_GONE: &str = "Ended unexpectedly";
 const REASON_SWEPT_ALIVE: &str = "Still running";
 const REASON_HANDOFF_ABANDONED: &str = "Handoff unconfirmed — stopped";
-/// The reason shown for a resident stopped at its memory ceiling.
-///
 /// It describes the unit, not the work: the model did not stop on its own, the
 /// unit was stopped. The resident cannot report it, because the shim runs
 /// inside the same cgroup and is killed with the rest of the unit. The control
@@ -176,6 +171,23 @@ pub const REASON_DISK_EMERGENCY: &str =
 /// ended before the control plane verified which model the connection belonged
 /// to, so none of its messages were accepted.
 const REASON_CONNECTION_REFUSED: &str = "Ended before it could be verified";
+
+/// Every reason above, in declaration order. The app holds a sentence for
+/// each, and its test compares that table against this list through a file
+/// generated from it, so a reason added here without words in the app fails
+/// there rather than reaching a device as raw prose.
+pub const ROW_REASONS: &[&str] = &[
+    REASON_KILL_FAILED,
+    REASON_UNREACHABLE,
+    REASON_NEVER_ARRIVED,
+    REASON_NEVER_ARRIVED_UNKNOWN,
+    REASON_SWEPT_GONE,
+    REASON_SWEPT_ALIVE,
+    REASON_HANDOFF_ABANDONED,
+    REASON_MEMORY_LIMIT,
+    REASON_DISK_EMERGENCY,
+    REASON_CONNECTION_REFUSED,
+];
 
 /// The transition table, total over state and event.
 ///
@@ -477,8 +489,6 @@ impl MarkKind {
         self.detail().as_subtype()
     }
 
-    /// The wire form of this mark. Only `Refused` carries the refusal's two
-    /// words.
     pub fn detail(&self) -> MarkDetail {
         match *self {
             MarkKind::PickedUp => MarkDetail::PickedUp,
@@ -607,7 +617,6 @@ pub struct MarkerBody {
 }
 
 impl MarkerBody {
-    /// Builds the record body from the three fields a queued mark holds.
     pub fn of(mark: MarkKind, state_since: u64, reason: Option<String>) -> MarkerBody {
         MarkerBody {
             record: RecordKind::Tunel,

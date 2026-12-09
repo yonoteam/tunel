@@ -3,7 +3,7 @@ import { INSTALLED_VISIBLE_MS } from '../../src/model/deploy.js';
 import {
   displaySafe, commandLine, folderLine, rootResultSentence, initialRoot, rootCardReceived, rootResultReceived,
   rootNotSent, rootApproving, rootPinFailed, rootSent, rootDeclining, rootSendFailed, rootResultTone, rootResultDrawn, rootResultExpired,
-  rootCardExpired, rootUnanswered, rootNoKey, rootResultDismissed, ROOT_DONE_KEEP, type RootResult,
+  rootCardExpired, rootUnanswered, UPDATER_REFUSAL_WORDS, rootNoKey, rootResultDismissed, ROOT_DONE_KEEP, type RootResult,
 } from '../../src/model/root.js';
 
 // Quote arguments that could obscure boundaries or characters. Escape
@@ -62,17 +62,32 @@ test('each outcome has its fixed sentence', () => {
   expect(rootResultSentence(result({ exit_code: 0 }))).toBe('Ran as root. Exit status 0.');
   expect(rootResultSentence(result({ exit_code: 3 }))).toBe('Ran as root. Exit status 3.');
   expect(rootResultSentence(result({ outcome: 'declined' }))).toBe('Declined.');
-  expect(rootResultSentence(result({ outcome: 'expired' }))).toBe('No answer came. It expired.');
-  expect(rootResultSentence(result({ outcome: 'withdrawn' }))).toBe('The session stopped waiting. Nothing ran.');
+  expect(rootResultSentence(result({ outcome: 'expired' }))).toBe('No answer. It expired.');
+  expect(rootResultSentence(result({ outcome: 'withdrawn' }))).toBe('The resident stopped waiting. Nothing ran.');
   expect(rootResultSentence(result({ outcome: 'refused', message: 'Not run: a deploy is being installed.' })))
-    .toBe('Not run: a deploy is being installed.');
+    .toBe(UPDATER_REFUSAL_WORDS['Not run: a deploy is being installed.']);
   expect(rootResultSentence(result({ outcome: 'refused', message: 'no updater is set up on this computer' })))
-    .toBe('Not run: no updater is set up on this computer.');
+    .toBe(UPDATER_REFUSAL_WORDS['Not run: no updater is set up on this computer.']);
   expect(rootResultSentence(result({ outcome: 'refused', message: 'Not run: the updater is busy' })))
     .toBe('Not run: the updater is busy.');
   expect(rootResultSentence(result({ outcome: 'refused', message: 'Not run: the updater is busy..' })))
     .toBe('Not run: the updater is busy.');
   expect(rootResultSentence(result({ outcome: 'ran' }))).toBe('Ran as root.');
+});
+
+// Each sentence the updater sends that has an approved wording is drawn as that
+// wording, with or without the `Not run:` prefix older senders omit.
+// Mutation: drop the table lookup in `rootResultSentence`; the sentence stays
+// the updater's own and differs from its table entry.
+test('an updater refusal with an approved wording is drawn as that wording', () => {
+  const entries = Object.entries(UPDATER_REFUSAL_WORDS);
+  expect(entries.length).toBeGreaterThan(0);
+  for (const [sent, drawn] of entries) {
+    expect(drawn).not.toBe(sent);
+    for (const message of [sent, sent.replace(/^Not run: /, '')]) {
+      expect(rootResultSentence(result({ outcome: 'refused', message })), message).toBe(drawn);
+    }
+  }
 });
 
 test('a run with no exit status is grey, not red', () => {
@@ -100,7 +115,7 @@ test('a card reaching its expires_at reads as expired; an answered or replaced o
   expect(t.effects).toEqual([{ kind: 'expire-root-card', request_id: 'rr-1', expires_at: 2 }]);
   const expired = rootCardExpired(t.state, 'rr-1').state;
   expect(expired.result).toEqual({ request_id: 'rr-1', outcome: 'expired', message: '' });
-  expect(rootResultSentence(expired.result!)).toBe('No answer came. It expired.');
+  expect(rootResultSentence(expired.result!)).toBe('No answer. It expired.');
   expect(expired.inFlight).toBe(false);
   const answered = rootResultReceived(t.state, { request_id: 'rr-1', outcome: 'declined' }).state;
   expect(rootCardExpired(answered, 'rr-1').state).toBe(answered);
@@ -306,4 +321,18 @@ test('a result shown to the end is not drawn again when it is replayed', () => {
   expect(s.done).toHaveLength(ROOT_DONE_KEEP);
   expect(s.done[s.done.length - 1]).toBe(`r${ROOT_DONE_KEEP + 2}`);
   expect(s.done).not.toContain('r0');
+});
+
+// Mutation: drop the 'a deploy is being installed' entry.
+test('every refusal the updater and tunneld send has an approved wording', () => {
+  const sent = [
+    'Not run: a deploy is being installed.', 'Not run: the request is no longer waiting.',
+    'Not run: the approval could not be read.', 'no updater is set up on this computer',
+    'Not run: the updater could not start it.', 'Not run: the updater was busy.',
+  ];
+  for (const message of sent) {
+    const drawn = rootResultSentence({ request_id: 'r', outcome: 'refused', message } as RootResult);
+    const normal = `${(message.startsWith('Not run:') ? message : `Not run: ${message}`).replace(/\.+$/, '')}.`;
+    expect(drawn, message).toBe(UPDATER_REFUSAL_WORDS[normal]);
+  }
 });

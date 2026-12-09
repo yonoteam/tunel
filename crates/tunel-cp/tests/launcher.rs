@@ -126,7 +126,6 @@ fn arg_with_prefix<'a>(argv: &'a [String], prefix: &str) -> &'a str {
     first
 }
 
-/// The helper treats an unreaped zombie as gone even while its `/proc` entry exists.
 fn pid_is_alive(pid: i32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -153,7 +152,6 @@ fn read_pid(path: &std::path::Path) -> i32 {
     written(path).trim().parse().expect("a pid")
 }
 
-/// Wait for nonempty content written by the launched process.
 #[track_caller]
 fn written(path: &std::path::Path) -> String {
     wait_past(PROCESS_START, &path.display().to_string(), || {
@@ -2006,7 +2004,6 @@ fn scratch(_label: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
-/// Return a chosen interface response and exit code without running a real sandbox.
 fn fake_sandbox(dir: &std::path::Path, answer: &str, code: i32) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     // Use a different executable path for each response so fixtures in one directory remain
@@ -2017,7 +2014,6 @@ fn fake_sandbox(dir: &std::path::Path, answer: &str, code: i32) -> std::path::Pa
     path
 }
 
-/// Execute the sandbox fixture so its script supplies the interface answer.
 fn run_for_real(argv: &[String]) -> anyhow::Result<Ran> {
     let out = std::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -2196,7 +2192,6 @@ fn a_namespace_refusal_reads_as_the_sandbox_being_unusable() {
     let err = launcher.launch(&s).expect_err("the start was refused");
     assert!(is_sandbox_unavailable(&err), "{err:#}");
     assert!(format!("{err:#}").contains("setgroups"), "{err:#}");
-    // Check failed-start cleanup removes its launch directory.
     assert!(launch_dirs(&s).is_empty(), "{:?}", launch_dirs(&s));
 }
 
@@ -2587,11 +2582,13 @@ fn a_child_launcher_that_did_not_spawn_the_resident_still_stops_it_by_its_record
         !pid_is_alive(pid),
         "the stopper acked a stop it did not confirm"
     );
-    assert!(
-        !pid_is_alive(grandchild),
-        "the signal did not reach the whole process group"
+    // The stop confirms only the leader. The grandchild received the same group SIGKILL but
+    // may still be reaped for a moment afterwards.
+    wait_past(
+        PROCESS_START,
+        "the grandchild to die after the group SIGKILL",
+        || Ok((!pid_is_alive(grandchild)).then_some(())),
     );
-    // Confirm the spawner's retained handle agrees the process is gone.
     assert_eq!(spawner.liveness(&s.unit), Liveness::Gone);
 }
 
@@ -2688,7 +2685,6 @@ fn a_zombie_resident_reads_as_gone_to_a_process_that_cannot_reap_it() {
         Liveness::Gone,
         "a zombie is a process with nothing left to stop"
     );
-    // Reap through the spawner before the test ends.
     let _ = spawner.stop(&s.unit);
 }
 
@@ -2983,12 +2979,10 @@ fn systemd_unit_processes_parses_main_pid_and_control_group() {
         parse_unit_processes(&format!("ControlGroup={cg}\nMainPID=4242\n")),
         Some((4242, cg.to_string()))
     );
-    // Treat zero MainPID as no main process.
     assert_eq!(
         parse_unit_processes(&format!("MainPID=0\nControlGroup={cg}\n")),
         None
     );
-    // Reject units without an assigned cgroup.
     assert_eq!(parse_unit_processes("MainPID=4242\nControlGroup=\n"), None);
     assert_eq!(parse_unit_processes("MainPID=4242\n"), None);
     // Reject nonabsolute or traversing cgroup paths before reading them.
@@ -3002,7 +2996,6 @@ fn systemd_unit_processes_parses_main_pid_and_control_group() {
     );
 }
 
-// Read process membership from the manager's named cgroup under an injected root.
 // Claude processes launched by residents were absent from the map. Read membership from
 // the manager's named cgroup to find those processes.
 #[test]
@@ -3107,7 +3100,6 @@ fn child_launcher_reports_its_child_and_descendants() {
     );
     assert!(pids.contains(&main), "{pids:?}");
     assert!(pids.contains(&grandchild), "{pids:?}");
-    // Exclude processes outside the launched tree.
     assert!(!pids.contains(&(std::process::id() as i32)), "{pids:?}");
     assert!(!pids.contains(&1), "{pids:?}");
     assert_eq!(launcher.unit_processes("resident-m2.service"), None);
@@ -3172,7 +3164,6 @@ fn scripted_manager(
     )
 }
 
-/// Wait for startup resource admission before exercising launches.
 fn ready_daemon(builder: tunel_cp::testing::CpBuilder) -> Arc<tunel_cp::daemon::Cp> {
     let cp = builder.bind();
     wait("resource rollout complete", || {

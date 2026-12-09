@@ -24,3 +24,7 @@ pwa/dist/
 # macOS transfer artifacts
 .DS_Store
 ._*
+
+# scripts/install-asr.sh builds the asr package in place
+asr/build/
+asr/*.egg-info/

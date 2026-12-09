@@ -1,36 +1,26 @@
-import { backLabel, dismissible, el, relativeTime } from './parts.js';
+import { HistoryDiagnostics } from '../diagnostics/history.js';
+import {
+  historyReserveHeight, historyReserveNeedsPaint, observeHistoryWindow, pinHistoryStart, renderHistoryWindow,
+} from './history-window.js';
+import type { HistoryRow } from '../model/history.js';
+import { installTextZoom } from './text-zoom.js';
+import { backLabel, dismissible, el, FOLDER_D, LOADING, message, pathIcon, relativeTime, unfold } from './parts.js';
 import { documentFallback, pointerCapture } from './pointer.js';
 import {
   nextRefill, nextRequest, spanLo,
   type LoadedWindow, type Span, type WindowHeight,
 } from './reader-span.js';
 import { RAIL_ABOVE_BYTES, WINDOW_TARGET_BYTES } from './reader-limits.js';
+import type { Origin } from '../model/types.js';
 import type { FileEntry } from '../frame-body.js';
 import { readRefusalSentence } from '../model/refusals.js';
+import { EXPLAIN_LEAD } from '../model/trace-words.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-/** The icon helper uses the SVG namespace. The HTML `el` helper cannot create rendering SVG nodes,
- *  and the corresponding helper in `browse.ts` is private. */
-function icon(paths: string[], className = 'i'): SVGElement {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('class', className);
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  for (const d of paths) {
-    const p = document.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', d);
-    svg.appendChild(p);
-  }
-  return svg;
-}
-
-const chevronIcon = () => icon(['M9 5l7 7-7 7'], 'i chev');
-const folderIcon = () =>
-  icon(['M3 7.5A1.5 1.5 0 014.5 6h4.2l2 2.4h8.8A1.5 1.5 0 0121 9.9V18a1.5 1.5 0 01-1.5 1.5h-15A1.5 1.5 0 013 18z'], 'i fold');
+const chevronIcon = () => pathIcon(['M9 5l7 7-7 7'], 'i chev');
+const folderIcon = () => pathIcon([FOLDER_D], 'i fold');
 const fileIcon = () =>
-  icon(['M6 3h8l5 5v13a0 0 0 010 0H6z', 'M14 3v5h5'], 'i fold is-file');
-const upIcon = () => icon(['M12 19V6', 'M5 12l7-7 7 7'], 'i fold is-up');
+  pathIcon(['M6 3h8l5 5v13a0 0 0 010 0H6z', 'M14 3v5h5'], 'i fold is-file');
+const upIcon = () => pathIcon(['M12 19V6', 'M5 12l7-7 7 7'], 'i fold is-up');
 
 /** Extend the model's `Span` so view and model use the same arithmetic and
  *  window shape, including wire names such as `first_line`. Keep rendering
@@ -55,9 +45,8 @@ export interface FileSpanView extends Readonly<Omit<Span, 'modelId'>> {
 }
 
 /** Above the text of a file the editor would not take for its size. */
-export const TOO_LARGE_TO_EDIT_LINE = 'This file is too large to edit on the phone.';
+export const TOO_LARGE_TO_EDIT_LINE = 'This file is too large to edit.';
 
-/** The line drawn above a file too large to edit, or null. */
 export function tooLargeLine(file: FileSpanView): HTMLElement | null {
   if (file.tooLargeToEdit !== true) return null;
   const line = el('div', { className: 'hint' }, TOO_LARGE_TO_EDIT_LINE);
@@ -82,6 +71,8 @@ export interface FilesView {
   /** Display the server's read error. The app does not decide containment:
    *  `resolve_within` interprets all device-supplied paths. */
   readonly error?: string;
+  /** Unmapped listing prose, shown only in the disclosure. */
+  readonly errorDetail?: string;
   readonly loading?: boolean;
   /** The reader's Back label: where the shown file was opened from.
    *  Absent means its folder, labelled Files. */
@@ -95,18 +86,10 @@ export interface FilesView {
 export interface FilesHandlers {
   /** Send without an offset for a row listed as a directory. */
   onListDir(modelId: string, path: string): void;
-  /** Every other file row opens the file in the editor. */
-  onOpenFile(modelId: string, path: string): void;
-  /** The reader's Back: where the file the reader shows was opened from. */
-  onReaderBack(): void;
-  /** Open PDFs in the browser's document viewer. Pages open as apps instead.
-   *  Carry listing size for immediate display and local oversized-file refusal,
-   *  since the preview wire has no size-specific refusal.
-   *  Deliberate choice: file rows route automatically without a separate choice. */
-  onPreview(modelId: string, path: string, total: number): void;
-  /** Pass the tapped page or `tunel-app.toml` path. Pages open as static apps
-   *  rooted at their folder, on a separate origin. */
-  onOpenApp(modelId: string, path: string): void;
+  /** Every file row carries its folder and size to the one open route. */
+  onOpenFile(modelId: string, path: string, from: Origin, size?: number): void;
+  /** Back from the reader to where its file was opened. */
+  onFileBack(): void;
   /** Jump within the open file on rail release. Unlike a row read, this expects
    *  a window and discards the old span because distant ranges do not abut it. */
   onJumpTo(modelId: string, path: string, offset: number): void;
@@ -135,8 +118,6 @@ export type ReaderHandlers = Pick<FilesHandlers, 'onJumpTo' | 'onReadWindow' | '
 
 const SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
 
-/** Scale in powers of 1024. Use one decimal below 10 in scaled units, otherwise
- *  whole numbers. Byte values remain whole numbers. */
 export function fileSize(bytes: number): string {
   let n = Math.max(0, bytes);
   let unit = 0;
@@ -162,26 +143,6 @@ function parentOf(path: string): string | null {
   return cut === -1 ? '' : path.slice(0, cut);
 }
 
-/** Route by case-insensitive dotted suffix because listing supplies no bytes.
- *  This chooses a screen, not a verified file type: the server verifies PDFs,
- *  and `opensAsApp` takes precedence for pages. Names like `htmlish` stay text. */
-const PREVIEWABLE = ['.html', '.htm', '.pdf'];
-
-function previewable(name: string): boolean {
-  const lower = name.toLowerCase();
-  return PREVIEWABLE.some((ext) => lower.endsWith(ext));
-}
-
-/** The app check matches pages case-insensitively but the manifest exactly, as `tunel-cp` does.
- *  Reply path links use this rule too. PDFs use document preview instead. */
-export function opensAsApp(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.endsWith('.html') || lower.endsWith('.htm') || name === APP_MANIFEST;
-}
-
-/** The manifest name matches the one recognized by `tunel-cp`. */
-export const APP_MANIFEST = 'tunel-app.toml';
-
 /** The entry row reuses the session list and launch picker's stretched row-hit styling. */
 function entryRow(view: FilesView, e: FileEntry, now: number, h: FilesHandlers): HTMLElement {
   // Keep unknown entry kinds visible as files rather than hiding their names.
@@ -192,20 +153,13 @@ function entryRow(view: FilesView, e: FileEntry, now: number, h: FilesHandlers):
   row.setAttribute('data-entry', e.name);
   row.setAttribute('data-kind', isDir ? 'dir' : 'file');
 
-  // A row tap opens the app view for pages and manifests, or previews PDFs.
-  // Names select the route because contents are unavailable here.
-  const asApp = !isDir && opensAsApp(e.name);
-  const asDocument = !isDir && !asApp && previewable(e.name);
-
+  // Every file uses the same open route. Keep the PDF row's existing label;
+  // its filename is a display hint, and the server verifies its bytes.
+  const asDocument = !isDir && /\.pdf$/i.test(e.name);
   const hit = el('button', { className: 'rowhit' });
   hit.setAttribute('aria-label', `${asDocument ? 'View' : 'Open'} ${e.name}`);
-  // Every other file opens in the editor. Signed document requests return
-  // a capability URL, not file bytes, so pass the listing size unavailable in
-  // that answer.
   hit.onclick = () => (isDir ? h.onListDir(view.modelId, path)
-    : asApp ? h.onOpenApp(view.modelId, path)
-      : asDocument ? h.onPreview(view.modelId, path, e.size)
-        : h.onOpenFile(view.modelId, path));
+    : h.onOpenFile(view.modelId, path, { kind: 'listing', folder: view.path }, e.size));
   row.appendChild(hit);
 
   row.appendChild(isDir ? folderIcon() : fileIcon());
@@ -255,16 +209,15 @@ let errorAttempts = 0;
 
 /** Use one sentence for edge refusals, including binary text encountered after
  *  readable windows, because all reasons use the same next step. */
-export const EDGE_REFUSAL_SENTENCE = 'Either try to reload the file or the file is corrupted.';
+export const EDGE_REFUSAL_SENTENCE = 'The rest of this file couldn’t be read. Try again.';
 
 /** The reader keeps readable text beside edge-refusal notices. Whole-file `windowRefusal`
- *  instead replaces text and includes the known size. Expose the raw reason
+ *  instead replaces text. Expose the raw reason
  *  separately in `data-reader-refused` for diagnostics and tests. */
-function edgeRefusal(word: string): HTMLElement {
-  const line = el('div', { className: 'banner is-halt' }, EDGE_REFUSAL_SENTENCE);
+function edgeRefusal(path: string, word: string): HTMLElement | null {
+  const line = message('halt', EDGE_REFUSAL_SENTENCE);
   line.setAttribute('data-reader-refused', word);
-  line.setAttribute('role', 'status');
-  return line;
+  return dismissible(line, `reader-refused:${path}:${word}`);
 }
 
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
@@ -394,23 +347,20 @@ function windowSpacer(w: LoadedWindow): HTMLElement {
 }
 
 function windowWaiting(): HTMLElement {
-  const w = el('div', { className: 'reader-wait' }, 'Loading this part of the file…');
+  const w = el('div', { className: 'reader-wait' }, LOADING);
   w.setAttribute('data-reader-loading', '');
   w.setAttribute('role', 'status');
   return w;
 }
 
-/** The whole-file refusal includes known nonzero size when no text can be displayed, distinguishing a
- *  nonempty binary from an empty file. Keep the operator-approved not-text
- *  explanation without additional prose about extensions. */
+/** A whole-file refusal replaces the text with its sentence. */
 function windowRefusal(f: FileSpanView): HTMLElement {
   const box = el('div', { className: 'reader-refusal' });
   const word = f.refused ?? '';
-  const line = el('div', { className: 'banner is-halt' }, readRefusalSentence(word));
+  const line = message('halt', readRefusalSentence(word));
   line.setAttribute('data-reader-refused', word);
-  line.setAttribute('role', 'status');
-  box.appendChild(line);
-  if (f.total > 0) box.appendChild(el('p', { className: 'reader-note' }, `${fileSize(f.total)}.`));
+  const kept = dismissible(line, `reader-refused-whole:${f.path}:${word}`);
+  if (kept) box.appendChild(kept);
   return box;
 }
 
@@ -487,15 +437,14 @@ function buildRail(): HTMLElement {
     // Compare against the visible position, not `spanLo`. After scrolling
     // inside the span, a motionless ball tap must still avoid a refetch.
     if (offset === railOffset(st.file, scroller())) return;
-    st.h.onJumpTo(st.modelId, st.file.path, offset);
-    // Clear the whole span because a distant jump does not abut loaded windows.
-    // Retaining text would show a different file position below the rail.
-    const reader = rail.parentElement;
-    const body = reader?.querySelector('[data-reader-scroll]') as HTMLElement | null;
-    body?.replaceChildren(windowWaiting());
-    // Invalidate the signature after clearing text so the next render redraws it.
+    const body = scroller();
     const held = body ? readers.get(body) : undefined;
-    if (held) held.drawn = null;
+    if (held) {
+      held.drawn = null;
+      held.opening = true;
+      held.scrolled = false;
+    }
+    st.h.onJumpTo(st.modelId, st.file.path, offset);
   };
 
   const onMove = (e: Event): void => {
@@ -574,13 +523,8 @@ function buildRail(): HTMLElement {
   return rail;
 }
 
-/** Idle delay in ms before eviction. Restart on each scroll event so eviction
- *  and its same-frame scroll correction occur after momentum ends: writing
- *  `scrollTop` during iOS momentum interrupts the gesture. */
-const READER_IDLE_MS = 150;
+interface ReaderHistoryRow extends HistoryRow { window: LoadedWindow }
 
-/** Update in place so redraws retain the pending idle timer's cancellation
- *  handle. Replacing state could leave an uncancellable timer running. */
 interface ReaderState {
   file: FileSpanView;
   modelId: string;
@@ -588,12 +532,12 @@ interface ReaderState {
   /** The asked field retains the last requested offset after its answer to place waiting lines
    *  and prevent render-driven retries of unanswered offsets. */
   asked: number | null;
-  /** Last drawn start, or null initially. A lower byte offset means text was
-   *  prepended and requires scroll compensation. */
-  drawnLo: number | null;
-  /** Last body signature, or null when external changes invalidate it. */
   drawn: string | null;
-  idle: ReturnType<typeof setTimeout> | null;
+  rows: Map<string, ReaderHistoryRow>;
+  observer: ReturnType<typeof observeHistoryWindow>;
+  diagnostics: HistoryDiagnostics;
+  scrolled: boolean;
+  opening: boolean;
 }
 
 const readers = new WeakMap<HTMLElement, ReaderState>();
@@ -621,13 +565,13 @@ function bodySignature(file: FileSpanView, waiting: 'above' | 'below' | null): s
 const near = (s: HTMLElement): 'top' | 'bottom' | null => {
   if (s.clientHeight === 0) return null;
   if (s.scrollHeight - s.scrollTop - s.clientHeight <= s.clientHeight) return 'bottom';
-  if (s.scrollTop <= s.clientHeight) return 'top';
+  if (s.scrollTop - historyReserveHeight(s) <= s.clientHeight) return 'top';
   return null;
 };
 
 /** Choose the retained end by comparing viewport and document midpoints. */
 const readerHalf = (s: HTMLElement): 'top' | 'bottom' =>
-  (s.scrollTop + s.clientHeight / 2 < s.scrollHeight / 2 ? 'top' : 'bottom');
+  (s.scrollTop + s.clientHeight / 2 < (s.scrollHeight + historyReserveHeight(s)) / 2 ? 'top' : 'bottom');
 
 /** Keep `.reader-body` positioned so `offsetTop` is relative to the scroller,
  *  not the whole column. Strict overlap excludes zero-height, unlaid-out
@@ -699,28 +643,27 @@ function placeRail(sc: HTMLElement): void {
   placeBall(rail, fraction, railLabel(st.file, fraction, true, sc));
 }
 
-function onReaderScroll(sc: HTMLElement): void {
-  const st = readers.get(sc);
-  if (!st) return;
-  placeRail(sc);
-  if (st.idle !== null) clearTimeout(st.idle);
-  st.idle = setTimeout(() => {
-    const now = readers.get(sc);
-    if (!now) return;
-    now.idle = null;
-    now.h.onReaderIdle(now.modelId, now.file.path, readerHalf(sc), measuredHeights(sc));
-  }, READER_IDLE_MS);
-  maybeAsk(sc, true);
+function stopReader(scope: Element | null): void {
+  const sc = scope?.querySelector<HTMLElement>('[data-reader-scroll]');
+  if (!sc) return;
+  readers.get(sc)?.observer.close();
+  readers.delete(sc);
 }
 
-/** Cancel eviction before replacing files so an old timer cannot evict new text. */
-function stopReaderIdle(scope: Element | null): void {
-  const sc = scope?.querySelector('[data-reader-scroll]') as HTMLElement | null;
-  const st = sc ? readers.get(sc) : undefined;
-  if (st?.idle != null) {
-    clearTimeout(st.idle);
-    st.idle = null;
+function paintReaderChrome(body: HTMLElement, kind: 'status' | 'end', nodes: HTMLElement[]): void {
+  const attribute = `data-history-${kind}`;
+  let slot = body.querySelector<HTMLElement>(`:scope > [${attribute}]`);
+  if (nodes.length === 0) { slot?.remove(); return; }
+  if (!slot) {
+    slot = el('div');
+    slot.setAttribute(attribute, '');
+    if (kind === 'status') body.querySelector(':scope > [data-history-spacer]')?.after(slot);
+    else {
+      const guard = body.querySelector(':scope > [data-history-measure]');
+      body.insertBefore(slot, guard);
+    }
   }
+  slot.replaceChildren(...nodes);
 }
 
 /** The reader renderer reuses rail nodes to preserve held gestures across redraws. Reuse the scroller
@@ -730,14 +673,14 @@ function renderReader(
 ): void {
   let reader = slot.firstElementChild as HTMLElement | null;
   if (!reader || reader.getAttribute('data-reader') !== file.path) {
-    stopReaderIdle(reader);
+    stopReader(reader);
     slot.replaceChildren();
     reader = el('div', { className: 'reader' });
     reader.setAttribute('data-reader', file.path);
     // Bind scrolling to the persistent scroller, not its replaceable contents.
     const scroller = el('div', { className: 'reader-body' });
     scroller.setAttribute('data-reader-scroll', '');
-    scroller.addEventListener('scroll', () => onReaderScroll(scroller));
+    installTextZoom(scroller);
     reader.appendChild(scroller);
     slot.appendChild(reader);
   }
@@ -745,8 +688,25 @@ function renderReader(
   const body = reader.querySelector('[data-reader-scroll]') as HTMLElement;
   let state = readers.get(body);
   if (!state) {
-    state = { file, modelId: view.modelId, h, asked: null, drawnLo: null, drawn: null, idle: null };
+    const observer = observeHistoryWindow(body, (_geometry, _intent, readerMoved) => {
+      const current = readers.get(body);
+      if (!current || !readerMoved) return;
+      current.scrolled = true;
+      placeRail(body);
+      maybeAsk(body, true);
+    });
+    state = {
+      file, modelId: view.modelId, h, asked: null, drawn: null, rows: new Map(), observer,
+      diagnostics: new HistoryDiagnostics(() => body, file.path), scrolled: false, opening: true,
+    };
     readers.set(body, state);
+    observer.onSettled(() => {
+      const current = readers.get(body);
+      const rail = body.parentElement?.querySelector<HTMLElement>('[data-reader-rail]');
+      if (!body.isConnected || !current?.scrolled || (rail && rails.get(rail)?.dragging)) return;
+      current.scrolled = false;
+      current.h.onReaderIdle(current.modelId, current.file.path, readerHalf(body), measuredHeights(body));
+    });
   }
   state.file = file;
   state.modelId = view.modelId;
@@ -758,39 +718,47 @@ function renderReader(
   // Do not replace gesture state with text from the previous window during a drag.
   const above = file.loading === true && state.asked !== null && state.asked < spanLo(file);
   const signature = bodySignature(file, file.loading === true ? (above ? 'above' : 'below') : null);
-  // Display changed answers immediately outside rail drags. Waiting for scroll
-  // idle here would delay the text the operator is scrolling to read.
-  if (!dragging && signature !== state.drawn) {
-    if (file.refused !== undefined) {
-      body.replaceChildren(windowRefusal(file));
-      state.drawnLo = null;
-    // Both initial opening and an unanswered jump can leave an empty span.
-    } else if (file.windows.length === 0) {
-      body.replaceChildren(windowWaiting());
-      state.drawnLo = null;
-    // Keep loaded text visible while fetching. Place waiting status at the
-    // requested end so upward loading does not appear to happen below the text.
-    } else {
-      const lo = spanLo(file);
-      const drawn = file.windows.map(windowText);
-      if (file.loading === true) {
-        if (above) drawn.unshift(windowWaiting());
-        else drawn.push(windowWaiting());
-      }
-      // Keep refusal and waiting notices independently. Dead edges cannot be
-      // requested by `nextRequest`, so their notices describe different edges.
-      if (file.refusedTop !== undefined) drawn.unshift(edgeRefusal(file.refusedTop));
-      if (file.refusedBottom !== undefined) drawn.push(edgeRefusal(file.refusedBottom));
-      // Compensate for prepended height in the insertion frame to preserve the
-      // reading position. Refilling an existing spacer preserves its room and
-      // needs no prepend correction.
-      const grewAbove = above || (state.drawnLo !== null && lo < state.drawnLo);
-      const heightBefore = body.scrollHeight;
-      body.replaceChildren(...drawn);
-      if (grewAbove) body.scrollTop += body.scrollHeight - heightBefore;
-      state.drawnLo = lo;
+  const settings = state;
+  const repaint = () => renderReader(slot, { modelId: settings.modelId }, settings.file, settings.h);
+  state.observer.maintain(repaint);
+  if (!dragging && (signature !== state.drawn || historyReserveNeedsPaint(body))) {
+    const top: HTMLElement[] = [];
+    const bottom: HTMLElement[] = [];
+    const windows = file.refused === undefined ? file.windows : [];
+    if (file.refused !== undefined) top.push(windowRefusal(file));
+    else if (windows.length === 0) top.push(windowWaiting());
+    else {
+      if (file.loading) (above ? top : bottom).push(windowWaiting());
+      const refusedTop = file.refusedTop === undefined ? null : edgeRefusal(file.path, file.refusedTop);
+      const refusedBottom = file.refusedBottom === undefined ? null : edgeRefusal(file.path, file.refusedBottom);
+      if (refusedTop) top.unshift(refusedTop);
+      if (refusedBottom) bottom.push(refusedBottom);
     }
+    const rows = windows.map((window): ReaderHistoryRow => {
+      const key = String(window.offset);
+      const old = settings.rows.get(key);
+      if (old && old.window.text === window.text && old.window.first_line === window.first_line
+        && old.window.height === window.height) return old;
+      return { key, record: key, sources: [key], window };
+    });
+    const next = renderHistoryWindow(body, rows, (row) => windowText(row.window), {
+      hasEarlier: windows.length > 0 && spanLo(file) > 0 && file.refusedTop === undefined,
+    }, state.rows, undefined, () => {
+      paintReaderChrome(body, 'status', top);
+      paintReaderChrome(body, 'end', bottom);
+    }, state.diagnostics.painting(rows.length));
+    if (next === state.rows) {
+      state.observer.deferPaint(repaint);
+      return;
+    }
+    state.rows = next;
     state.drawn = signature;
+    if (rows.length === 0) state.opening = true;
+    else if (state.opening) {
+      state.opening = false;
+      pinHistoryStart(body);
+    }
+    state.observer.painted();
   }
 
   // Rail visibility is a usability threshold, independent of the request's
@@ -832,14 +800,11 @@ export function renderReaderInto(
   renderReader(slot, { modelId }, file, h);
 }
 
-/** Cancel idle eviction before clearing so an old measurement cannot affect
- *  a subsequently opened file. */
+/** Release the pane observer before clearing the reader. */
 export function clearReader(slot: HTMLElement): void {
-  stopReaderIdle(slot);
+  stopReader(slot);
   slot.replaceChildren();
 }
-
-const PATH_HINT = 'Return goes there. Escape puts the path back.';
 
 /** The files renderer shares navigation, path input and shell between listing and reader modes
  *  so partially typed paths survive opening a file and returning. */
@@ -917,36 +882,27 @@ export function renderFiles(
     glyph.textContent = absolute ? '' : input.value === '' ? '~' : '~/';
   };
 
-  // Show keyboard help only during editing. Keep server errors visible in
-  // preference to help until an update replaces them.
+  // Show a server error until an update replaces it.
   const refreshHint = () => {
     hintSlot.replaceChildren();
     if (view.error !== undefined) {
-      const line = el('div', { className: 'hint is-halt' });
-      line.setAttribute('data-files-error', '');
-      line.setAttribute('role', 'status');
       // Reads expose no nonce here, so key each dismissal by error appearance.
       // Clear the attempt when the error clears so an identical failure reappears.
-      // Flex places the dismiss control at the row's end.
       let attempt = hintSlot.getAttribute('data-error-attempt');
       if (attempt === null) {
         attempt = String(++errorAttempts);
         hintSlot.setAttribute('data-error-attempt', attempt);
       }
-      line.style.display = 'flex';
-      line.style.alignItems = 'flex-start';
-      const words = el('span', {}, view.error);
-      words.style.flex = '1';
-      line.appendChild(words);
-      if (dismissible(line, `files-error:${attempt}:${view.path}:${view.error}`)) hintSlot.appendChild(line);
+      const words: string | Node = view.errorDetail ? unfold({
+        key: `files-error:${attempt}:${view.path}`, message: view.error,
+        lead: EXPLAIN_LEAD.explorer, detail: view.errorDetail,
+      }) : view.error;
+      const line = message('halt', words, 'data-files-error');
+      const kept = dismissible(line, `files-error:${attempt}:${view.path}:${view.error}`);
+      if (kept) hintSlot.appendChild(kept);
       return;
     }
     hintSlot.removeAttribute('data-error-attempt');
-    if (document.activeElement === input) {
-      const line = el('div', { className: 'hint' }, PATH_HINT);
-      line.setAttribute('data-files-hint', '');
-      hintSlot.appendChild(line);
-    }
   };
 
   const restore = () => {
@@ -980,7 +936,7 @@ export function renderFiles(
     back.replaceChildren(backLabel(label));
     back.setAttribute('data-files-back', 'files');
     title.textContent = view.file.path.slice(view.file.path.lastIndexOf('/') + 1);
-    back.onclick = () => h.onReaderBack();
+    back.onclick = () => h.onFileBack();
   } else {
     back.replaceChildren(backLabel('Chat'));
     back.setAttribute('data-files-back', 'chat');
@@ -996,7 +952,7 @@ export function renderFiles(
   if (view.truncated !== undefined && view.truncated > 0) {
     // Report the omitted count so the operator can assess a partial listing.
     const line = el('div', { className: 'browse-notice' },
-      `${view.truncated} more ${view.truncated === 1 ? 'name is' : 'names are'} not shown — this folder is larger than one listing carries.`);
+      `${view.truncated} more ${view.truncated === 1 ? 'name is' : 'names are'} not shown.`);
     line.setAttribute('data-files-truncated', '');
     line.setAttribute('role', 'status');
     noticeSlot.appendChild(line);
@@ -1013,7 +969,7 @@ export function renderFiles(
     renderReader(readerSlot, view, view.file, h);
     return;
   }
-  stopReaderIdle(readerSlot);
+  stopReader(readerSlot);
   readerSlot.replaceChildren();
 
   // Listing rows hold no draft input. Rebuild from retained listing state so
@@ -1024,13 +980,9 @@ export function renderFiles(
   for (const e of view.entries) entriesSlot.appendChild(entryRow(view, e, now, h));
 
   if (view.loading === true) {
-    const wait = el('div', { className: 'browse-loading' }, 'Loading…');
+    const wait = el('div', { className: 'browse-loading' }, LOADING);
     wait.setAttribute('role', 'status');
     entriesSlot.appendChild(wait);
-  } else if (view.entries.length === 0 && view.error === undefined) {
-    // Distinguish a loaded empty folder from a screen that failed to render.
-    const none = el('div', { className: 'browse-loading' }, 'Nothing in this folder.');
-    none.setAttribute('data-files-empty', '');
-    entriesSlot.appendChild(none);
   }
+  // An empty folder says nothing: folders and files are the computer's own things, not Tunel's.
 }

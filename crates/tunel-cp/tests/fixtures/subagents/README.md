@@ -2,11 +2,21 @@
 
 Unsuffixed files are cut from captures of 17 October 2026 (Claude Code 2.1.296 on
 haiku, Codex CLI 0.162.1 on gpt-6-luna), one capture per case. Files suffixed
-`-2.1.304` / `-0.163.0` are the same cases cut the same way (run `r1`) from captures of 20 October 2026. Both
-sets stay: stored records were written by the older versions.
+`-2.1.304` / `-0.163.0` are the same cases cut the same way (run `r1`) from captures of 20 October 2026. Every
+set stays: stored records were written by the older versions.
 Claude files are the harness's raw `stream-json` stdout. Codex files keep only
 the app-server's notifications and requests: the capture's replies to its own
 polling are not what a shim reads. Refresh them by re-capturing the same cases after a harness update.
+Every Claude task's `output_file` sits under `/tmp/claude-1000/`, not the
+capture machine's user id.
+
+Files suffixed `-0.172.0` are seven sub-agent endings captured on 30 November
+2026 (Codex CLI 0.172.0 on gpt-6-luna): `complete`, `parent-interrupt`,
+`interrupt-agent`, `followup-completed`, `followup-interrupted`,
+`followup-unloaded` and `evict`. They hold notifications only. Each working
+directory reads `/work/<case>`, and installation and server ids read
+`[redacted:<hash>]`. The final state each child's row reaches is pinned in
+`ENDINGS_0_172` (`src/bin/harness/codex/session/tests/replay.rs`).
 
 `codex/large-child.jsonl` (0.34 MB, ten lines) is cut from run `run4` of a
 capture of 14 November 2026 (Codex CLI

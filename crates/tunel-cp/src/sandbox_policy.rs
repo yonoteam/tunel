@@ -90,7 +90,6 @@ pub fn test_only_refusal(unit: &str) -> Result<(), SandboxUnavailable> {
     }
 }
 
-/// Refuses while a switch file exists at `path`.
 #[cfg(debug_assertions)]
 fn refusal_named_by(path: Option<&std::ffi::OsStr>, unit: &str) -> Result<(), SandboxUnavailable> {
     match path {
@@ -104,7 +103,6 @@ fn refusal_named_by(path: Option<&std::ffi::OsStr>, unit: &str) -> Result<(), Sa
 }
 
 impl SandboxUnavailable {
-    /// Whether `err`, or any cause in its chain, is a `SandboxUnavailable`.
     pub fn in_chain(err: &anyhow::Error) -> bool {
         err.chain().any(|cause| cause.is::<SandboxUnavailable>())
     }

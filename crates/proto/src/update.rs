@@ -134,7 +134,7 @@ pub struct DeployCard {
     #[serde(default, skip_serializing_if = "is_false")]
     pub watchdog: bool,
     /// True when the previous install ended in a failed rollback and no
-    /// later install has been confirmed since. Absent parses as false.
+    /// later install has been confirmed since.
     #[serde(default, skip_serializing_if = "is_false")]
     pub previous_rollback_failed: bool,
 }
@@ -159,8 +159,9 @@ impl ServerPayload for DeployCard {
     }
 }
 
-/// Whether `s` has the shape of a hex-encoded SHA-256 digest: 64 characters,
-/// each `0`-`9` or `a`-`f`. Checked here rather than by later readers of
+pub const SHA256_HEX_LEN: usize = 64;
+
+/// Checked here rather than by later readers of
 /// `bundle_sha256`, because the card is what the operator is shown as the
 /// complete statement of what an approval authorizes, and a card whose hash
 /// has the wrong length must never reach a device. Uppercase is refused
@@ -168,7 +169,7 @@ impl ServerPayload for DeployCard {
 /// case-insensitively everywhere the hash is matched against quarantine's
 /// record, and refusing uppercase removes that requirement.
 fn is_lowercase_sha256_hex(s: &str) -> bool {
-    s.len() == 64
+    s.len() == SHA256_HEX_LEN
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
@@ -190,8 +191,6 @@ pub enum DeployOutcome {
     Withdrawn,
 }
 
-/// The answer to a committed deploy: which request, which staging attempt,
-/// what happened, and a line describing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployResult {
     /// The card this answers. Required and checked non-empty, for the reason
@@ -211,19 +210,97 @@ pub struct DeployResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub candidate_build: Option<String>,
-    /// Why a `rolled_back` outcome happened: `no_device_reached` or
-    /// `install_failed`. Free text on the wire, like `message`, so a word
-    /// added later does not make the whole result unparseable.
+    /// Why the outcome happened, as one word of [`deploy_reason`]: a word of
+    /// [`deploy_reason::REFUSED`] for `refused`, a word of
+    /// [`deploy_reason::ROLLBACK`] for `rolled_back` and `rollback_failed`.
+    /// The app draws its own sentence for the word and keeps `message` as
+    /// the detail behind it. Open text on the wire, like `message`, so a
+    /// word added later does not make the whole result unparseable; a reader
+    /// treats an absent or unknown word as no word. `install_failed` is the
+    /// catch-all every older updater sends for any failed install, and a
+    /// reader keeps a sentence for it.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
         skip_serializing_if = "Option::is_none"
     )]
     pub reason: Option<String>,
-    /// True when an earlier rollback failure is still outstanding. Absent
-    /// reads as false, and false is omitted.
     #[serde(default, skip_serializing_if = "is_false")]
     pub outstanding_rollback_failure: bool,
+}
+
+/// The closed words [`DeployResult::reason`] carries. Each names one cause
+/// the app has a fixed sentence for, so the updater's free-text `message`
+/// never has to be the line the operator reads.
+pub mod deploy_reason {
+    /// `tunneld` has no updater configured to hand the approval to.
+    pub const NO_UPDATER: &str = "no_updater";
+    /// The stage's approval window had closed.
+    pub const EXPIRED: &str = "expired";
+    /// The request was already approved once; an approval is single-use.
+    pub const ALREADY_USED: &str = "already_used";
+    /// The request names no pending stage.
+    pub const NOT_WAITING: &str = "not_waiting";
+    /// No pinned deploy key verifies the approval, or none is pinned.
+    pub const KEY_NOT_TRUSTED: &str = "key_not_trusted";
+    /// The approval's payload could not be read.
+    pub const INVALID: &str = "invalid";
+    /// The approval's hash or serial differs from the staged bundle's.
+    pub const MISMATCH: &str = "mismatch";
+    /// The updater's own store failed while handling the approval.
+    pub const INTERNAL: &str = "internal";
+    /// A root command holds the updater's slot.
+    pub const ROOT_RUNNING: &str = "root_running";
+    /// An earlier install is still waiting for its confirmation.
+    pub const PREVIOUS_PENDING: &str = "previous_pending";
+    /// The running build could not be copied aside before the install.
+    pub const NOT_COPIED: &str = "not_copied";
+    /// The updater's install record could not be written.
+    pub const RECORD_UNSAVED: &str = "record_unsaved";
+    /// The approved bundle could not be unpacked; nothing was written.
+    pub const NOT_UNPACKED: &str = "not_unpacked";
+
+    /// No device confirmed the new build within the commit window.
+    pub const NO_DEVICE_REACHED: &str = "no_device_reached";
+    /// Any failed install, from an updater older than the finer words below.
+    pub const INSTALL_FAILED: &str = "install_failed";
+    /// Some files of the new build could not be written.
+    pub const FILES_NOT_WRITTEN: &str = "files_not_written";
+    /// A daemon restart failed or overran its limit.
+    pub const RESTART_FAILED: &str = "restart_failed";
+    /// The install stopped before it finished (the installer ended, or the
+    /// updater itself stopped).
+    pub const INSTALL_INTERRUPTED: &str = "install_interrupted";
+    /// The updater's install record could not be read.
+    pub const RECORD_UNREADABLE: &str = "record_unreadable";
+
+    /// Every word a `refused` result carries.
+    pub const REFUSED: &[&str] = &[
+        NO_UPDATER,
+        EXPIRED,
+        ALREADY_USED,
+        NOT_WAITING,
+        KEY_NOT_TRUSTED,
+        INVALID,
+        MISMATCH,
+        INTERNAL,
+        ROOT_RUNNING,
+        PREVIOUS_PENDING,
+        NOT_COPIED,
+        RECORD_UNSAVED,
+        NOT_UNPACKED,
+    ];
+
+    /// Every word a `rolled_back` or `rollback_failed` result carries.
+    pub const ROLLBACK: &[&str] = &[
+        NO_DEVICE_REACHED,
+        INSTALL_FAILED,
+        FILES_NOT_WRITTEN,
+        RESTART_FAILED,
+        INSTALL_INTERRUPTED,
+        RECORD_UNSAVED,
+        RECORD_UNREADABLE,
+    ];
 }
 
 impl ServerPayload for DeployResult {
@@ -283,7 +360,6 @@ pub enum UpdaterToTun {
     /// A resident's request to run one command as root, for the phone to
     /// approve or decline.
     RootCard(RootCard),
-    /// What became of a root request.
     RootResult(RootResult),
 }
 
@@ -460,9 +536,10 @@ pub const ROOT_INNER_ACTION: &str = "tunel.root.inner/1";
 
 /// The maximum size of a serialized [`RootCard`]. The phone shows the whole
 /// command, so a command too long to show in full is refused rather than
-/// shortened. Well below [`crate::frame::MAX_FRAME_BYTES`], leaving room for
-/// the envelope.
+/// shortened.
 pub const ROOT_CARD_MAX_BYTES: usize = 16 * 1024;
+// Leaves room in a frame for the envelope.
+const _: () = assert!(ROOT_CARD_MAX_BYTES < crate::frame::MAX_FRAME_BYTES);
 
 /// The canonical bytes a root approval's inner signature covers: the request
 /// id, the argument list and the folder, under [`ROOT_INNER_ACTION`]. Built
@@ -505,7 +582,6 @@ impl RootCard {
     }
 }
 
-/// The outcome of a root request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootOutcome {
@@ -526,7 +602,6 @@ pub enum RootOutcome {
 pub struct RootResult {
     pub request_id: String,
     pub outcome: RootOutcome,
-    /// The command's exit status, when it ran.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",

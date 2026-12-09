@@ -22,5 +22,6 @@ third-party tools that Tunel only attaches to.
 
 ## More detail
 
-`docs/security.md` describes the threat model, how keys are stored and which
-advisories are accepted on purpose. Please read it before reporting.
+`docs/security.md` describes the threat model, how keys are stored and the
+dependency advisory policy, which accepts no exceptions. Please read it before
+reporting.

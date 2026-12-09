@@ -23,7 +23,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// [`RevokeOutcome::HelperSaid`]: they describe tunnel failures rather
 /// than this daemon's admission failures and require different remedies.
 pub const REFUSED_SELF: &str = "self";
-/// No enrolled record carries the target id.
 pub const REFUSED_UNKNOWN_DEVICE: &str = "unknown-device";
 /// The registry could not open, the target has no tunnel address, or the
 /// requester is no longer enrolled. All prevent identifying a peer safely
@@ -98,9 +97,9 @@ pub async fn run(
         return RevokeOutcome::Refused(REFUSED_SELF);
     }
 
-    // Keep the registry in a block with no await after construction. Its
-    // file lock lasts until drop: two live registries for one path deadlock,
-    // and holding one across an await blocks other writers during the wait.
+    // A registry's file lock lasts until drop: two live registries for one
+    // path deadlock, and holding one across an await blocks other writers
+    // during the wait.
     let request = {
         let _guard = app.registry_lock.lock().await;
         let registry = match Registry::load_or_create(&app.registry_path) {

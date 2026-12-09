@@ -41,7 +41,7 @@ const catalog = JSON.parse(arg('--catalog') ?? '[]');
 const runName = (name) => (name.includes(':') ? `${name}-cloud` : `${name}:cloud`);
 const known = (name) => models.includes(name) || catalog.some((c) => runName(c) === name);
 const journal = arg('--journal');
-/** The window every model is served with. Ollama's own default. */
+/** Ollama's own default. */
 const WINDOW = 4096;
 const loaded = new Set();
 

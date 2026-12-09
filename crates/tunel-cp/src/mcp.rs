@@ -60,16 +60,16 @@ pub const CODEX_MCP_ADOPTION_ENABLED: bool = true;
 /// Claude versions whose correlated transcript echo has been measured.
 ///
 /// 2.1.312 was recorded with `--replay-user-messages`, an exact UUID and
-/// payload match, and a marker-only negative control. A message to a version
-/// not named here settles at the transport outcome. A binary naming itself
-/// Claude Code does not show that it echoes messages this way.
-const CLAUDE_CORRELATED_ECHO_ACCEPTANCE_VERSIONS: &[&str] = &["2.1.312"];
+/// payload match, and a marker-only negative control. 2.1.332 was recorded
+/// echoing every input line as a `type:"user"` record with `isReplay: true`
+/// and the same content. A message to a version not named here settles at the
+/// transport outcome. A binary naming itself Claude Code does not show that it
+/// echoes messages this way.
+const CLAUDE_CORRELATED_ECHO_ACCEPTANCE_VERSIONS: &[&str] = &["2.1.312", "2.1.332"];
 /// Names the fake Claude fixture for the debug-only end-to-end composition
 /// story. Release builds ignore this variable.
 pub const TEST_ONLY_CLAUDE_ECHO_FIXTURE_ENV: &str = "TUNEL_TEST_CLAUDE_CORRELATED_ECHO_FIXTURE";
 
-/// Whether this exact Claude CLI version is listed as having a measured
-/// correlated echo. An unknown version (`None`) returns false.
 pub fn claude_correlated_echo_acceptance_enabled(version: Option<&str>) -> bool {
     version.is_some_and(|version| CLAUDE_CORRELATED_ECHO_ACCEPTANCE_VERSIONS.contains(&version))
 }
@@ -119,7 +119,7 @@ pub fn launch_resident_delegation_enabled() -> bool {
 }
 
 /// Enables the real private MCP relay only for an explicit fake-harness
-/// walkthrough. Release builds always return false.
+/// walkthrough.
 pub fn synthetic_mcp_relay_enabled() -> bool {
     cfg!(debug_assertions)
         && std::env::var_os(TEST_ONLY_MCP_RELAY_ENV).is_some_and(|value| value == "1")
@@ -590,7 +590,6 @@ pub fn relay_call(path: &Path, request: McpRequest) -> anyhow::Result<McpRespons
     relay_call_with_id(path, &request_id, request)
 }
 
-/// Calls the private relay with an existing correlation id.
 pub fn relay_call_with_id(
     path: &Path,
     request_id: &str,
@@ -703,7 +702,6 @@ fn read_bounded_line_with_hook(
     }
 }
 
-/// Serializes a JSON line into a buffer that cannot grow beyond `limit`.
 pub fn bounded_json_line<T: Serialize>(value: &T, limit: usize) -> anyhow::Result<Vec<u8>> {
     let mut writer = BoundedBuffer {
         bytes: Vec::new(),
@@ -842,9 +840,9 @@ fn bridge_message(message: &Value, socket: &Path) -> Option<Value> {
             "id":id,
             "result":{"content":[{"type":"text","text":json!({"operation_id":operation_id,"state":state}).to_string()}]}
         })),
-        Ok(McpResponse::Residents { residents }) => Some(json!({
+        Ok(McpResponse::Residents { residents, next }) => Some(json!({
             "jsonrpc":"2.0", "id":id,
-            "result":{"content":[{"type":"text","text":serde_json::to_string(&residents).expect("resident summaries serialize")}]}
+            "result":{"content":[{"type":"text","text":resident_page_text(&residents, next.as_deref())}]}
         })),
         Ok(response @ McpResponse::CoordinatorMessage { .. }) => Some(json!({
             "jsonrpc":"2.0", "id":id,
@@ -854,6 +852,20 @@ fn bridge_message(message: &Value, socket: &Path) -> Option<Value> {
             "jsonrpc":"2.0", "id":id, "result":{"tools":tools}
         })),
         Err(err) => Some(rpc_error(id, -32002, &err.to_string())),
+    }
+}
+
+/// The text of a `list_residents` tool result. A whole list is the bare
+/// array it has always been; a page is `{"residents":[...],"next":"..."}`.
+/// The control plane measures a list with this same function before it sends
+/// it, so the bound it applies is the bound of what the harness receives.
+pub fn resident_page_text(
+    residents: &[crate::adapter::ResidentSummary],
+    next: Option<&str>,
+) -> String {
+    match next {
+        None => serde_json::to_string(residents).expect("resident summaries serialize"),
+        Some(next) => json!({ "residents": residents, "next": next }).to_string(),
     }
 }
 
@@ -898,7 +910,7 @@ pub fn tool_definitions_for(
     }
     if can_initiate {
         tools.splice(0..0, [
-            json!({"name":"list_residents","description":"List residents you may address.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+            json!({"name":"list_residents","description":"List residents you may address, always in the same order. A list too long for one answer comes in pages: the answer then has \"next\", and calling again with after set to that value returns the following page.","inputSchema":{"type":"object","properties":{"after":{"type":"string","description":"The next value from the previous page. Omit it for the first page."}},"additionalProperties":false}}),
             json!({"name":"send_message","description":"Send a message to a resident by its displayed name.","inputSchema":{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string"}},"required":["to","text"],"additionalProperties":false}}),
         ]);
     }
@@ -919,6 +931,11 @@ pub fn tool_definitions_for(
 }
 
 pub fn decode_tool_call(name: &str, arguments: Value) -> anyhow::Result<McpRequest> {
+    // Arguments a tool may omit. Every other declared argument is required.
+    let optional: &[&str] = match name {
+        "list_residents" => &["after"],
+        _ => &[],
+    };
     let expected: &[&str] = match name {
         "list_residents" => &[],
         "send_message" => &["to", "text"],
@@ -931,11 +948,20 @@ pub fn decode_tool_call(name: &str, arguments: Value) -> anyhow::Result<McpReque
     let object = arguments
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("tool arguments must be an object"))?;
-    if object.len() != expected.len() || expected.iter().any(|key| !object.contains_key(*key)) {
+    if expected.iter().any(|key| !object.contains_key(*key))
+        || object
+            .keys()
+            .any(|key| !expected.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
         anyhow::bail!("tool arguments do not match the declared schema for {name}");
     }
     let request = match name {
-        "list_residents" => McpRequest::ListResidents,
+        "list_residents" => match object.get("after") {
+            None => McpRequest::ListResidents,
+            Some(_) => McpRequest::ListResidentsAfter {
+                after: required_string(&arguments, "after")?,
+            },
+        },
         "send_message" => McpRequest::SendMessage {
             to: required_string(&arguments, "to")?,
             text: required_string(&arguments, "text")?,
@@ -1388,7 +1414,6 @@ mod envelope_tests {
     #[test]
     fn meta_loosens_nothing_else_in_the_envelope() {
         let nowhere = Path::new("/nonexistent/relay.sock");
-        // tools/list: only `_meta`, and only as an object.
         for params in [
             json!({"cursor":"x"}),
             json!({"_meta":{}, "cursor":"x"}),
@@ -1405,7 +1430,6 @@ mod envelope_tests {
                 "handler accepted {params}"
             );
         }
-        // tools/call: name and arguments, plus `_meta` and nothing more.
         for params in [
             json!({"name":"list_residents","arguments":{},"_meta":{},"task":{}}),
             json!({"name":"list_residents","arguments":{},"_meta":7}),
@@ -1429,7 +1453,6 @@ mod envelope_tests {
         )
         .unwrap();
         assert_eq!(answer["error"]["code"], -32602, "{answer}");
-        // initialize: `_meta` only as an object, and other keys still refused.
         for params in [
             json!({"protocolVersion":"2025-06-18","_meta":"x"}),
             json!({"protocolVersion":"2025-06-18","_meta":{},"extra":1}),

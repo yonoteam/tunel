@@ -1,11 +1,9 @@
 // @vitest-environment jsdom
-// Verify chat receipts through the app's connection callback and rendered session
-// state. A missed receipt replayed as history must update the same state as a live
+// A missed receipt replayed as history must update the same state as a live
 // receipt. Multiple sends for one model must retain separate outcomes.
 //
-// Mock transport and views to exercise this wiring directly. Return distinct counter
-// nonces from `sendChat` so stale-receipt tests exercise correlation without requiring
-// cryptographic randomness.
+// Return distinct counter nonces from `sendChat` so stale-receipt tests exercise
+// correlation without requiring cryptographic randomness.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -52,7 +50,6 @@ vi.mock('../src/dictation.js', () => ({
 vi.mock('../src/conn.js', () => ({
   Conn: class {
     // Gap tracking is outside this connection mock.
-    noteEvicted(): void {}
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
     subscribe(channel: string, mode: string): void { mocks.subscriptions.push({ channel, mode }); }
@@ -94,7 +91,7 @@ vi.mock('../src/conn.js', () => ({
     sendForget(): string { return ''; }
     hasPendingForget(): boolean { return false; }
     sendNotify(): void {}
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -204,9 +201,6 @@ function deliver(cache: TraceCache, frame: Frame): void {
   vi.advanceTimersToNextFrame();
 }
 
-/** Deliver a history event directly to test the gap catch-up path without a real
- * reconnect.
- */
 function deliverAsCatchUp(cache: TraceCache, frame: Frame): void {
   mocks.onCb!({ kind: 'history', channel: frame.channel, frames: [frame] });
   vi.advanceTimersToNextFrame();
@@ -319,8 +313,8 @@ test('a chat_ack with no model_id is ignored, and the send is still genuinely ou
   });
 });
 
-// Successful receipts clear earlier delivery failures. The resident's reply appears
-// separately in the trace.
+// The resident's reply appears separately in the trace.
+
 test('a chat_ack with delivered:true clears an earlier mark', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'first try');
@@ -419,7 +413,6 @@ test('an independent owner with only fallback activity can open and load its Spa
   expect(sessionState().pane).toBe('spawned');
   expect(sessionState().spawnedPane?.unidentified).toBe(true);
 
-  // Open unidentified activity read-only and return Back to the owner's Spawned pane.
   mocks.subscriptions = [];
   handlers().onOpenSpawnedChild?.('fallback-owner', 'unidentified:fallback-owner');
   expect(mocks.subscriptions).toEqual([{
@@ -579,14 +572,12 @@ test('two sends in flight each get their own outcome, not each other\'s', async 
   const second = nthSent(1);
   expect(first.nonce).not.toBe(second.nonce);
 
-  // The older receipt must not attribute its failure to the newer send.
   deliver(cache, chatAck('m1', first.nonce, false, 'resident m1 is not connected'));
   expect(sessionState().chat).toBeNull();
 
   deliver(cache, chatAck('m1', second.nonce, false, 'still not connected'));
   expect(sessionState().chat).toEqual({ text: 'second try', reason: 'still not connected', nonce: second.nonce });
 
-  // A stale success must not clear the newer send's failure.
   deliver(cache, chatAck('m1', first.nonce, true, null));
   expect(sessionState().chat).toEqual({ text: 'second try', reason: 'still not connected', nonce: second.nonce });
 });
@@ -608,8 +599,6 @@ test('a chat sent with no link is marked undelivered, in the sentence an undeliv
   expect(sessionState().chat?.reason).toBe(status!.reason);
 });
 
-// A pending receipt for an older send must not overwrite feedback for a newer attempt
-// that could not be sent.
 test('an older send answered after a not-sent one leaves the not-sent line standing', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'first');
@@ -648,8 +637,6 @@ test('a message whose receipt never arrives stops waiting for it', async () => {
   expect(mocks.sentChat).toHaveLength(1);
 });
 
-// A late failure receipt replaces unknown delivery status and restores the text as an
-// on-time failure would.
 test('a not-delivered receipt after the deadline draws the ordinary line and gives the words back', async () => {
   const { h, cache } = await openOnModel('m1');
   h.onSend('m1', 'are you there?');

@@ -69,8 +69,6 @@ test('sendRootResponse sends nothing on a wrong PIN or for a card it does not ho
   conn.dispose();
 }, 20_000);
 
-// A decline with no result is reported once after its approval deadline. A timely
-// result cancels that deadline.
 // Mutation: omit the timer in `answerRoot`. No `root-unanswered` event arrives, failing
 // the event assertion after the deadline.
 test('a root answer with no result inside the approval deadline is reported unanswered', async () => {
@@ -98,7 +96,6 @@ test('a root answer with no result inside the approval deadline is reported unan
   }
 });
 
-// Never time out a sent approval because the root command may still be running.
 // Mutation: arm the decline-style deadline for approvals too. A `root-unanswered` event
 // arrives, failing the empty-event assertion.
 test('an approval is not reported unanswered while the command may run', async () => {
@@ -200,7 +197,6 @@ describe('a root card replaced under the same id', () => {
     serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(4, 'root_card', SWAPPED) });
     expect(await pending).toBeNull();
     expect(sent).toHaveLength(0);
-    // Keep the reused id rejected even when either command version is sent again.
     serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(5, 'root_card', SWAPPED) });
     expect(await conn.sendRootResponse({ ...shown, argv: SWAPPED.argv }, 'approve', '1357')).toBeNull();
     serverSend(feed, serverSession, { op: 'frame', frame: rootFrame(6, 'root_card', { ...ROOT_CARD, argv: ['/usr/bin/id'] }) });

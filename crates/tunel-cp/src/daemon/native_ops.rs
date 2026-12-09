@@ -19,6 +19,11 @@ use proto::frame::now_ms;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 
+/// The reason a chat ack carries when the message names a native generation
+/// the session has since replaced. The app maps it to its own words, so its
+/// text is pinned by a generated file the app's tests read.
+pub(crate) const NATIVE_INPUT_STALE: &str = "native input generation is stale";
+
 fn native_capability_allows(
     capabilities: proto::payload::NativeCapabilities,
     command: &crate::adapter::NativeCommand,
@@ -109,7 +114,7 @@ fn validate_native_dispatch(
         anyhow::bail!("native input requires its requested generation");
     }
     if requested_generation.is_some_and(|requested| requested != generation) {
-        anyhow::bail!("native input generation is stale");
+        anyhow::bail!(NATIVE_INPUT_STALE);
     }
     let registry_state = record
         .execution
@@ -302,8 +307,7 @@ impl Cp {
     }
 
     /// Resolves every persisted hard Stop intent, each under the same
-    /// lifecycle claims that Stop and the passive lifecycle writers take. It
-    /// calls the per-owner resolver and does not interpret intents itself.
+    /// lifecycle claims that Stop and the passive lifecycle writers take.
     pub(super) fn reconcile_owner_hard_stop_intents(&self) -> anyhow::Result<()> {
         let owners = self.registry.with(|registry| {
             Ok(registry
@@ -956,10 +960,22 @@ impl Cp {
             harness_session_id: binding.harness_session_id.clone(),
             native_agent_id: binding.native_agent_id.clone(),
         };
-        let Some((native, projection)) = &projected else {
+        let Some((native, projection)) = projected else {
             return Err(NotInOneShot::new()
                 .saying("native store is unavailable")
                 .into());
+        };
+        // The gate is released once the write-entry phase is durable, before
+        // the socket write, so an owner that has stopped reading delays only
+        // its own lifecycle, which this call holds, and not another owner's
+        // native projection. The phase written under the gate is what keeps a
+        // concurrent request from sending a second command.
+        let projection = std::cell::RefCell::new(Some(projection));
+        let gate_held = || {
+            std::cell::Ref::map(projection.borrow(), |held| {
+                held.as_ref()
+                    .expect("the native projection gate is held until the socket write")
+            })
         };
         let (admission, stored) = native
             .lock()
@@ -1051,7 +1067,7 @@ impl Cp {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
                     .prepare_cancellation(
-                        projection,
+                        &gate_held(),
                         &operation_key,
                         requested_generation,
                         nonce,
@@ -1071,24 +1087,32 @@ impl Cp {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("native store lock poisoned"))?
                     .mark_cancellation_write_entered(
-                        projection,
+                        &gate_held(),
                         &operation_key,
                         requested_generation,
                         nonce,
                         owner_epoch,
                         now_ms(),
                     )?;
+                drop(projection.borrow_mut().take());
                 after_write_entry()
             },
             write,
         );
+        // The gate is taken again for the phase written after the write.
+        // `mark_cancellation_sent` revalidates the operation it finds, so a
+        // terminal outcome or retirement applied during the write is kept.
+        let projection = match projection.into_inner() {
+            Some(held) => held,
+            None => native.project(),
+        };
         match result {
             Ok(()) => {
                 if let Some(owner_epoch) = admitted_epoch.get() {
                     match native.lock() {
                         Ok(store) => {
                             if let Err(error) = store.mark_cancellation_sent(
-                                projection,
+                                &projection,
                                 &key,
                                 requested_generation,
                                 nonce,
@@ -1197,6 +1221,32 @@ impl Cp {
             requested_generation,
             nonce,
             before_final_check,
+        )
+    }
+
+    /// Runs native cancellation with `during_write` called inside the socket
+    /// write, before any byte is written, so a test can hold the write open.
+    #[cfg(feature = "testing")]
+    pub(crate) fn cancel_native_with_write_held_for_test(
+        &self,
+        model_id: &str,
+        requested_generation: u64,
+        nonce: &str,
+        during_write: impl FnOnce(),
+    ) -> anyhow::Result<&'static str> {
+        self.cancel_native_with_hooks(
+            model_id,
+            requested_generation,
+            nonce,
+            CancelNativeHooks {
+                before_final_check: || {},
+                after_preparation: || Ok(()),
+                after_write_entry: || Ok(()),
+                write: move |writer: &mut UnixStream, line: &[u8]| {
+                    during_write();
+                    writer.write_all(line).and_then(|()| writer.flush())
+                },
+            },
         )
     }
 

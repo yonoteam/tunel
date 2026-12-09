@@ -26,7 +26,7 @@ pub const RECENT_LIMIT: usize = 5;
 /// The file name, inside the store directory.
 pub const RECENTS_FILE: &str = "launch-recents.json";
 
-/// The file's format version. A file with any other version reads as empty.
+/// A file with any other version reads as empty.
 const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -45,8 +45,7 @@ pub struct RecentModels {
 }
 
 impl RecentModels {
-    /// Loads the lists from the file in `store_dir`. An absent file reads as
-    /// empty. A file that cannot be read or parsed, or has another version,
+    /// A file that cannot be read or parsed, or has another version,
     /// also reads as empty, is logged, and is replaced by the next record.
     pub fn open(store_dir: &Path) -> Self {
         let path = store_dir.join(RECENTS_FILE);
@@ -86,9 +85,6 @@ impl RecentModels {
         state.get(&row.key()).cloned().unwrap_or_default()
     }
 
-    /// Puts `harness_model` at the front of `row`'s list, once, keeping at
-    /// most [`RECENT_LIMIT`], then writes the lists. A failed write is logged
-    /// and the change stays in memory.
     pub fn record(&self, row: LaunchRow, harness_model: &str) {
         let _writing = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {

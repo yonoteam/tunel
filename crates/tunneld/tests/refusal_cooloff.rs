@@ -71,7 +71,6 @@ fn the_set_is_capped_and_evicts_the_oldest() {
     }
 }
 
-/// Repeated refusals for one key must reuse its slot rather than grow storage.
 #[test]
 fn re_noting_a_held_key_does_not_grow_the_set() {
     let refusals = RecentRefusals::new(WINDOW, 4);
@@ -83,7 +82,6 @@ fn re_noting_a_held_key_does_not_grow_the_set() {
     assert_eq!(refusals.len(), 1, "one device took more than one slot");
 }
 
-/// Sweep expired entries on write even when no lookup occurs.
 #[test]
 fn noting_expires_what_has_aged_out() {
     let refusals = RecentRefusals::new(WINDOW, 32);

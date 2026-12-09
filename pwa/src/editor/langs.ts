@@ -26,9 +26,6 @@ const BY_EXTENSION: Record<string, EditorLang> = {
   css: 'css', json: 'json', toml: 'toml', py: 'python', sh: 'shell',
 };
 
-/// The language a file is highlighted as, from its extension. Case is ignored
-/// (`README.MD` is Markdown). A name with no extension, or a dot file such as
-/// `.md` with nothing before the dot, is plain text.
 export function langFor(path: string): EditorLang {
   const name = path.slice(path.lastIndexOf('/') + 1);
   const dot = name.lastIndexOf('.');

@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# A Claude resident gets its MCP relay only when the binary answers
+# `--version` the way Claude Code does. This version enables no other
+# version-gated behaviour.
+if [ "${1:-}" = "--version" ]; then
+    printf '%s\n' '0.0.0-relay-fixture (Claude Code)'
+    exit 0
+fi
+
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"relay-probe-session"}'
 python3 - "$TUNEL_MCP_RELAY_SOCKET" "$PWD/relay-peer.pid" "$PWD/relay-peer-model" "$PWD/adapter.path" <<'PY'
 import json, os, socket, sys

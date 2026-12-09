@@ -31,8 +31,7 @@ sw.addEventListener('activate', (e) => {
   );
 });
 export function handleFetch(ev: FetchEvent) {
-  // Use cached shell assets, then the network. Bypass WebSockets, previews,
-  // and dictation. Preview URLs authorize access by token possession and
+  // Preview URLs authorize access by token possession and
   // responses specify `no-store`. Only `ASSETS` populate this cache, with no
   // runtime `cache.put`, but keep the exclusion so future caching changes
   // cannot persist preview content.

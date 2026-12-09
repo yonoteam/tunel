@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use proto::harness::{Harness, Provider};
 use proto::payload::{LaunchModelEntry, ModelPlace};
+use tunel_cp::launch_models::claude::{parse_catalog, CatalogEntry};
 use tunel_cp::launch_models::recents::{RecentModels, RECENTS_FILE, RECENT_LIMIT};
 use tunel_cp::launch_models::{LaunchModels, LaunchRow, OllamaSource, HARNESS_MODELS};
 use tunel_cp::ollama::Limits;
@@ -53,6 +54,26 @@ const CLOUD_ONLY_TAGS: &str = r#"{"models":[
 /// test deduplication.
 const CATALOGUE: &str = r#"{"models":[{"name":"gpt-oss:120b"},{"name":"deepseek-v4-pro"}]}"#;
 
+/// Claude 2.1.332's `list_models` answer, the `models` array only.
+const CATALOGUE_2_1_332: &str = include_str!("fixtures/claude-catalog-2.1.332.json");
+
+/// The catalogue's `(value, label)` pairs, in Claude's order.
+const CATALOGUE_ROWS: [(&str, &str); 13] = [
+    ("opus", "Opus 5.5"),
+    ("fable", "Fable 5.2"),
+    ("sonnet", "Sonnet 5.5"),
+    ("haiku", "Haiku 5.5"),
+    ("claude-fable-5-1", "Fable 5.1"),
+    ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+    ("claude-sonnet-5", "Sonnet 5"),
+    ("claude-opus-5", "Opus 5"),
+    ("claude-fable-5", "Fable 5"),
+    ("claude-opus-4-8", "Opus 4.8"),
+    ("claude-opus-4-7", "Opus 4.7"),
+    ("claude-opus-4-6", "Opus 4.6"),
+    ("claude-sonnet-4-6", "Sonnet 4.6"),
+];
+
 fn clock() -> i64 {
     1_000_000
 }
@@ -86,12 +107,13 @@ fn read_head(conn: &mut TcpStream) {
     }
 }
 
-/// Release the bound port to obtain an address expected to refuse connections.
+/// An address that refuses connections for the rest of the process. A
+/// dropped listener would free its port for another parallel test's fake
+/// server to bind, so the held socket is leaked: callers pass the URL on as a
+/// plain string, and the process ends with the test.
 fn closed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    base
+    let held = Box::leak(Box::new(proto::testing::RefusedAddr::new()));
+    held.url()
 }
 
 struct Setup {
@@ -143,9 +165,39 @@ impl Setup {
         path.display().to_string()
     }
 
+    /// Answers the first stdin line with `reply` and keeps stdin open, as
+    /// Claude does for a control request.
+    fn claude(&self, reply: &str) -> String {
+        self.claude_named("claude", reply)
+    }
+
+    fn claude_named(&self, name: &str, reply: &str) -> String {
+        let reply_file = self.path(&format!("{name}-reply.json"));
+        std::fs::write(&reply_file, format!("{}\n", reply.trim_end())).unwrap();
+        let path = self.path(name);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 IFS= read -r line\n\
+                 cat '{}'\n\
+                 exec cat >/dev/null\n",
+                reply_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
     fn probe(&self, codex_bin: String) -> UsageProbeConfig {
+        self.probe_with(self.claude(CATALOGUE_2_1_332), codex_bin)
+    }
+
+    fn probe_with(&self, claude_bin: String, codex_bin: String) -> UsageProbeConfig {
         UsageProbeConfig::new(
-            "claude-is-not-asked".into(),
+            claude_bin,
             codex_bin,
             self.path("usage-probe"),
             self.path("codex-home"),
@@ -196,15 +248,199 @@ fn row_keys_are_the_harness_word_and_the_provider() {
     assert_eq!(OLLAMA.key(), "codex/ollama");
 }
 
+fn catalogue_entries() -> Vec<LaunchModelEntry> {
+    CATALOGUE_ROWS
+        .iter()
+        .map(|(value, label)| entry(value, label, None))
+        .collect()
+}
+
 #[test]
-fn claude_offer_is_the_four_aliases_with_opus_as_default() {
+fn parse_catalog_reads_the_2_1_332_catalogue() {
+    let reply: serde_json::Value = serde_json::from_str(CATALOGUE_2_1_332).unwrap();
+    let catalog = parse_catalog(&reply).expect("a usable catalogue");
+    assert!(catalog.read);
+    let pairs: Vec<(&str, &str)> = catalog
+        .entries
+        .iter()
+        .map(|e| (e.value.as_str(), e.label.as_str()))
+        .collect();
+    assert_eq!(pairs, CATALOGUE_ROWS);
+    assert_eq!(
+        catalog.entries[0],
+        CatalogEntry {
+            value: "opus".into(),
+            label: "Opus 5.5".into(),
+            resolved: Some("claude-opus-5-5".into()),
+        }
+    );
+    assert_eq!(catalog.default.as_deref(), Some("opus"));
+}
+
+/// The rows Claude 2.1.332 answered, cut to what the parser reads, wrapped as
+/// a `list_models` reply.
+fn reply_with(models: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "tunel-list-models",
+        "response": {"models": models}}})
+}
+
+#[test]
+fn parse_catalog_without_models_or_usable_rows_is_none() {
+    let usable = serde_json::json!([{"value": "opus", "displayName": "Opus 5.5", "resolvedModel": "claude-opus-5-5"}]);
+    assert!(parse_catalog(&reply_with(usable.clone())).is_some());
+    let cases = [
+        (
+            "an error",
+            serde_json::json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": "tunel-list-models", "error": "Unknown subtype"}}),
+        ),
+        (
+            "another request's answer",
+            serde_json::json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "tunel-usage-0", "response": {"models": usable}}}),
+        ),
+        (
+            "not a control response",
+            serde_json::json!({"type": "result", "response": {
+            "subtype": "success", "request_id": "tunel-list-models", "response": {"models": usable}}}),
+        ),
+        ("no models", reply_with(serde_json::Value::Null)),
+        (
+            "models not an array",
+            reply_with(serde_json::json!({"opus": {}})),
+        ),
+        ("an empty catalogue", reply_with(serde_json::json!([]))),
+        (
+            "only the default row and empty values",
+            reply_with(serde_json::json!([
+            {"value": "default", "displayName": "Default (recommended)", "resolvedModel": "claude-opus-5-5"},
+            {"value": "", "displayName": "Nothing", "resolvedModel": "claude-x"},
+            {"displayName": "No value", "resolvedModel": "claude-y"}])),
+        ),
+        (
+            "used rows all lacking resolvedModel",
+            reply_with(serde_json::json!([
+            {"value": "default", "resolvedModel": "claude-opus-5-5"},
+            {"value": "opus", "displayName": "Opus 5.5"},
+            {"value": "sonnet", "displayName": "Sonnet 5.5", "resolvedModel": ""}])),
+        ),
+    ];
+    for (why, reply) in cases {
+        assert_eq!(parse_catalog(&reply), None, "{why}");
+    }
+}
+
+#[test]
+fn parse_catalog_labels_defaults_and_duplicates() {
+    let catalog = parse_catalog(&reply_with(serde_json::json!([
+        {"value": "default", "displayName": "Default", "resolvedModel": "claude-sonnet-5-5"},
+        {"value": "opus", "displayName": "Opus 5.5", "resolvedModel": "claude-opus-5-5"},
+        {"value": "claude-sonnet-5-5", "displayName": "", "resolvedModel": "claude-sonnet-5-5"},
+        {"value": "sonnet", "displayName": "Sonnet 5.5", "resolvedModel": "claude-sonnet-5-5"},
+        {"value": "opus", "displayName": "Opus again", "resolvedModel": "claude-opus-5-5"},
+        {"value": "haiku", "displayName": "Haiku 5.5"}])))
+    .unwrap();
+    let pairs: Vec<(&str, &str, Option<&str>)> = catalog
+        .entries
+        .iter()
+        .map(|e| (e.value.as_str(), e.label.as_str(), e.resolved.as_deref()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("opus", "Opus 5.5", Some("claude-opus-5-5")),
+            (
+                "claude-sonnet-5-5",
+                "claude-sonnet-5-5",
+                Some("claude-sonnet-5-5")
+            ),
+            ("sonnet", "Sonnet 5.5", Some("claude-sonnet-5-5")),
+            ("haiku", "Haiku 5.5", None),
+        ]
+    );
+    // The first used row resolving to the default row's model.
+    assert_eq!(catalog.default.as_deref(), Some("claude-sonnet-5-5"));
+
+    // No default row: `opus` when it is offered, otherwise none.
+    let no_default = |rows| parse_catalog(&reply_with(rows)).unwrap().default;
+    assert_eq!(
+        no_default(serde_json::json!([
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-5"}]))
+        .as_deref(),
+        Some("opus")
+    );
+    assert_eq!(
+        no_default(serde_json::json!([
+            {"value": "default", "resolvedModel": "claude-gone-1"},
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5"}])),
+        None
+    );
+}
+
+#[test]
+fn claude_offer_is_the_catalogue_by_name_with_opus_as_default() {
     let s = Setup::new();
     let offer = s.models(closed_port()).offer(CLAUDE, clock);
-    let want: Vec<_> = HARNESS_MODELS.iter().map(|a| entry(a, a, None)).collect();
-    assert_eq!(offer.models, want);
+    assert_eq!(offer.models, catalogue_entries());
     assert_eq!(offer.default.as_deref(), Some("opus"));
     assert!(offer.complete);
     assert!(!offer.unreachable);
+}
+
+/// A Claude that answers no usable catalogue (absent, an error, rows without
+/// `resolvedModel`) still offers the four names the switch has always
+/// accepted. The offer is incomplete, so a launch naming another model is not
+/// refused.
+#[test]
+fn a_claude_without_a_catalogue_offers_the_four_names() {
+    let s = Setup::new();
+    let codex = s.codex(MODEL_LIST_REPLY);
+    let error = r#"{"type":"control_response","response":{"subtype":"error","request_id":"tunel-list-models","error":"Unknown subtype: list_models"}}"#;
+    let unresolved = r#"{"type":"control_response","response":{"subtype":"success","request_id":"tunel-list-models","response":{"models":[{"value":"opus","displayName":"Opus"}]}}}"#;
+    let missing = s.path("no-claude-here").display().to_string();
+    for (why, claude_bin) in [
+        ("not installed", missing),
+        ("an error", s.claude_named("claude-error", error)),
+        (
+            "no resolvedModel",
+            s.claude_named("claude-unresolved", unresolved),
+        ),
+    ] {
+        let models = LaunchModels::new(
+            s.probe_with(claude_bin, codex.clone()),
+            &s.store(),
+            s.ollama(closed_port(), None),
+        );
+        let answer = models.answer(CLAUDE, "n", clock);
+        let want: Vec<_> = HARNESS_MODELS.iter().map(|a| entry(a, a, None)).collect();
+        assert_eq!(answer.models, want, "{why}");
+        assert_eq!(answer.default.as_deref(), Some("opus"), "{why}");
+        assert!(!answer.unreachable, "{why}");
+        let offer = models.offer(CLAUDE, clock);
+        assert!(!offer.complete, "{why}");
+        assert!(
+            models.check_offered(CLAUDE, "claude-opus-4-8").is_ok(),
+            "{why}: an incomplete offer refused a launch"
+        );
+    }
+}
+
+/// The wheel opens on the newest offered recent, otherwise on the default.
+/// The offer carries both, and `openingId` in the app picks between them.
+#[test]
+fn the_wheel_opens_on_a_saved_recent_and_otherwise_on_opus() {
+    let s = Setup::new();
+    let models = s.models(closed_port());
+    let fresh = models.answer(CLAUDE, "n1", clock);
+    assert!(fresh.recent.is_empty());
+    assert_eq!(fresh.default.as_deref(), Some("opus"));
+    models.record(CLAUDE, "claude-opus-4-8");
+    let used = models.answer(CLAUDE, "n2", clock);
+    assert_eq!(used.recent, ["claude-opus-4-8"]);
+    let opened = used.models.iter().find(|m| m.id == used.recent[0]).unwrap();
+    assert_eq!(opened.label, "Opus 4.8");
 }
 
 #[test]
@@ -394,7 +630,7 @@ fn an_answer_carries_its_nonce_the_offer_and_the_default() {
     let models = s.models(closed_port());
     let answer = models.answer(CLAUDE, "n-1", clock);
     assert_eq!(answer.nonce, "n-1");
-    assert_eq!(ids(&answer.models), HARNESS_MODELS);
+    assert_eq!(answer.models, catalogue_entries());
     assert_eq!(answer.default.as_deref(), Some("opus"));
     assert!(answer.recent.is_empty());
     assert!(!answer.unreachable);

@@ -1,7 +1,8 @@
+import { diagnosticsMessage } from './diagnostics/recorder.js';
+import { DIAG_OLDER_SERVER_REFUSAL, type DiagPiece, type LinkEvent } from './diagnostics/schema.js';
 import { XXInitiator, IKInitiator, Session } from './noise.js';
 import { encodeClient, encodeHello, decodeServer, PROTO_V, type Frame, type PairPayload, type PairRequestPayload, type DeviceRow, type UsageLimits, type LaunchModelsAnswer } from './wire.js';
-import { rejoin as rejoinPure, type Pieces } from './conn-rejoin.js';
-import { nextAsk, advance as advancePure, boundedAsk, type Gap } from './conn-gap.js';
+import { rejoin as rejoinPure, isUnjoinedBody, type Pieces } from './conn-rejoin.js';
 import { correlate, PendingRequests } from './conn-correlate.js';
 import { type ConnCore } from './conn-core.js';
 import { ConnFiles } from './conn-files.js';
@@ -87,7 +88,7 @@ export interface Transport {
   send(data: Uint8Array | string): void;
   onBinary(cb: (b: Uint8Array) => void): void;
   onText(cb: (t: string) => void): void;
-  onClose(cb: () => void): void;
+  onClose(cb: (code?: number) => void): void;
   close(): void;
 }
 
@@ -95,6 +96,24 @@ export type StopMode = 'interrupt' | 'stop';
 /** The result type preserves unknown control-plane outcome strings so the operator can
  * still read a result from a newer server. */
 export type StopResult = 'stopped' | 'interrupted' | 'failed' | 'not-found' | string;
+
+type RangeOwner = 'refetch' | 'window';
+
+export type HistoryPage =
+  | { kind: 'page'; frames: Frame[]; last?: Frame; correlated: boolean }
+  | { kind: 'unanswered' | 'unavailable' | 'cancelled' | 'nonadvancing' };
+
+interface RangeAsk {
+  channel: string;
+  from: number;
+  to: number;
+  fromPart: number;
+  owner: RangeOwner;
+  answered?: (reply: HistoryPage) => void;
+  sent?: () => void;
+  disconnected?: () => void;
+  signal?: AbortSignal;
+}
 
 export type ConnEvent =
   | { kind: 'status'; state: 'connecting' | 'live' | 'reconnecting' | 'unpaired' }
@@ -125,18 +144,16 @@ export type ConnEvent =
       | { kind: 'ids'; topId: string; ids: readonly string[] } }
   | { kind: 'finished-children'; answer: FinishedChildrenAnswer }
   | { kind: 'finished-children-unanswered'; nonce: string }
-  // The `evicted` flag identifies a gap caused by this device's cache
-  // dropping live records, rather than server replay or pagination.
-  | { kind: 'gap'; channel: string; from: number; to: number; count: number; evicted?: true }
-  // Close the marker after all requested frames arrive or the server
-  // has no more. Do not keep offering expansion that cannot fetch anything.
-  | { kind: 'gap-closed'; channel: string }
+  | { kind: 'history-ready'; channel: string }
   | { kind: 'history'; channel: string; frames: Frame[] }
   // An unanswered stop must become a visible unacknowledged outcome
   // rather than a perpetual spinner: termination has not been confirmed.
   | {
       kind: 'stop'; modelId: string; nonce: string; mode: StopMode;
-      state: 'pending' | 'acknowledged' | 'unacknowledged'; result?: StopResult;
+      // `not-sent`: the request never left the phone (no link). Its nonce is
+      // local to this attempt, so it has its own dismissal and replaces an
+      // older outcome.
+      state: 'pending' | 'acknowledged' | 'unacknowledged' | 'not-sent'; result?: StopResult;
     }
   | { kind: 'heartbeat-lost' }
   | { kind: 'heartbeat-ok' }
@@ -154,6 +171,7 @@ export type ConnEvent =
   // read answers to Files through `about`. An arrived but unreadable answer
   // is distinct from timeout. Keep general stream, kind and version errors
   // unscoped so they do not falsely attribute failure to a valid folder.
+  | { kind: 'diagnostics-refused' }
   | { kind: 'error'; message: string; about?: 'listing' | 'files' }
   // A listing refusal carries display text and empty entries. Older
   // servers can omit root and occupancy, so the view falls back to one
@@ -161,7 +179,7 @@ export type ConnEvent =
   | {
       kind: 'listing'; path: string; parent: string | null; root?: string;
       here_sessions?: number;
-      entries: { name: string; sessions: number; modified: number }[]; error?: string;
+      entries: { name: string; sessions: number; modified: number }[]; error?: string; reason?: string;
     }
   // Track launches from send so a missing answer becomes a visible
   // outcome instead of leaving an indefinite pending request.
@@ -175,7 +193,8 @@ export type ConnEvent =
   // so the operator still receives the result.
   | {
       kind: 'resume'; modelId: string; nonce: string;
-      state: 'pending' | 'acknowledged' | 'unacknowledged';
+      // `not-sent`: as for stop.
+      state: 'pending' | 'acknowledged' | 'unacknowledged' | 'not-sent';
       result?: 'resumed' | 'not-found' | 'already-running' | 'starting' | 'handing-off' | 'in-use'
         | 'no-session' | 'unreachable' | 'failed' | string;
     }
@@ -268,17 +287,15 @@ export type ConnEvent =
   // do not store it: it is a bearer credential with limited validity, so
   // replaying it could open an expired URL.
   | { kind: 'preview-ready'; modelId: string; token: string; previewKind: 'pdf' }
-  // Report both a missing preview answer and a matching `request_refused`
-  // through this event so the preview cannot wait indefinitely. An unavailable
-  // handoff socket, no free worker, a rejected path or a failed descriptor
-  // handoff is diagnosed in the server log. None supplies a preview-specific
-  // failure cause to the phone, though socket and worker refusals can return
-  // a generic refusal that ends the wait early.
+  | { kind: 'preview-refused'; modelId: string; path: string; reason: string }
+  // Missing replies and generic refusals from older servers keep the
+  // existing unanswered outcome.
   | { kind: 'preview-unanswered'; modelId: string; path: string }
   // The `started` flag determines whether to reload the app frame.
   // The reply's correlated nonce must match the screen's newest open.
   | {
     kind: 'app-ready'; modelId: string; path: string; nonce: string;
+    manifest?: boolean;
     name: string; origin: string; started: boolean;
   }
   // Preserve the control plane's closed app-refusal vocabulary.
@@ -298,6 +315,9 @@ export type ConnEvent =
   // The app owns the enrolment deadline. On a matching refusal, name
   // the attempt here so the app can apply its unanswered outcome early.
   | { kind: 'deploy-enroll-unanswered'; nonce: string }
+  // The answer to a decline of a staged deploy; `unanswered` comes from the
+  // command timeout.
+  | { kind: 'deploy-decline-answer'; requestId: string; result: 'cancelled' | 'refused' | 'unanswered' }
   // A legacy `root_response` refusal carries no nonce. Correlate it
   // with this device's sole outstanding root response.
   | { kind: 'root-not-sent'; requestId: string; nonce: string }
@@ -374,18 +394,19 @@ export class Conn {
   // `tunneld` declines to relay it, no completion arrives and reconnect
   // requests the tail again. There is no separate deadline.
   private tailOwed = new Set<string>();
-  // Paginate each missing range because one encrypted message cannot
-  // carry arbitrary history. The `fromPart` offset resumes inside the
-  // first missing sequence when a page ends in a split record.
-  private gaps = new Map<string, Gap>();
-  /** Defer counting front-evicted records while pagination runs or held
-   * records separate them from the gap. The `settleEvicted` method merges
-   * them only when the marker would count no cached record. */
-  private evictedUncounted = new Map<string, { from: number; to: number }>();
-  /** Reassemble `channel:seq` parts before gap detection, cache insertion
+  /** Reassemble `channel:seq` parts before cache insertion
    * and view events. Records above the delivery ceiling share a sequence
    * and differ by part. Higher layers must receive whole records only. */
   private pieces: Pieces = new Map();
+  private refetches = new Map<string, { seq: number; fromPart: number; active: boolean }[]>();
+  private openingFloors = new Map<string, number>();
+  private storeFloors = new Map<string, number>();
+  private nextRangeId = 1;
+  private rangeIdsSupported = false;
+  private rangeReplies = new Map<number, RangeAsk>();
+  private rangeOnReconnect = new Set<RangeAsk>();
+  private windowPieces = new WeakMap<AbortSignal, Pieces>();
+  private readonly rangeAnswerTimeoutMs: number;
   private readonly core: ConnCore = this.makeCore();
   private readonly files = new ConnFiles(this.core);
   private readonly deploy = new ConnDeploy(this.core);
@@ -398,6 +419,10 @@ export class Conn {
   }
 
   private pendingCompacts = this.registerRequests(new PendingRequests<string, { modelId: string }>());
+  /** Compactions the server has had no answer on by its deadline, by nonce.
+   * The harness can still be compacting, so its late outcome is awaited with
+   * no deadline of its own. One per resident: a new request replaces it. */
+  private lateCompacts = new Map<string, string>();
   /** Correlate revokes by their pending nonce. Another phone's response
    * or a replay must not clear a row still waiting for its own revoke. */
   private pendingRevokes = this.registerRequests(new PendingRequests<string, { deviceId: string }>());
@@ -422,9 +447,12 @@ export class Conn {
   private readonly backoffStart = 500;
   private readonly backoffCap = 15000;
   private backoffMs = 500;
+  private openedLink = false;
+  private readonly diagnosticsLink?: (link: Omit<LinkEvent, 'kind' | 't'>) => void;
 
   constructor(opts: {
     keys: DeviceKeys; cache: TraceCache; connect: () => Transport;
+    diagnosticsLink?: (link: Omit<LinkEvent, 'kind' | 't'>) => void;
     now?: () => number; heartbeatTimeoutMs?: number; stopAckTimeoutMs?: number;
     compactAckTimeoutMs?: number;
     harnessModelAckTimeoutMs?: number;
@@ -436,11 +464,13 @@ export class Conn {
     foundTranscriptTimeoutMs?: number;
     launchModelsAnswerTimeoutMs?: number;
     usageAnswerTimeoutMs?: number;
-    pairCodeWaitMs?: number;
+    pairCodeWaitMs?: number; rangeAnswerTimeoutMs?: number;
   }) {
+    this.rangeAnswerTimeoutMs = opts.rangeAnswerTimeoutMs ?? 10_000;
     this.keys = opts.keys;
     this.cache = opts.cache;
     this.connect = opts.connect;
+    this.diagnosticsLink = opts.diagnosticsLink;
     this.now = opts.now ?? (() => Date.now());
     this.heartbeatTimeoutMs = opts.heartbeatTimeoutMs ?? 8000;
     // Outlast server termination confirmation and an interrupt's relaunch
@@ -486,10 +516,9 @@ export class Conn {
     this.pairCodeWaitMs = opts.pairCodeWaitMs ?? pairCodeWaitMs;
     // Preview requires a worker file open and local descriptor handoff,
     // without process startup or termination. Use the read deadline for
-    // missing answers. A generic `request_refused` ends the request earlier
-    // with the same unanswered outcome because no preview-specific failure
-    // body identifies the cause. Increasing this deadline only prolongs
-    // waiting for logged path or handoff failures that send no reply.
+    // missing answers. A specific refusal ends it immediately with its
+    // cause; a generic refusal from an older server uses the unanswered
+    // outcome. The deadline still covers replies lost in transit.
     this.previewAnswerTimeoutMs = opts.previewAnswerTimeoutMs ?? 10000;
     this.foundTranscriptTimeoutMs = opts.foundTranscriptTimeoutMs ?? foundTranscriptTimeoutMs;
     this.launchModelsAnswerTimeoutMs = opts.launchModelsAnswerTimeoutMs ?? launchModelsAnswerTimeoutMs;
@@ -604,6 +633,8 @@ export class Conn {
     const t = this.connect();
     const hs = new IKInitiator(this.keys.noisePriv, fromHex(state.serverPubHex));
     let established = false;
+    let handshakeSent = this.now();
+    let handshakeRtt = 0;
     await new Promise<void>((resolve, reject) => {
       t.onBinary((b) => {
         try {
@@ -612,6 +643,7 @@ export class Conn {
             this.session = hs.intoSession();
             this.transport = t;
             established = true;
+            handshakeRtt = Math.max(0, Math.round(this.now() - handshakeSent));
             resolve();
           } else {
             this.onTransport(b);
@@ -621,26 +653,37 @@ export class Conn {
       // Reject pre-handshake closure so `scheduleReconnect` doubles backoff
       // and retries while the server remains down. A post-handshake closure
       // starts the reconnect loop instead.
-      t.onClose(() => {
+      t.onClose((code) => {
         if (!established) {
           reject(new Error('closed during resume handshake'));
         } else {
+          this.noteDiagnosticLink({
+            change: 'closed', ...(code !== undefined && code >= 1000 && code <= 4999 ? { code } : {}),
+          });
           this.emit({ kind: 'status', state: 'reconnecting' });
           this.scheduleReconnect();
         }
       });
       t.send(encodeHello('resume'));
+      handshakeSent = this.now();
       t.send(hs.writeMsg1());
     });
     this.backoffMs = this.backoffStart;
-    this.emit({ kind: 'status', state: 'live' });
     this.resubscribeAll();
+    this.emit({ kind: 'status', state: 'live' });
+    this.noteDiagnosticLink({ change: this.openedLink ? 'resumed' : 'opened' });
+    this.openedLink = true;
+    this.noteDiagnosticLink({ change: 'ack', rtt_ms: handshakeRtt });
+  }
+
+  private noteDiagnosticLink(link: Omit<LinkEvent, 'kind' | 't'>): void {
+    try { this.diagnosticsLink?.(link); } catch { /* Link handling owns the transport. */ }
   }
 
   /** Resume trace subscriptions from their cached sequence, not
    * `MAX_SAFE_INTEGER`. The latter yields a complete empty replay, so work
    * produced during an outage can remain undelivered and unmarked if the
-   * resident emits no later live frame to trigger gap detection.
+   * resident emits no later live frame to expose a missing sequence.
    * Subscribe control at now instead: its stored heartbeats create a large
    * backlog that would otherwise paginate on reconnect. An acknowledgement
    * produced during the outage can consequently be lost.
@@ -654,21 +697,22 @@ export class Conn {
    * Replaying from the same daemon repeats a few records, which the deploy
    * model accepts as the same state. */
   private resubscribeAll(): void {
+    this.rangeReplies.clear();
+    this.rangeIdsSupported = false;
     for (const ch of this.subs) {
       if (ch === 'control') this.sendSubscribe(ch, Number.MAX_SAFE_INTEGER);
       else if (ch === 'update') {
         this.cache.reset(ch);
-        this.gaps.delete(ch);
-        this.evictedUncounted.delete(ch);
         this.sendSubscribe(ch, 0);
       }
       else if (this.tailOwed.has(ch)) this.sendSubscribe(ch, 0, OPEN_TAIL);
       else this.sendSubscribe(ch, this.cache.lastSeq(ch));
-      // Reissue active history pagination because replies target only the
-      // connection that requested them. Otherwise a disconnect leaves the
-      // marker unchanged and the first tap pending until another tap.
-      if (this.gaps.get(ch)?.walking) this.requestGapPage(ch);
     }
+    for (const ask of this.rangeOnReconnect) {
+      this.rangeOnReconnect.delete(ask);
+      if (ask.answered && !this.sendRange(ask)) ask.answered({ kind: 'unavailable' });
+    }
+    for (const channel of this.refetches.keys()) this.requestRefetchPage(channel);
   }
 
   private scheduleReconnect(): void {
@@ -676,6 +720,13 @@ export class Conn {
     if (this.reconnectTimer) return;
     this.session = null;
     this.transport = null;
+    for (const ask of this.rangeReplies.values()) {
+      if (ask.answered) {
+        ask.disconnected?.();
+        this.rangeOnReconnect.add(ask);
+      }
+    }
+    this.rangeReplies.clear();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.disposed || !this.pairedState) return;
@@ -693,6 +744,7 @@ export class Conn {
   }
 
   private onTransport(b: Uint8Array): void {
+    if (this.disposed) return;
     const msg = decodeServer(this.session!.decrypt(b));
     switch (msg.op) {
       case 'frame': {
@@ -724,6 +776,7 @@ export class Conn {
         // them before novelty checks would discard every reply after the first
         // as a duplicate.
         if (this.deploy.noteFingerprintAnswer(msg.frame)) break;
+        if (this.deploy.noteDeclineAnswer(msg.frame)) break;
         // Device state and revoke answers are direct to the requesting
         // connection, not published records. Consume them before cache, novelty
         // and gap operations compare their zero sequences with unrelated
@@ -743,6 +796,10 @@ export class Conn {
         const joined = this.rejoin(msg.frame);
         if (!joined) break;
         const f = joined;
+        if (this.tailOwed.has(f.channel)) {
+          const first = this.openingFloors.get(f.channel);
+          this.openingFloors.set(f.channel, Math.min(first ?? f.seq, f.seq));
+        }
         if (f.channel === 'control' && f.type === 'heartbeat') this.noteHeartbeat();
         this.files.noteAppBoundary(f);
         if (f.channel === 'control' && f.type === 'stop_ack') this.lifecycle.noteStopAck(f);
@@ -760,194 +817,105 @@ export class Conn {
         if (f.channel === 'update' && f.type === 'root_result') this.deploy.noteRootResult(f);
         this.deploy.noteRootRefusal(f);
         this.files.noteLaunchModelsRefusal(f);
-        const gap = this.cache.gapBefore(f.channel, f.seq);
-        // A new live gap does not change active pagination. Preserve
-        // `walking`, or a first tail record arriving after the user taps the
-        // truncation marker would mark pagination idle and stop Load all after
-        // one page. Preserve `rest` so bounded fetching cannot hide an older
-        // untouched span when it completes. Preserve `fromPart` only when
-        // `from` is unchanged: a part cursor belongs to that sequence. Resetting
-        // it during a split-record fetch could leave a record permanently
-        // incomplete, while retaining it for another sequence is invalid.
-        if (gap && this.subs.has(f.channel)) {
-          const held = this.gaps.get(f.channel);
-          const fromPart = held && held.from === gap.from ? held.fromPart : 0;
-          this.noteGap(f.channel, gap.from, gap.to, fromPart, held?.walking ?? false, held?.rest);
+        this.cache.append(f);
+        const refetch = this.refetches.get(f.channel)?.[0];
+        if (refetch?.active && refetch.seq === f.seq) {
+          this.emit({ kind: 'history', channel: f.channel, frames: [f] });
+          if (this.rangeIdsSupported) {
+            for (const [rid, ask] of this.rangeReplies) {
+              if (ask.channel === f.channel && ask.owner === 'refetch') this.rangeReplies.delete(rid);
+            }
+            this.advanceRefetch(f.channel, [f]);
+            this.requestRefetchPage(f.channel);
+          }
         }
-        this.noteEvicted(f.channel, this.cache.append(f));
         this.emit({ kind: 'frame', frame: f });
         break;
       }
-      case 'replay_gap': this.noteGap(msg.channel, msg.missing_from, msg.missing_to); break;
+      case 'replay_gap': {
+        if (this.tailOwed.has(msg.channel)) {
+          this.openingFloors.set(msg.channel, msg.missing_from);
+        }
+        break;
+      }
       // Completion follows all store-tail records and their gap marker,
       // so reconnect may now resume from the cache cursor.
-      case 'tail_complete': this.tailOwed.delete(msg.channel); break;
-      case 'history': {
-        // Reassemble before emitting records, while advancing pagination
-        // from raw parts. A page can end mid-record. Keep its parts across
-        // later pages and reconnects until the remaining parts arrive.
-        const joined: Frame[] = [];
-        for (const raw of msg.frames) {
-          const j = this.rejoin(raw);
-          if (j) joined.push(j);
+      case 'tail_complete': {
+        if (this.tailOwed.delete(msg.channel)) {
+          this.storeFloors.set(msg.channel, this.openingFloors.get(msg.channel) ?? (this.cache.lastSeq(msg.channel) + 1));
+          this.openingFloors.delete(msg.channel);
+          this.emit({ kind: 'history-ready', channel: msg.channel });
         }
-        // Emit history before requesting the next page so the shell caches
-        // this page before another can arrive.
-        this.emit({ kind: 'history', channel: msg.channel, frames: joined });
-        this.advanceGap(msg.channel, msg.frames);
+        break;
+      }
+      case 'history': {
+        const rid = msg.rid === undefined && !this.rangeIdsSupported
+          ? [...this.rangeReplies].find(([, request]) => request.channel === msg.channel)?.[0]
+          : msg.rid;
+        if (rid === undefined) break;
+        const request = this.rangeReplies.get(rid);
+        if (!request || request.channel !== msg.channel) break;
+        const frames = msg.frames.filter((frame) => frame.channel === request.channel
+          && frame.seq >= request.from && frame.seq < request.to
+          && (frame.seq !== request.from || (frame.part ?? 0) >= request.fromPart));
+        if (request.owner === 'refetch' && frames.length !== msg.frames.length) break;
+        this.rangeReplies.delete(rid);
+        if (msg.rid !== undefined) this.rangeIdsSupported = true;
+        if (request.owner === 'window' && frames.length !== msg.frames.length) {
+          request.answered?.({ kind: 'nonadvancing' });
+          break;
+        }
+        if (request.owner !== 'window' || request.answered) {
+          const joined: Frame[] = [];
+          for (const raw of frames) {
+            if (request.signal) {
+              const result = rejoinPure(this.windowPieces.get(request.signal) ?? new Map(), raw);
+              this.windowPieces.set(request.signal, result.pieces);
+              if (result.frame) joined.push(result.frame);
+            } else {
+              const frame = this.rejoin(raw);
+              if (frame) joined.push(frame);
+            }
+          }
+          if (request.owner === 'window') {
+            const last = frames.at(-1);
+            request.answered?.({ kind: 'page', frames: joined, ...(last ? { last } : {}),
+              correlated: msg.rid !== undefined });
+          } else {
+            this.emit({ kind: 'history', channel: msg.channel, frames: joined });
+            this.advanceRefetch(msg.channel, frames);
+          }
+        }
+        this.requestRefetchPage(msg.channel);
         break;
       }
       // Preserve server error text. Command and version refusals explain
       // conditions this client cannot reconstruct, including that its cached
       // version is too old.
-      case 'error': this.emit({ kind: 'error', message: msg.message }); break;
+      case 'error': {
+        this.emit(msg.message === DIAG_OLDER_SERVER_REFUSAL
+          ? { kind: 'diagnostics-refused' }
+          : { kind: 'error', message: msg.message });
+        break;
+      }
       // Older apps drop unknown operations. Carry compatibility refusals
       // as `error` so those apps can display them.
       default: break;
     }
   }
 
-  /** The `noteGap` method records an inclusive missing range. The
-   * `fromPart` offset resumes inside its first sequence when a page ended in a split record.
-   * Default `walking` to false for a server-announced truncation. Active
-   * pagination callers must pass true: `advanceGap` announces unbounded
-   * successor ranges, and live detection retains the current flag. Losing
-   * it classifies the next page as an unsolicited reply and stops fetching.
-   * Pass `rest` explicitly. Live detection preserves a bounded request's
-   * older untouched span, while server announcements and pagination
-   * completion replace it. Implicit retention could restore a remainder
-   * that a caller intended to clear. Reconnect separately reissues pages
-   * that were pending on the old socket. */
-  private noteGap(
-    channel: string,
-    from: number,
-    to: number,
-    fromPart = 0,
-    walking = false,
-    rest?: { from: number; to: number },
-    evicted = false,
-  ): void {
-    if (to < from) return;
-    this.gaps.set(channel, { from, to, fromPart, walking, rest });
-    this.emit({ kind: 'gap', channel, from, to, count: to - from + 1, ...(evicted ? { evicted: true as const } : {}) });
-    // An idle replacement gap may now adjoin deferred evictions. Try
-    // merging them without counting cached records.
-    if (!walking) this.settleEvicted(channel);
-  }
-
-  /** Fetch a gap using server-sized pages, continuing where each reply
-   * stops. With a limit fetch only the newest sequences, then announce
-   * the older untouched span. The marker sits above currently displayed
-   * records, so a partial expansion should reveal their immediate
-   * predecessors rather than the start of the conversation. Unbounded
-   * expansion can fetch thousands of records.
-   * Each tap reselects from everything still missing, including an older
-   * `rest`. Continuation of an active request belongs to `advanceGap`. */
-  expandGap(channel: string, limit?: number): void {
-    const g = this.gaps.get(channel);
-    if (!g) return;
-    this.gaps.set(channel, boundedAsk(g, limit));
-    this.requestGapPage(channel);
-  }
-
-  /** Distinguish progress events during requested pagination from idle
-   * gap announcements that require another tap. */
-  isWalking(channel: string): boolean {
-    return this.gaps.get(channel)?.walking === true;
+  sendDiagnostics(piece: DiagPiece): boolean {
+    if (!this.transport || !this.session) return false;
+    try {
+      this.txSend(diagnosticsMessage(piece, this.now()));
+      return true;
+    } catch { return false; }
   }
 
   /** Only processing `tail_complete` confirms the opening tail. One
    * displayed row does not prove all opening history arrived. */
   tailComplete(channel: string): boolean {
     return !this.tailOwed.has(channel);
-  }
-
-  private requestGapPage(channel: string): void {
-    const g = this.gaps.get(channel);
-    if (!g) return;
-    const ask = nextAsk(g);
-    this.requestRange(channel, ask.from, ask.to, ask.fromPart);
-  }
-
-  /** Continue the next history page, announce a bounded request's older
-   * untouched span, or close the gap. Empty replies and replies wholly
-   * below the request end pagination, avoiding endless empty retries. */
-  private advanceGap(channel: string, frames: Frame[]): void {
-    const g = this.gaps.get(channel);
-    // Ignore history for an idle gap. Direct delivery is keyed by device,
-    // not view, so a previous app instance's reply can arrive here. Advancing
-    // it would fetch and close the whole gap without a tap in this view.
-    if (!g || !g.walking) return;
-    const r = advancePure(g, frames);
-    if (r.gap) {
-      // Announce unbounded progress with its active flag. Bounded progress
-      // updates silently until completion so the marker does not undercount
-      // its untouched older span.
-      if (r.announce) this.noteGap(channel, r.gap.from, r.gap.to, r.gap.fromPart, r.gap.walking);
-      else this.gaps.set(channel, r.gap);
-      this.requestGapPage(channel);
-      return;
-    }
-    this.endWalk(channel, r.rest);
-  }
-
-  /** After bounded pagination, restore the older untouched span as a
-   * fetchable marker. Otherwise close the marker unless deferred
-   * evictions create another missing range. */
-  private endWalk(channel: string, rest: Gap['rest']): void {
-    // Include records evicted during pagination in the resulting marker.
-    if (rest) {
-      this.noteGap(channel, rest.from, rest.to);
-      return;
-    }
-    this.gaps.delete(channel);
-    // If pagination left no range, deferred evictions may still require
-    // a marker rather than a gap-closed event.
-    this.settleEvicted(channel);
-    if (!this.gaps.has(channel)) this.emit({ kind: 'gap-closed', channel });
-  }
-
-  /** The `noteEvicted` method counts evicted front records so long live
-   * sessions do not leave an unmarked, unfetchable span just above the displayed history.
-   * Defer merging until `settleEvicted` can count only missing records.
-   * Expose this method because the shell also appends history to the cache. */
-  noteEvicted(channel: string, evicted: readonly Frame[]): void {
-    if (evicted.length === 0 || channel === 'control' || channel === 'update' || !this.subs.has(channel)) return;
-    const seqs = evicted.map((f) => f.seq);
-    const prev = this.evictedUncounted.get(channel);
-    this.evictedUncounted.set(channel, {
-      from: Math.min(...seqs, prev?.from ?? Infinity),
-      to: Math.max(...seqs, prev?.to ?? -Infinity),
-    });
-    this.settleEvicted(channel, true);
-  }
-
-  /** Merge evictions only when the combined marker would include no
-   * cached record. There is one inclusive gap per channel, so an interior
-   * gap cannot merge with front evictions while held records separate
-   * them. Otherwise its count would include displayed records, and
-   * expansion would reduce the count without showing new content. Defer
-   * until the gap closes or those held records are evicted. Never merge
-   * during pagination, whose range must remain stable until `endWalk`. */
-  private settleEvicted(channel: string, evicted = false): void {
-    let dropped = this.evictedUncounted.get(channel);
-    if (!dropped) return;
-    const g = this.gaps.get(channel);
-    if (g?.walking) return;
-    // Remove recovered records from either end of the evicted span before
-    // counting it as missing again.
-    const back = new Set(this.cache.rangeFromCache(channel, dropped.from, dropped.to).map((f) => f.seq));
-    let { from: lo, to: hi } = dropped;
-    while (lo <= hi && back.has(lo)) lo += 1;
-    while (hi >= lo && back.has(hi)) hi -= 1;
-    if (lo > hi) { this.evictedUncounted.delete(channel); return; }
-    dropped = { from: lo, to: hi };
-    this.evictedUncounted.set(channel, dropped);
-    const from = g ? Math.min(g.from, dropped.from) : dropped.from;
-    const to = g ? Math.max(g.to, dropped.to) : dropped.to;
-    if (this.cache.rangeFromCache(channel, from, to).length > 0) return;
-    this.evictedUncounted.delete(channel);
-    this.noteGap(channel, from, to, g && g.from === from ? g.fromPart : 0, false, undefined, evicted);
   }
 
   private txSend(msg: Parameters<typeof encodeClient>[0]): void {
@@ -965,13 +933,16 @@ export class Conn {
    * produce both zero values for backlog. */
   subscribe(channel: string, mode: 'live' | 'from-zero' | 'backlog'): void {
     this.subs.add(channel);
-    if (mode === 'from-zero') this.tailOwed.add(channel);
+    if (mode === 'from-zero') {
+      this.tailOwed.add(channel);
+      this.openingFloors.delete(channel);
+    }
     // Record subscriptions even while offline so reconnect requests them,
     // including any opening tail still awaiting completion.
     if (!this.transport || !this.session) return;
     // Fetch only the conversation's tail on opening. An overnight session
     // once replayed an eleven-megabyte store record by record. Older
-    // history remains fetchable through the server's gap marker. Reconnect
+    // history remains fetchable through the store-backed window. Reconnect
     // uses the cached cursor after tail completion, and repeats the opening
     // tail until completion is confirmed.
     this.sendSubscribe(
@@ -980,8 +951,64 @@ export class Conn {
       mode === 'from-zero' ? OPEN_TAIL : 0,
     );
   }
-  requestRange(channel: string, from: number, to: number, fromPart = 0): void {
-    this.txSend({ op: 'range_request', channel, from_seq: from, to_seq: to, from_part: fromPart });
+  historyBounds(channel: string): { floor: number; newest: number } | undefined {
+    const floor = this.storeFloors.get(channel);
+    if (floor === undefined || this.tailOwed.has(channel)) return undefined;
+    return { floor, newest: this.cache.lastSeq(channel) };
+  }
+
+  readHistoryPage(channel: string, from: number, to: number, fromPart: number, signal: AbortSignal): Promise<HistoryPage> {
+    if (signal.aborted) return Promise.resolve({ kind: 'cancelled' });
+    return new Promise((resolve) => {
+      const conn = this;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const ask: RangeAsk = {
+        channel, from, to, fromPart, owner: 'window', signal, answered: finish,
+        sent: () => { timer = setTimeout(() => finish({ kind: 'unanswered' }), conn.rangeAnswerTimeoutMs); },
+        disconnected: clearDeadline,
+      };
+      function clearDeadline(): void {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+      }
+      function abort(): void { finish({ kind: 'cancelled' }); }
+      function finish(reply: HistoryPage): void {
+        clearDeadline();
+        signal.removeEventListener('abort', abort);
+        delete ask.answered;
+        delete ask.sent;
+        delete ask.disconnected;
+        delete ask.signal;
+        conn.rangeOnReconnect.delete(ask);
+        if (conn.rangeIdsSupported) {
+          for (const [rid, pending] of conn.rangeReplies) {
+            if (pending === ask) conn.rangeReplies.delete(rid);
+          }
+        }
+        resolve(reply);
+      }
+      signal.addEventListener('abort', abort, { once: true });
+      if (!this.sendRange(ask)) finish({ kind: 'unavailable' });
+    });
+  }
+
+  private canRequestRange(channel: string, owner: RangeOwner): boolean {
+    return !this.disposed && this.transport !== null && this.session !== null
+      && ![...this.rangeReplies.values()].some((request) => request.channel === channel
+        && (!this.rangeIdsSupported || (request.owner === owner && (owner !== 'window' || request.answered))));
+  }
+
+  private sendRange(ask: RangeAsk): boolean {
+    const { channel, from, to, fromPart, owner } = ask;
+    if (!this.canRequestRange(channel, owner)) return false;
+    for (const [rid, pending] of this.rangeReplies) {
+      if (pending.channel === channel && pending.owner === 'window' && !pending.answered) this.rangeReplies.delete(rid);
+    }
+    const rid = this.nextRangeId++;
+    this.rangeReplies.set(rid, ask);
+    ask.sent?.();
+    this.txSend({ op: 'range_request', channel, from_seq: from, to_seq: to, from_part: fromPart, rid });
+    return true;
   }
   setPushSubscription(sub: string): void {
     this.txSend({ op: 'set_push_subscription', subscription: sub });
@@ -993,8 +1020,16 @@ export class Conn {
     const parsed = parseCompactAck(frame.body);
     if (!parsed.ok) return;
     const { nonce, result, detail } = parsed.value;
-    const entry = this.pendingCompacts.take(nonce);
+    const late = this.lateCompacts.get(nonce);
+    if (late !== undefined && result !== 'unanswered') this.lateCompacts.delete(nonce);
+    const entry = this.pendingCompacts.take(nonce) ?? (late !== undefined ? { modelId: late } : undefined);
     if (!entry) return;
+    // No answer yet is not an outcome: the request stays compacting, and the
+    // phone's own deadline, already cleared, no longer ends it.
+    if (result === 'unanswered') {
+      this.lateCompacts.set(nonce, entry.modelId);
+      return;
+    }
     this.emit({
       kind: 'compact', modelId: entry.modelId, nonce,
       state: 'acknowledged', result,
@@ -1034,7 +1069,7 @@ export class Conn {
     if (!parsed.ok) return true;
     const { nonce, ok, reason } = parsed.value;
     const entry = this.pendingRevokes.take(nonce);
-    if (!entry) return true; // Ignore an ack for a revoke this device is not awaiting.
+    if (!entry) return true;
     // Identify the row from the pending request, not the echoed device.
     this.emit({ kind: 'revoke-acked', deviceId: entry.deviceId, nonce, ok, reason });
     return true;
@@ -1161,12 +1196,63 @@ export class Conn {
     if (this.usageTimer) { clearTimeout(this.usageTimer); this.usageTimer = null; }
   }
 
-  /** See ConnDeploy.sendDeployCommit. */
+  /** Ask the server to withdraw a staged deploy. Resolves true when sent. */
+  sendDeployDecline(requestId: string): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    return this.deploy.sendDeployDecline(requestId);
+  }
+
+  /** Fetch one cached unjoined record again, continuing until all its parts
+   * arrive. Answers use the usual history event, whose consumer replaces the
+   * marker through TraceCache.replace. Repeated calls share the same walk. */
+  refetchRecord(channel: string, seq: number): void {
+    if (this.disposed || !isUnjoinedBody(this.cache.rangeFromCache(channel, seq, seq)[0]?.body)) return;
+    const queue = this.refetches.get(channel) ?? [];
+    if (queue.some((request) => request.seq === seq)) return;
+    queue.push({ seq, fromPart: 0, active: false });
+    this.refetches.set(channel, queue);
+    if (queue.length === 1) this.requestRefetchPage(channel);
+  }
+
+  private requestRefetchPage(channel: string): void {
+    const request = this.refetches.get(channel)?.[0];
+    if (!request || this.disposed || !this.canRequestRange(channel, 'refetch')) return;
+    if (!request.active) {
+      // A fresh fetch must not reuse leftover parts from an older split layout.
+      const pieces = new Map(this.pieces);
+      pieces.delete(`${channel}:${request.seq}`);
+      this.pieces = pieces;
+      request.active = true;
+    }
+    this.sendRange({ channel, from: request.seq, to: request.seq + 1, fromPart: request.fromPart, owner: 'refetch' });
+  }
+
+  private advanceRefetch(channel: string, frames: readonly Frame[]): void {
+    const queue = this.refetches.get(channel);
+    const request = queue?.[0];
+    if (!queue || !request) return;
+    const last = frames.filter((f) => f.channel === channel && f.seq === request.seq).at(-1);
+    // A reply unrelated to this record does not complete or advance its walk.
+    if (frames.length > 0 && !last) return;
+    if (last?.parts !== undefined && (last.part ?? 0) + 1 < last.parts) {
+      const next = (last.part ?? 0) + 1;
+      if (next > request.fromPart) {
+        request.fromPart = next;
+        this.requestRefetchPage(channel);
+      }
+      return;
+    }
+    // Empty means unavailable. Keep the marker so a later navigation can try
+    // again, without a loop of empty requests or replacing another record.
+    queue.shift();
+    if (queue.length === 0) this.refetches.delete(channel);
+  }
+
   sendDeployCommit(requestId: string): boolean { return this.deploy.sendDeployCommit(requestId); }
 
   /** Rename is unsigned because it changes a label, not authority.
    * The server identifies the device from the session, never the body,
-   * and returns a listing or `rename_refused`. Return false offline. */
+   * and returns a listing or `rename_refused`. */
   sendRenameDevice(name: string): boolean {
     if (!this.transport || !this.session) return false;
     const frame: Frame = {
@@ -1230,6 +1316,7 @@ export class Conn {
       type: 'compact', content_type: 'application/json', body,
     };
     this.txSend({ op: 'send_frame', frame });
+    for (const [late, id] of this.lateCompacts) if (id === modelId) this.lateCompacts.delete(late);
     const timer = setTimeout(() => { this.expireCompact(nonce); }, this.compactAckTimeoutMs);
     this.pendingCompacts.arm(nonce, { modelId }, timer);
     this.emit({ kind: 'compact', modelId, nonce, state: 'pending' });
@@ -1272,7 +1359,6 @@ export class Conn {
     return nonce;
   }
 
-  /** See ConnFiles.sendBrowse. */
   sendBrowse(path: string): void { this.files.sendBrowse(path); }
 
   /** The bounded batch uses the path-link model's nonce. On false
@@ -1375,63 +1461,43 @@ export class Conn {
     return true;
   }
 
-  /** See ConnFiles.sendRead. */
   sendRead(modelId: string, path: string, offset?: number): string | null { return this.files.sendRead(modelId, path, offset); }
 
-  /** See ConnFiles.writeFits. */
   writeFits(p: WritePart): boolean { return this.files.writeFits(p); }
 
-  /** See ConnFiles.sendWritePart. */
   sendWritePart(p: WritePart): string { return this.files.sendWritePart(p); }
 
-  /** See ConnFiles.askFoundTranscript. */
   askFoundTranscript(foundId: string, cursor: FoundCursor): string | null { return this.files.askFoundTranscript(foundId, cursor); }
 
-  /** See ConnFiles.askLaunchModels. */
   askLaunchModels(row: LaunchRow): string | null { return this.files.askLaunchModels(row); }
 
-  /** See ConnFiles.sendPreview. */
   sendPreview(modelId: string, path: string): string { return this.files.sendPreview(modelId, path); }
 
-  /** See ConnFiles.sendOpenApp. */
   sendOpenApp(modelId: string, path: string, screen: string): string { return this.files.sendOpenApp(modelId, path, screen); }
 
-  /** See ConnFiles.sendCloseApp. */
   sendCloseApp(modelId: string, path: string, screen: string): void { this.files.sendCloseApp(modelId, path, screen); }
 
-  /** See ConnDeploy.sendRootResponse. */
   sendRootResponse(command: RootCommand, decision: 'approve' | 'decline', pin?: string): Promise<string | null> { return this.deploy.sendRootResponse(command, decision, pin); }
 
-  /** See ConnDeploy.answerRoot. */
   answerRoot(command: RootCommand, decision: 'approve' | 'decline', pin?: string): Promise<{ nonce: string } | { notSent: 'changed' | 'no-key' | 'wrong-pin' }> { return this.deploy.answerRoot(command, decision, pin); }
 
-  /** See ConnDeploy.sendDeployEnroll. */
   sendDeployEnroll(deployPub: string): string { return this.deploy.sendDeployEnroll(deployPub); }
 
-  /** See ConnDeploy.sendDeployResponse. */
   sendDeployResponse(requestId: string, pin: string): Promise<string | null> { return this.deploy.sendDeployResponse(requestId, pin); }
 
-  /** See ConnLifecycle.sendLaunch. */
   sendLaunch(path: string, create: boolean, harness: Harness, name: string, coordinator: boolean, on?: LaunchOn): string { return this.lifecycle.sendLaunch(path, create, harness, name, coordinator, on); }
 
-  /** See ConnLifecycle.sendResume. */
-  sendResume(modelId: string, prompt?: string): string { return this.lifecycle.sendResume(modelId, prompt); }
+  sendResume(modelId: string, prompt?: string): string | null { return this.lifecycle.sendResume(modelId, prompt); }
 
-  /** See ConnLifecycle.sendStop. */
   sendStop(modelId: string): string { return this.lifecycle.sendStop(modelId); }
-  /** See ConnLifecycle.sendForget. */
   sendForget(modelId: string): string { return this.lifecycle.sendForget(modelId); }
 
-  /** See ConnLifecycle.sendForgetMany. */
   sendForgetMany(modelIds: readonly string[]): string { return this.lifecycle.sendForgetMany(modelIds); }
 
-  /** See ConnLifecycle.hasPendingForget. */
   hasPendingForget(modelId: string): boolean { return this.lifecycle.hasPendingForget(modelId); }
 
-  /** See ConnLifecycle.sendCancelNative. */
   sendCancelNative(modelId: string, nativeGeneration: number): string | null { return this.lifecycle.sendCancelNative(modelId, nativeGeneration); }
 
-  /** See ConnLifecycle.sendApproval. */
   sendApproval(modelId: string, requestId: string, decision: ApprovalDecision, targetKind?: 'write_grant'): string { return this.lifecycle.sendApproval(modelId, requestId, decision, targetKind); }
 
   /** Notify is unsigned because it changes only this device's alert
@@ -1447,7 +1513,6 @@ export class Conn {
     this.txSend({ op: 'send_frame', frame });
   }
 
-  /** See ConnLifecycle.sendChat. */
   sendChat(modelId: string, text: string, nativeGeneration?: number): string | null { return this.lifecycle.sendChat(modelId, text, nativeGeneration); }
 
   noteHeartbeat(): void {
@@ -1490,11 +1555,12 @@ export class Conn {
       || this.files.expireLaunchModels(nonce)
       || this.files.expireAppOpen(nonce)
       || this.deploy.expireRootResponse(nonce)
+      || this.deploy.expireDeployDecline(nonce)
       || this.deploy.expireDeployEnroll(nonce);
   }
 
   // Use these expiry functions for both timers and matching generic
-  // refusals. Return false when this family has no pending nonce.
+  // refusals.
 
   private expireCompact(nonce: string): boolean {
     const entry = this.pendingCompacts.take(nonce);
@@ -1538,8 +1604,20 @@ export class Conn {
 
   dispose(): void {
     this.disposed = true;
+    const pieces = new Map(this.pieces);
+    for (const [channel, queue] of this.refetches) {
+      for (const request of queue) pieces.delete(`${channel}:${request.seq}`);
+    }
+    this.pieces = pieces;
+    this.refetches.clear();
+    for (const ask of [...this.rangeReplies.values(), ...this.rangeOnReconnect]) {
+      ask.answered?.({ kind: 'cancelled' });
+    }
+    this.rangeReplies.clear();
+    this.rangeOnReconnect.clear();
     this.deploy.dispose();
     for (const owner of this.requestLifetimeOwners) owner.cancelAll();
+    this.lateCompacts.clear();
     for (const { timer } of this.pendingFinished.values()) clearTimeout(timer);
     this.pendingFinished.clear();
     this.lifecycle.dispose();

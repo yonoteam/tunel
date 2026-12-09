@@ -53,8 +53,8 @@ pub struct PendingRecord {
     pub write_grant: Option<PendingWriteGrant>,
 }
 
-/// The fields that bind a pending write grant to what is approved. It refuses
-/// unknown fields. The reason, scope and consequence text shown on the card
+/// The fields that bind a pending write grant to what is approved.
+/// The reason, scope and consequence text shown on the card
 /// is deliberately not stored here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,8 +121,6 @@ impl PendingStore {
         &self.records
     }
 
-    /// Writes `records` in place of whatever was there.
-    ///
     /// It replaces the whole file rather than merging. The daemon's in-memory
     /// map is authoritative for what a resident is blocked on, since only the
     /// daemon can answer a request, and this file is a copy of it. A merge from

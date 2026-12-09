@@ -5,9 +5,12 @@
 
 mod approvals;
 mod commands;
+#[cfg(feature = "testing")]
+pub(crate) use commands::{COMPACT_DELIVERY_FAILED, SESSION_DIRECTORY_UNREADABLE};
 mod config;
 pub(crate) mod coordinator;
-mod daemon_parts;
+pub(crate) mod daemon_parts;
+pub(crate) mod diagnostics;
 pub(crate) mod dictation;
 pub mod disk_guard;
 mod dispatch_state;
@@ -22,7 +25,7 @@ pub(crate) mod link;
 mod lock_order;
 mod messaging;
 mod native_events;
-mod native_ops;
+pub(crate) mod native_ops;
 mod natives;
 pub(crate) mod outbox;
 mod pending_outcomes;
@@ -63,10 +66,10 @@ use crate::launcher::{Liveness, ResidentLauncher, StopOutcome};
 use crate::lifecycle;
 use crate::lockfile::FileLock;
 use crate::registry::{ResidentRecord, ResidentState};
-use crate::store::TraceStore;
+use crate::store::{TraceStore, MAX_CHUNKED_BYTES};
 use approvals::Approvals;
 pub use config::{unrecognised_config_keys, CpConfig, HEARTBEAT_MAX_MS, HEARTBEAT_MIN_MS};
-use daemon_parts::{DaemonParts, NotInOneShot};
+use daemon_parts::{DaemonParts, DaemonTuning, NotInOneShot};
 use dispatch_state::Dispatch;
 #[cfg(feature = "testing")]
 pub use held_import::on_mark_written;
@@ -217,7 +220,7 @@ fn new_authority_generation() -> String {
 /// cannot exhaust the daemon's threads.
 pub const MAX_INBOUND_WORKERS: usize = 32;
 
-/// The maximum number of frames in one history reply. A caller requests the
+/// A caller requests the
 /// next page from the reply's last sequence.
 pub const MAX_HISTORY_FRAMES: usize = 512;
 
@@ -228,16 +231,16 @@ pub const MAX_HISTORY_BYTES: usize = 48 * 1024;
 
 /// The maximum size of the tail sent in answer to a subscribe.
 ///
-/// It is far above `MAX_HISTORY_BYTES` on purpose. A range reply is one
-/// `History` envelope carried in a single Noise message and must fit in one.
-/// A tail is relayed to the phone as one message per frame, so no single
-/// message limits it. Its limit is instead how much trace it is reasonable to
-/// send to a phone that has just opened a session.
+/// A range reply is one `History` envelope carried in a single Noise message
+/// and must fit in one. A tail is relayed to the phone as one message per
+/// frame, so no single message limits it. Its limit is instead how much trace
+/// it is reasonable to send to a phone that has just opened a session.
 ///
-/// It is also above `MAX_CHUNKED_BYTES`, so the largest record the store ever
-/// sends whole always fits. A smaller limit would make the newest record of a
-/// channel undeliverable rather than only large.
+/// The largest record the store ever sends whole always fits. A smaller limit
+/// would make the newest record of a channel undeliverable rather than only
+/// large.
 pub const MAX_TAIL_BYTES: usize = 2 * 1024 * 1024;
+const _: () = assert!(MAX_HISTORY_BYTES < MAX_TAIL_BYTES && MAX_CHUNKED_BYTES <= MAX_TAIL_BYTES);
 
 /// The longest the connection-close handler polls the launcher for
 /// confirmation that the unit is gone.
@@ -247,6 +250,7 @@ const LIVENESS_POLL: Duration = Duration::from_millis(50);
 /// The time a launch has for its shim to connect. It does not limit the time
 /// to the model's first output.
 const STARTUP_DEADLINE_MS: u64 = 60_000;
+const _: () = assert!(crate::ollama::OLLAMA_LOAD_TIMEOUT.as_secs() * 1000 < STARTUP_DEADLINE_MS);
 
 /// How long reconciliation leaves a record in a state other than `Starting`
 /// to the process that wrote it, before reconciling the record itself.
@@ -319,8 +323,11 @@ pub const APPROVAL_EXPIRY: Duration = Duration::from_secs(15 * 60);
 /// Harness permission requests do not consume this separate budget.
 pub const MAX_PENDING_WRITE_GRANTS: usize = 64;
 
-/// How long a compact may go unanswered before the operator is told that no
-/// outcome arrived.
+/// How long a compact may go unanswered before it is acked `Unanswered`.
+///
+/// An expiry ends nothing on the phone. The request is kept as late, its
+/// outcome is still published when the harness sends one, and the phone keeps
+/// the Compact button on Compacting… until then or until the resident stops.
 ///
 /// It is generous, and based on a measurement. A compaction is a
 /// summarization call over the whole conversation: one observed on Claude Code
@@ -328,10 +335,10 @@ pub const MAX_PENDING_WRITE_GRANTS: usize = 64;
 /// shim's answer cannot be sent until the harness prints its next line. A
 /// thirty-second deadline would have expired on that compaction.
 ///
-/// It is finite, because it exists for a shim too old to recognise the
-/// instruction. A deploy does not restart a running resident, and an older
-/// shim logs an unrecognised message at `debug` and never answers. A sheet
-/// that waits forever looks like a control that worked.
+/// It is finite so a pending entry cannot outlive a shim that never answers,
+/// such as one too old to recognise the instruction: a deploy does not
+/// restart a running resident, and an older shim logs an unrecognised message
+/// at `debug`. What then remains is one late nonce per resident.
 ///
 /// The sweep runs from `reconcile_loop`, never the heartbeat. The phone needs
 /// the heartbeat answered when the user manager is unresponsive, which is
@@ -343,8 +350,8 @@ pub const COMPACT_OUTCOME_DEADLINE: Duration = Duration::from_secs(180);
 /// How long a model switch may go unanswered before the operator is told that
 /// no outcome arrived.
 ///
-/// It has the same duration as [`COMPACT_OUTCOME_DEADLINE`] and is swept the
-/// same way, with the app's own timeout deliberately above it. It exists for
+/// It is swept the same way as [`COMPACT_OUTCOME_DEADLINE`], with the app's own
+/// timeout deliberately above it. It exists for
 /// the same case, which is more likely here: a deploy does not restart a
 /// running resident, and a shim that predates this instruction logs it at
 /// `debug` and never answers. A sheet that waits forever looks like a control
@@ -364,7 +371,7 @@ pub const COMPACT_OUTCOME_DEADLINE: Duration = Duration::from_secs(180);
 /// exactly when the operator reaches for the kill switch. So `Unanswered`
 /// arrives up to one `RECONCILE_INTERVAL` after this deadline, and the
 /// phone's own deadline must exceed the sum of the two.
-pub const SET_HARNESS_MODEL_DEADLINE: Duration = Duration::from_secs(180);
+pub const SET_HARNESS_MODEL_DEADLINE: Duration = COMPACT_OUTCOME_DEADLINE;
 
 /// How often records are reconciled against the launcher.
 ///
@@ -708,28 +715,24 @@ impl Cp {
         launcher: Arc<dyn ResidentLauncher>,
         apps: AppConfig,
     ) -> anyhow::Result<Self> {
-        Self::new_inner(cfg, launcher, apps, None)
+        Self::new_inner(cfg, launcher, apps, DaemonTuning::default())
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn new_with_coordinator_limits_for_test(
+    pub(crate) fn new_with_tuning_for_test(
         cfg: CpConfig,
         launcher: Arc<dyn ResidentLauncher>,
         apps: AppConfig,
-        message_limits: crate::message_journal::MessageJournalLimits,
-        exchange_limits: crate::exchange::ExchangeRegistryLimits,
+        tuning: DaemonTuning,
     ) -> anyhow::Result<Self> {
-        Self::new_inner(cfg, launcher, apps, Some((message_limits, exchange_limits)))
+        Self::new_inner(cfg, launcher, apps, tuning)
     }
 
     fn new_inner(
         cfg: CpConfig,
         launcher: Arc<dyn ResidentLauncher>,
         apps: AppConfig,
-        coordinator_limits: Option<(
-            crate::message_journal::MessageJournalLimits,
-            crate::exchange::ExchangeRegistryLimits,
-        )>,
+        tuning: DaemonTuning,
     ) -> anyhow::Result<Self> {
         // The claim comes before opening shared files or unlinking the adapter
         // path. Two concurrent owners would corrupt sequence numbers and take
@@ -755,7 +758,7 @@ impl Cp {
             apps,
             Some(singleton),
             None,
-            coordinator_limits,
+            tuning,
             Some(rollout_writer),
         )?;
         cp.reconcile_metadata_bindings()?;
@@ -824,7 +827,15 @@ impl Cp {
         launcher: Arc<dyn ResidentLauncher>,
         apps: AppConfig,
     ) -> anyhow::Result<Self> {
-        Self::build(cfg, launcher, apps, None, None, None, None)
+        Self::build(
+            cfg,
+            launcher,
+            apps,
+            None,
+            None,
+            DaemonTuning::default(),
+            None,
+        )
     }
 
     fn build(
@@ -833,7 +844,7 @@ impl Cp {
         apps: AppConfig,
         singleton: Option<Arc<FileLock>>,
         shim_listener: Option<UnixListener>,
-        coordinator_limits: Option<daemon_parts::CoordinatorLimits>,
+        tuning: DaemonTuning,
         rollout_writer: Option<anyhow::Result<crate::resident_slice::RolloutWriter>>,
     ) -> anyhow::Result<Self> {
         let configured = launcher.configure_resident_slice();
@@ -857,14 +868,14 @@ impl Cp {
             crate::launch_models::OllamaSource::for_control_plane(),
         ));
         let found_scan = found::FoundScanConfig::for_control_plane(&home);
-        let approvals = Approvals::new(&cfg, singleton.is_some());
+        let approvals = Approvals::new(&cfg);
         let registry = RegistryGate::new(cfg.registry_path.clone());
         let nonces = proto::freshness::NonceLog::open(
             &cfg.store_dir.join(NONCE_LOG_FILE_NAME),
             proto::freshness::FRESHNESS_WINDOW_MS,
         )?;
         let daemon = if singleton.is_some() {
-            Some(DaemonParts::open(&cfg.store_dir, coordinator_limits)?)
+            Some(DaemonParts::open(&cfg.store_dir, tuning)?)
         } else {
             None
         };
@@ -935,10 +946,14 @@ impl Cp {
         })
     }
 
-    /// Returns the daemon's own stores, or the refusal a one-shot command
-    /// receives. This is the only place that distinguishes the daemon from a
+    /// This is the only place that distinguishes the daemon from a
     /// one-shot command. Each caller supplies its own refusal wording
     /// (`NotInOneShot::saying`).
+    #[cfg(feature = "testing")]
+    pub(crate) fn diagnostics_for_test(&self) -> &diagnostics::Diagnostics {
+        self.daemon().expect("a daemon control plane").diagnostics()
+    }
+
     fn daemon(&self) -> Result<&DaemonParts, NotInOneShot> {
         self.daemon.as_ref().ok_or(NotInOneShot::new())
     }
@@ -1041,7 +1056,7 @@ impl Cp {
         Some((md.ino(), md.mtime(), md.mtime_nsec()))
     }
 
-    /// Stores the frame, then queues it for delivery. `Outbox::publish`
+    /// `Outbox::publish`
     /// describes the ordering invariant held across the store append and
     /// sequence assignment.
     fn publish(&self, f: Frame) -> anyhow::Result<()> {
@@ -1052,8 +1067,6 @@ impl Cp {
         self.outbox.queue(msg)
     }
 
-    /// Claims an inbound worker slot, or returns `None` when all
-    /// `MAX_INBOUND_WORKERS` slots are taken.
     pub(crate) fn take_worker_slot(&self) -> Option<WorkerSlot> {
         self.inbound_workers
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
@@ -1089,7 +1102,16 @@ impl Cp {
     /// on `Cp` rather than every caller using `self.outbox` directly. The
     /// implementation is in `trace.rs`.
     fn notify(&self, model_id: Option<&str>, kind: proto::push::PushKind) {
-        self.trace.notify(&self.outbox, model_id, kind);
+        let name = model_id
+            .and_then(|id| {
+                self.registry
+                    .with(|registry| Ok(registry.get(id).map(|record| record.name.clone())))
+                    .ok()
+                    .flatten()
+            })
+            .filter(|name| !name.is_empty());
+        self.trace
+            .notify(&self.outbox, model_id, name.as_deref(), kind);
     }
 
     /// Persists one harness record. The implementation is in `trace.rs`. It
@@ -1282,7 +1304,7 @@ impl Cp {
             .record_marker(&self.outbox, &self.store, model_id, record)
     }
 
-    /// Publishes the activity map only when it changed. The last map stays in
+    /// The last map stays in
     /// the store for later subscribers, and an identical frame would only
     /// cause a redraw.
     pub(crate) fn publish_models_if_changed(&self, map: Activity) -> anyhow::Result<bool> {
@@ -1433,8 +1455,6 @@ impl Cp {
         theirs
     }
 
-    /// The binary for a harness, from the config that declares both.
-    ///
     /// The match has no catch-all arm, so adding a third harness fails to
     /// compile here until it has an arm. A `_` arm would silently start Claude
     /// for a new harness.
@@ -1447,27 +1467,57 @@ impl Cp {
 
     /// Lists the directories inside a device-supplied path, with the number
     /// of residents working in each.
-    pub(crate) fn list_dir(&self, requested: &str) -> anyhow::Result<Listing> {
-        let root = self
-            .cfg
-            .browse_root
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("no browsable root is configured on this server"))?;
-        let path = crate::browse::resolve_within(root, requested)?;
+    pub(crate) fn list_dir(
+        &self,
+        requested: &str,
+    ) -> Result<Listing, (&'static str, anyhow::Error)> {
+        use proto::payload::browse_refusal as reason;
+        let unreadable = |error: anyhow::Error| {
+            let word = if error
+                .chain()
+                .any(|cause| cause.is::<crate::browse::OutsideRoot>())
+            {
+                reason::OUTSIDE
+            } else {
+                reason::UNREADABLE
+            };
+            (word, error)
+        };
+        let root = self.cfg.browse_root.as_deref().ok_or_else(|| {
+            (
+                reason::NOT_SET_UP,
+                anyhow::anyhow!("no browsable root is configured on this server"),
+            )
+        })?;
+        let path = crate::browse::resolve_within(root, requested).map_err(unreadable)?;
         if !path.is_dir() {
-            anyhow::bail!("{} is not a directory", path.display());
+            let word = if !path.exists() {
+                reason::MISSING
+            } else {
+                reason::NOT_A_FOLDER
+            };
+            return Err((
+                word,
+                anyhow::anyhow!("{} is not a directory", path.display()),
+            ));
         }
         // The launch resolver is the only containment check, so browsing and
         // launching agree on what is inside the root.
-        let names = crate::browse::read_dir_names(root, &path)?;
-        let live = self.registry.with(|registry| {
-            Ok(registry
-                .list()
-                .into_iter()
-                .filter(|r| !matches!(r.state, ResidentState::Stopped | ResidentState::HandedOff))
-                .map(|r| r.dir.clone())
-                .collect::<Vec<_>>())
-        })?;
+        let names = crate::browse::read_dir_names(root, &path).map_err(unreadable)?;
+        let live = self
+            .registry
+            .with(|registry| {
+                Ok(registry
+                    .list()
+                    .into_iter()
+                    .filter(|r| {
+                        r.execution.kind == proto::payload::ExecutionKind::Independent
+                            && !matches!(r.state, ResidentState::Stopped | ResidentState::HandedOff)
+                    })
+                    .map(|r| r.dir.clone())
+                    .collect::<Vec<_>>())
+            })
+            .map_err(unreadable)?;
         let entries = names
             .into_iter()
             .map(|name| {
@@ -1489,7 +1539,9 @@ impl Cp {
                 }
             })
             .collect();
-        let canonical_root = root.canonicalize()?;
+        let canonical_root = root
+            .canonicalize()
+            .map_err(|error| unreadable(error.into()))?;
         let parent = if path == canonical_root {
             None
         } else {
@@ -1505,10 +1557,10 @@ impl Cp {
             .chain(std::iter::once(&canonical_root))
         {
             if candidate.to_str().is_none() {
-                anyhow::bail!(
+                return Err(unreadable(anyhow::anyhow!(
                     "{} is not valid UTF-8 and cannot be listed",
                     candidate.to_string_lossy()
-                );
+                )));
             }
         }
         Ok(Listing {
@@ -1756,8 +1808,6 @@ impl Cp {
                                 let Ok(parsed) = serde_json::from_str::<Frame>(line) else {
                                     continue;
                                 };
-                                // A stored record whose channel differs from the
-                                // requested one is skipped.
                                 if parsed.channel != channel {
                                     continue;
                                 }
@@ -1781,10 +1831,10 @@ impl Cp {
         }
     }
 
-    /// The number of whole-channel trace reads this control plane's store has
-    /// served. The store is private to this module, so a test asserting that a
-    /// lifecycle path performed none reads it through here (see
-    /// `TraceStore::range_reads`).
+    /// The number of trace reads this control plane's store has served, any of
+    /// which may parse a whole channel. The store is private to this module,
+    /// so a test asserting that a lifecycle path performed none reads it
+    /// through here (see `TraceStore::range_reads`).
     #[cfg(feature = "testing")]
     pub(crate) fn trace_range_reads(&self) -> u64 {
         self.store.range_reads()
@@ -1796,7 +1846,7 @@ impl Cp {
             .fail_appends_for_test(&format!("trace/{model_id}"));
     }
 
-    /// Whether a resident's shim connection is still registered. The close
+    /// The close
     /// handler runs on the adapter thread and takes the model's gate, so a
     /// test that needs that handler to have finished waits on this rather
     /// than on a sleep (see `shims::accept`).
@@ -1866,8 +1916,6 @@ impl Cp {
     /// disposition.
     pub fn run(self) -> anyhow::Result<()> {
         if !self.shims.is_bound() {
-            // A `Cp` built for a one-shot command has no adapter listener and
-            // cannot serve.
             anyhow::bail!(
                 "this Cp was opened for a one-shot command; it holds no adapter listener to \
                  serve — construct it with `Cp::new` to run the daemon"
@@ -2071,9 +2119,6 @@ pub fn session_in_use(session_id: &str, harness_bin: &Path, rule: HolderRule<'_>
     false
 }
 
-/// Orders `model_ids` deepest first by `parent_id` ancestry in `parents`,
-/// keeping request order among equal depths. An id missing from the snapshot
-/// has depth zero, and a cycle ends the walk rather than looping forever.
 fn removal_order_from(
     parents: &HashMap<String, Option<String>>,
     model_ids: &[String],

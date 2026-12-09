@@ -14,7 +14,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import path from 'node:path';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
-import type { Stack } from '../walkthrough/server.js';
+import { channelFile, type Stack } from '../walkthrough/server.js';
 
 afterEach(async () => { await teardownLiveDeviceStory(); });
 
@@ -32,14 +32,6 @@ const PEER_MESSAGE = 'counted to 1';
 
 function jsonRecord(pathname: string): Record<string, any> {
   return JSON.parse(readFileSync(pathname, 'utf8')) as Record<string, any>;
-}
-
-function channelFile(traceDir: string, channel: string): string {
-  const safe = [...Buffer.from(channel, 'utf8')].map((byte) =>
-    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
-      || byte === 45 || byte === 95 ? String.fromCharCode(byte) : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`,
-  ).join('');
-  return path.join(traceDir, `${safe}.jsonl`);
 }
 
 function nativeModelId(ownerId: string, harnessSessionId: string, nativeAgentId: string): string {
@@ -224,7 +216,7 @@ async function launchIntoAlpha(screen: Screen, name: string): Promise<string> {
   await page.locator('[data-new-resident]').tap();
   await page.locator('[data-dir="alpha"] .rowhit').waitFor();
   await page.locator('[data-dir="alpha"] .rowhit').tap();
-  await page.locator('[data-occupied-warning]').waitFor();
+  await page.locator('[data-crumb][aria-current="page"]', { hasText: 'alpha' }).waitFor();
   await page.locator('[data-resident-name]').fill(name);
   await page.locator('[data-harness="claude-code"]').tap();
   await page.locator('[data-launch-here]').tap();
@@ -287,8 +279,6 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     await page.locator(`[data-resident-open="${seeded.rootA}"]`).waitFor();
 
     // The new-resident plus button must be square with limited corner rounding.
-    // Measure the launch button’s 44×44 size, stylesheet-owned 8px corner and
-    // alignment in both color schemes.
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
       await settle(screen);
@@ -329,7 +319,7 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
       expect(await page.locator(`[data-bulk-select="${id}"]`).count(), `${id} has no box of its own on the landing`).toBe(0);
     }
     expect(await page.locator(`[data-resident-meta="${seeded.rootA}"]`).innerText(), 'the root says how many go with it')
-      .toMatch(/ · removes 3 sub‑agents too$/);
+      .toMatch(/ · Removes 3 sub-agents too$/);
 
     const boxA = page.locator(`[data-bulk-select="${seeded.rootA}"]`);
     const geometry = await boxA.evaluate((input) => {
@@ -363,7 +353,7 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
       const line = document.getElementById(input.getAttribute('aria-describedby') ?? '');
       return { text: line?.textContent ?? '', height: line?.getBoundingClientRect().height ?? 0, hidden: line?.classList.contains('vh') };
     });
-    expect(reason.text).toMatch(/^Can’t remove: “Child of B at a keyboard” .*keyboard/);
+    expect(reason.text).toMatch(/^Can’t remove: “Child of B at a keyboard” .*handed off/);
     expect(reason.height, 'the reason is on screen').toBeGreaterThan(0);
     expect(reason.hidden, 'the reason is not visually hidden').toBe(false);
     await page.locator(`[data-bulk-select="${seeded.rootC}"]`).tap();
@@ -376,7 +366,7 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
       await screen.shot(`landing-editing-${colorScheme}`, { fullPage: false });
     }
     await page.emulateMedia({ colorScheme: 'light' });
-    // Unticking changes the root count. The signed request later checks inclusion
+    // The signed request later checks inclusion
     // of its subtree.
     await boxA.tap();
     await expect.poll(() => page.locator('[data-forget-many]').innerText()).toBe('Remove (1)');
@@ -393,7 +383,8 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
 
     await page.locator('[data-forget-many]').tap();
     await page.locator('[data-bulk-confirmation]').waitFor();
-    expect(await page.locator('[data-bulk-confirmation] p').allInnerTexts()).toEqual(['Remove 2 residents?']);
+    expect(await page.locator('[data-bulk-confirmation] p').count()).toBe(0);
+    expect(await page.locator('[data-bulk-confirm-send]').innerText()).toBe('Remove 2 residents');
     await screen.shot('landing-confirmation', { fullPage: false });
     await page.locator('[data-bulk-confirm-send]').tap();
     // Confirmation exits Edit immediately. Full success removes the rows without
@@ -436,8 +427,6 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
     await page.locator('[data-workspaces-shell]').waitFor();
     expect(await page.locator('[data-launch-notice]').filter({ hasText: /limit|quota|bound/i }).count(), 'no client-side count refusal').toBe(0);
 
-    // Read activity order and status dots from the seeded state served by the
-    // control plane.
     await page.locator(`[data-resident-open="${ownerId}"]`).tap();
     await page.locator('[data-tail]').waitFor();
     await expect.poll(() => page.$eval('[data-tail]', (el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(100);
@@ -503,22 +492,23 @@ runIf('Landing correction: real boxes, nested removal, squared +, status dots, r
         });
       };
       expectStatus(seeded.natActive, 'active', 'Active');
-      expectStatus(seeded.natDone, 'inactive', 'Inactive');
+      expectStatus(seeded.natDone, 'finished', 'Finished');
       expectStatus(seeded.natUnknown, 'unknown', 'Status unknown');
-      expectStatus(seeded.kidRecent, 'inactive', 'Inactive');
-      expectStatus(seeded.detached[0]!, 'inactive', 'Inactive');
+      expectStatus(seeded.kidRecent, 'finished', 'Stopped');
+      expectStatus(seeded.detached[0]!, 'finished', 'Stopped');
       const active = byId.get(seeded.natActive)!;
       const inactive = byId.get(seeded.natDone)!;
       const unknown = byId.get(seeded.natUnknown)!;
       expect.soft(active.background, `${colorScheme}: active uses the green token`).toBe(tokens.live);
-      expect.soft(inactive.background, `${colorScheme}: inactive uses the red token`).toBe(tokens.halt);
+      expect.soft(inactive.background, `${colorScheme}: a finished sub-agent is the filled grey, never the red`).toBe(tokens.muted);
+      expect.soft(inactive.background, `${colorScheme}: finished is not the red of Failed`).not.toBe(tokens.halt);
       expect.soft(unknown.border, `${colorScheme}: unknown uses the gray token`).toBe(tokens.muted);
       expect.soft(active.background, `${colorScheme}: green and red differ`).not.toBe(inactive.background);
       expect.soft(contrast(active.background, active.cardBackground), `${colorScheme}: green dot contrast`).toBeGreaterThanOrEqual(3);
-      expect.soft(contrast(inactive.background, inactive.cardBackground), `${colorScheme}: red dot contrast`).toBeGreaterThanOrEqual(3);
+      expect.soft(contrast(inactive.background, inactive.cardBackground), `${colorScheme}: finished dot contrast`).toBeGreaterThanOrEqual(3);
       expect.soft(unknown.background, `${colorScheme}: unknown is hollow, not a colour`).toBe('rgba(0, 0, 0, 0)');
       expect.soft(contrast(unknown.border, unknown.cardBackground), `${colorScheme}: grey ring contrast`).toBeGreaterThanOrEqual(3);
-      expect.soft(unknown.border, `${colorScheme}: the ring is not the red`).not.toBe(inactive.background);
+      expect.soft(inactive.background, `${colorScheme}: finished is filled where unknown is hollow`).not.toBe(unknown.background);
       await screen.shot(`spawned-${colorScheme}`, { fullPage: false });
     }
     await page.emulateMedia({ colorScheme: 'light' });

@@ -52,7 +52,6 @@ function isPair(text: string, at: number): boolean {
   return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff;
 }
 
-/** Move an end index back so it does not fall between a surrogate pair. */
 function alignedEnd(text: string, end: number): number {
   if (end <= 0 || end >= text.length) return Math.min(end, text.length);
   const before = text.charCodeAt(end - 1);
@@ -61,7 +60,6 @@ function alignedEnd(text: string, end: number): number {
   return splitsPair ? end - 1 : end;
 }
 
-/** A fresh upload id: 16 random bytes as hex. */
 export function newUploadId(): string {
   return bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
 }
@@ -76,8 +74,6 @@ export function prepareSave(text: string, fits: (part: string) => boolean): Prep
  * makes a part that fit at measurement fit when it is sent. */
 export const WORST_CASE_PART_NUMBER = EDIT_MAX_BYTES;
 
-/** Build the `fits` check for `splitForUpload` from a frame measure such as
- * `conn.writeFits`, always using the worst-case part numbers. */
 export function fitsWithWorstCase<B extends object>(
   measure: (p: B & { part: number; parts: number; text: string }) => boolean,
   base: B,

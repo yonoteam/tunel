@@ -61,8 +61,6 @@ function codeOnScreen(phone: Phone): string {
   return (shown.textContent ?? '').replace(/\s/g, '');
 }
 
-/** Open the phone at desk step 4 as instructed. Before returning from step 5, verify that
- * a new pairing request is waiting at the daemon. */
 async function upToTheCode(stack: Stack, desk: DeskRun, phone: Phone, name: string): Promise<void> {
   await desk.waitFor(G1);
   expect(desk.output()).toContain(G0);
@@ -114,7 +112,7 @@ runIf('add-device pairs a phone by the code it shows, names it, and trusts the d
     await upToTheCode(stack, desk, phone, 'iPad');
 
     expect(phone.$('[data-pairing="code"]')).not.toBeNull();
-    expect(phone.screen()).toContain('Pair this device.');
+    expect(phone.screen()).toContain('Pair this device');
     expect(phone.screen()).toContain('Type this code on the computer:');
     expect(phone.$('[data-pair-fallback]')?.textContent).toBe('Paste from the computer instead');
     const code = codeOnScreen(phone);
@@ -136,7 +134,6 @@ runIf('add-device pairs a phone by the code it shows, names it, and trusts the d
     await desk.waitFor(G6);
     desk.type('yes');
     await desk.waitFor(G6B);
-    // Explain how to obtain the fingerprint before requesting it.
     const out = desk.output();
     expect(out.indexOf(G6A)).toBeGreaterThan(out.lastIndexOf(G6));
     expect(out.indexOf(G6A)).toBeLessThan(out.indexOf(G6B));
@@ -208,8 +205,6 @@ runIf('Ctrl-C before pairing removes the WireGuard entry it made, and pairs noth
     desk.interrupt();
     await desk.waitFor(G8);
     expect(await desk.exited).toBe(1);
-    // Cancellation must remove exactly the peer added by this run and restore its prior
-    // configuration.
     expect(desk.wgCalls()).toEqual([added[0], `set wg0 peer ${key} remove`]);
     expect(desk.wgConf().trimEnd()).toBe(desk.wgConfBefore.trimEnd());
     expect(enrolledNames(stack)).toEqual([]);

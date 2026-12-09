@@ -938,3 +938,110 @@ fn cancellation_and_retirement_racing_never_retires_an_active_generation() {
     let (_, record) = native.lookup(&harness.child_key);
     assert_eq!(record.unwrap().state, NativeState::Cancelling);
 }
+
+/// Two owners share nothing but the native projection gate. One owner's
+/// cancellation is held inside its socket write, as it would be behind an
+/// owner that has stopped reading, and the other owner's new child must still
+/// be projected before that write is released.
+#[test]
+fn a_cancellation_held_in_its_write_does_not_delay_another_owners_child() {
+    let capabilities = NativeCapabilities {
+        cooperative_cancel: true,
+        ..NativeCapabilities::default()
+    };
+    let harness = harness(NativeState::Running, NativeState::Running, capabilities);
+    let mut owner = connect_owner(&harness);
+
+    let workspace = harness.cfg.registry_path.parent().unwrap().join("other");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let other_owner = {
+        let mut registry = Registry::load_or_create(&harness.cfg.registry_path).unwrap();
+        let template = registry.get(&harness.owner_id).unwrap().clone();
+        registry
+            .reserve(&workspace, |id| {
+                let mut record = template.clone();
+                record.model_id = id.into();
+                record.unit = tunel_cp::launcher::unit_for(id);
+                record.dir = workspace.clone();
+                record.mandate_path = workspace.join("mandate.md");
+                record.session_id = Some("session-b".into());
+                record.name = "other owner".into();
+                record.execution = Default::default();
+                record
+            })
+            .unwrap()
+    };
+    let _other_shim = tunel_cp::testing::connect_shim(&harness.cp, &other_owner);
+    let other_child = NativeKey {
+        execution_owner_id: other_owner.clone(),
+        harness_session_id: "session-b".into(),
+        native_agent_id: "agent-b".into(),
+    }
+    .stable_id();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let cancelling = {
+        let cp = harness.cp.clone();
+        let child_id = harness.child_id.clone();
+        std::thread::spawn(move || {
+            tunel_cp::testing::cancel_native_with_write_held(&cp, &child_id, 1, "held", move || {
+                entered_tx.send(()).unwrap();
+                // A closed channel ends the hold too, so a failing test
+                // cannot leave this thread waiting.
+                let _ = release_rx.recv();
+            })
+        })
+    };
+    proto::testing::wait("the cancellation to enter its socket write", || {
+        Ok(entered_rx.try_recv().ok())
+    });
+
+    let projecting = {
+        let cp = harness.cp.clone();
+        let owner = other_owner.clone();
+        std::thread::spawn(move || {
+            tunel_cp::testing::deliver_registered_shim_message(
+                &cp,
+                tunel_cp::adapter::ShimToCp::NativeEvent {
+                    model_id: owner,
+                    envelope: tunel_cp::native::NativeEventEnvelope {
+                        harness_session_id: "session-b".into(),
+                        native_agent_id: "agent-b".into(),
+                        native_generation: None,
+                        source_cursor: 1,
+                        event: tunel_cp::native::NativeEventKind::Child {
+                            parent: None,
+                            label: Some("other child".into()),
+                            name: Some("other child".into()),
+                            state: NativeState::Running,
+                        },
+                    },
+                },
+            )
+        })
+    };
+    proto::testing::wait(
+        "the other owner's child to be projected while the cancellation write is held",
+        || {
+            Ok(
+                tunel_cp::testing::resident_record(&harness.cp, &other_child)
+                    .map_err(|error| error.to_string())?
+                    .map(|_| ()),
+            )
+        },
+    );
+    projecting.join().unwrap().unwrap();
+
+    release_tx.send(()).unwrap();
+    assert_eq!(cancelling.join().unwrap().unwrap(), "pending");
+    let mut line = String::new();
+    owner.read_line(&mut line).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["command"]["nonce"],
+        "held"
+    );
+    let operation = persisted_native_record(&harness).cancel_operation.unwrap();
+    assert_eq!(operation.phase, tunel_cp::native::NativeCancelPhase::Sent);
+    tunel_cp::testing::shutdown(&harness.cp);
+}

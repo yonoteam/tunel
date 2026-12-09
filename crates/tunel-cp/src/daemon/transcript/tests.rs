@@ -12,9 +12,12 @@ use super::*;
 /// assumptions would contain none.
 const REAL: &str = include_str!("../../../tests/fixtures/terminal-transcript.jsonl");
 
+// The recorded conversation with human-origin prompts for import tail tests.
+const HUMAN: &str = include_str!("../../../tests/fixtures/terminal-transcript-human.jsonl");
+
 fn fixture(dir: &Path) -> PathBuf {
     let path = dir.join("real.jsonl");
-    std::fs::write(&path, REAL).unwrap();
+    std::fs::write(&path, HUMAN).unwrap();
     path
 }
 
@@ -137,7 +140,7 @@ fn a_period_ending_in_an_unanswered_prompt_shows_the_exchange_before_it_too() {
 fn a_period_ending_in_an_answered_exchange_shows_only_that_exchange() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("answered.jsonl");
-    let mut text = REAL.to_string();
+    let mut text = HUMAN.to_string();
     text.push_str(
         &serde_json::json!({
             "type": "assistant",
@@ -445,9 +448,9 @@ fn a_missing_transcript_is_a_reason_and_not_a_guess() {
     let err = locate(dir.path(), Path::new("/nowhere"), "no-such-session")
         .expect_err("a session with no transcript was located anyway");
     assert!(
-        err.0.contains("no-such-session"),
+        err.text.contains("no-such-session"),
         "the note does not name the session it could not read: {}",
-        err.0
+        err.text
     );
 }
 
@@ -494,7 +497,8 @@ fn a_transcript_past_the_bound_is_refused_rather_than_read() {
         },
     )
     .expect_err("a transcript past the bound was read anyway");
-    assert!(err.0.contains("past the"), "{}", err.0);
+    assert!(err.text.contains("past the"), "{}", err.text);
+    assert_eq!(err.cause, UnreadableCause::TooLarge);
 }
 
 // -- The imported vocabulary -------------------------------------------
@@ -571,13 +575,14 @@ fn the_two_boundaries_are_the_bytes_their_sites_wrote() {
         })
     );
     assert_eq!(
-        unreadable_body(9, "the file was not there"),
+        unreadable_body(9, &Unreadable::other("the file was not there".into())),
         serde_json::json!({
             "type": "imported",
             "source": "terminal",
             "subtype": "unreadable",
             "at": 9u64,
             "reason": "the file was not there",
+            "cause": "unreadable",
         })
     );
 }
@@ -597,7 +602,7 @@ fn neither_boundary_can_carry_the_other_ones_field() {
         );
     }
     assert_eq!(
-        unreadable_body(9, "why").get("unreadable_lines"),
+        unreadable_body(9, &Unreadable::other("why".into())).get("unreadable_lines"),
         None,
         "a transcript that could not be read reported how many of its lines would not parse"
     );
@@ -626,7 +631,7 @@ fn every_imported_body_round_trips_to_the_bytes_it_was_read_from() {
     for body in [
         boundary_body(1, 0),
         boundary_body(1, 2),
-        unreadable_body(1, "why"),
+        unreadable_body(1, &Unreadable::other("why".into())),
     ] {
         let parsed: ImportedBoundary = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), body);
@@ -658,7 +663,7 @@ fn nothing_this_module_produces_can_claim_to_have_been_witnessed() {
     for body in [
         record_body(&held(Role::User, true), false),
         boundary_body(1, 0),
-        unreadable_body(1, "why"),
+        unreadable_body(1, &Unreadable::other("why".into())),
     ] {
         assert_eq!(body["type"], serde_json::json!("imported"));
         assert_eq!(body["source"], serde_json::json!("terminal"));
@@ -705,7 +710,6 @@ fn one_comparison_answers_for_a_transcript_record_and_for_a_threads_item() {
         skip: vec!["u-1".into(), "turn-9/item-1".into()],
     };
 
-    // Strictly before the cursor: imported, whatever the id.
     assert!(since.carried(999, "u-2"));
     assert!(since.carried(999, "turn-9/item-2"));
     // At the cursor's own millisecond the id decides. A record at that
@@ -968,8 +972,6 @@ const CWD: &str = "/home/op/project";
 const U: &str = "0b4c5f1e-2a3d-4e6f-8a9b-0c1d2e3f4a5b";
 const V: &str = "9e8d7c6b-5a49-4382-9170-6f5e4d3c2b1a";
 
-/// One assistant line naming `label`, padded to exactly `size` bytes
-/// including its newline.
 fn sized_line(label: &str, cwd: &str, size: usize) -> String {
     let build = |text: &str| {
         serde_json::json!({
@@ -1020,8 +1022,6 @@ fn labels(page: &FoundPage) -> Vec<String> {
     page.records.iter().map(label_of).collect()
 }
 
-/// Writes `text` to `projects/-home-op-project/U.jsonl` and returns the
-/// projects directory.
 fn transcript_with(text: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let projects = dir.path().join("projects");
@@ -1398,7 +1398,6 @@ fn found_record_does_not_mark_a_typed_prompt_as_the_operators() {
     );
 }
 
-/// A `user` line with the given top-level markers and string content.
 fn user_line(content: serde_json::Value, markers: serde_json::Value) -> serde_json::Value {
     let mut rec = serde_json::json!({
         "type": "user",
@@ -1452,7 +1451,6 @@ fn found_record_says_typed_only_for_what_a_person_typed() {
         )),
         not
     );
-    // Lines that carry no marker.
     let none = serde_json::json!({});
     for content in [
         "<command-name>/model</command-name>",
@@ -1618,4 +1616,100 @@ fn found_page_serves_an_image_as_its_placeholder_and_pages_each_record_once() {
             "the base64 was served"
         );
     }
+}
+
+#[test]
+fn an_imported_task_notification_is_not_the_operators_words() {
+    for source in ["system", "sdk"] {
+        for answered in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("notification.jsonl");
+            let mut records = vec![
+                serde_json::json!({
+                    "type": "user", "uuid": "human", "timestamp": "2026-11-29T09:00:00.000Z",
+                    "promptSource": "typed", "origin": {"kind": "human"},
+                    "message": {"role": "user", "content": "Check the totals"}
+                }),
+                serde_json::json!({
+                    "type": "assistant", "uuid": "reply", "timestamp": "2026-11-29T09:00:01.000Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Checking"}]}
+                }),
+                serde_json::json!({
+                    "type": "user", "uuid": "notification", "timestamp": "2026-11-29T09:00:02.000Z",
+                    "promptSource": source, "origin": {"kind": "task-notification"},
+                    "message": {"role": "user", "content": "<task-notification>Done</task-notification>"}
+                }),
+            ];
+            if answered {
+                records.push(serde_json::json!({
+                    "type": "assistant", "uuid": "last", "timestamp": "2026-11-29T09:00:03.000Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "The totals match"}]}
+                }));
+            }
+            std::fs::write(
+                &path,
+                records
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            let held = from_start(&path);
+            assert_eq!(
+                held.records.iter().map(|r| r.typed).collect::<Vec<_>>(),
+                if answered {
+                    vec![true, false, false, false]
+                } else {
+                    vec![true, false, false]
+                },
+                "source={source}, answered={answered}"
+            );
+            assert_eq!(held.tail_from, 0);
+            assert_eq!(held.unanswered, None);
+            let origins: Vec<_> = held
+                .records
+                .iter()
+                .map(|r| record_body(r, false)["tunel_origin"].clone())
+                .collect();
+            assert_eq!(
+                origins,
+                if answered {
+                    vec![
+                        serde_json::json!("operator"),
+                        serde_json::Value::Null,
+                        serde_json::Value::Null,
+                        serde_json::Value::Null,
+                    ]
+                } else {
+                    vec![
+                        serde_json::json!("operator"),
+                        serde_json::Value::Null,
+                        serde_json::Value::Null,
+                    ]
+                }
+            );
+        }
+    }
+    let program = serde_json::json!({
+        "type": "user", "uuid": "program", "timestamp": "2026-11-29T09:00:00.000Z",
+        "promptSource": "sdk", "message": {"role": "user", "content": "Check the totals"}
+    });
+    let held = held_record(&program).unwrap();
+    assert!(!held.typed);
+    assert!(record_body(&held, false).get("tunel_origin").is_none());
+}
+
+#[test]
+fn the_recorded_sdk_prompts_are_not_imported_as_the_operators_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recorded.jsonl");
+    std::fs::write(&path, REAL).unwrap();
+    let held = from_start(&path);
+    assert_eq!(
+        held.records.iter().map(|r| r.typed).collect::<Vec<_>>(),
+        [false, false, false, false, true, false, false, false]
+    );
+    assert_eq!(held.tail_from, 4);
+    assert_eq!(held.unanswered, None);
 }

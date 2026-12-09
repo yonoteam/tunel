@@ -212,7 +212,6 @@ fi
 RESPONSE="$(cat "$RESPONSE_FILE")"
 echo "$RESPONSE"
 
-# Propagate an ok:false reply as failure after printing the daemon's explanation.
 python3 -c '
 import json, sys
 try:

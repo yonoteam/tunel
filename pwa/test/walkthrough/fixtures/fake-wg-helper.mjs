@@ -66,8 +66,6 @@ function log(...args) {
   console.log('[fake-wg-helper]', ...args);
 }
 
-/** The reply to one request, by the one thing that decides it: whether this
- *  pretend interface holds a peer at that address. */
 function replyTo(request) {
   if (typeof request.ip === 'string' && request.ip.startsWith(base)) {
     return { ok: true, peer_pub: `fake-peer-${request.ip}` };

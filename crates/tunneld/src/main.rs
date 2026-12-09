@@ -1,5 +1,6 @@
 use anyhow::Context;
 use clap::Parser;
+use proto::identity::write_secret;
 use std::path::PathBuf;
 use tunneld::config::Config;
 use tunneld::registry::Registry;
@@ -122,28 +123,6 @@ enum Cli {
         #[arg(long)]
         dry_run: bool,
     },
-}
-
-/// The writer applies owner-only mode at creation, as in
-/// `proto::identity::Keys::save`.
-fn write_secret(path: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600) // applies at creation: never world-readable
-            .open(path)?;
-        f.write_all(data)?;
-        // Opening an existing file ignores `mode()`, so tighten its permissions too.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, data)?;
-    Ok(())
 }
 
 /// The function uses Tokio's signal integration to wake the existing runtime
@@ -626,8 +605,6 @@ fn revoke_at_the_desk(
     Ok(())
 }
 
-/// The function rejects ambiguous or unsafe peer selection before acting.
-/// Interface or file-update failures can also occur after selection succeeds.
 fn revoke_the_peer(
     paths: &tunel_wg_helper::Paths,
     cfg: &Config,

@@ -47,15 +47,17 @@ would report a stopped control plane as a configuration failure.
 
 ## The rule it reproduces
 
-`cgroup_names_unit` in `crates/tunneld/src/cplink.rs`. The unit name must equal
+`cgroup_names_unit` in `crates/proto/src/cgroup.rs`, which `check_cp_peer` in
+`crates/tunneld/src/cplink.rs` calls. The unit name must equal
 a whole `/`-separated segment of a line of `/proc/<pid>/cgroup`, taken after
 the last colon.
 
 **Segment equality, never substring containment.** A unit named
 `resident-tunel-cp.service-x.service` *contains* `tunel-cp.service` and is a
 completely different unit; a `grep` would accept it and this does not. The
-script's `awk` is written to fail that case, and the case is exercised in this
-directory's own checks rather than assumed.
+script's `awk` is written to fail that case. The Rust rule's tests in
+`crates/tunneld/src/cplink/tests.rs` exercise it; the script's `awk` has no
+test of its own.
 
 **An empty unit is refused, not defaulted.** Every absolute cgroup path splits
 to a leading empty segment, so an empty configured unit matches every peer —
@@ -81,8 +83,8 @@ cp_peer_check = "some-other.service"   # require a different unit
 
 **Write it at the top level, above the `[wg]` table header.** Below that
 header TOML reads the key as `wg.cp_peer_check`, `deny_unknown_fields` refuses
-the config, and the daemon does not start. This is the same trap `card_socket`
-already cost this project once.
+the config, and the daemon does not start. The installers insert
+`card_socket` and `preview_socket` above that header for the same reason.
 
 ## What this does not establish
 
@@ -90,5 +92,6 @@ The check raises the bar on who may speak on that socket; it does not close
 it. Every resident runs under the operator's own uid, so a process running as
 the operator can stop the control plane and start a unit of its own under the
 same name, whose cgroup then satisfies this exactly. `check_cp_peer`'s own doc
-comment states the residual, and the complete answer is the deferred resident
-sandbox. Nothing here changes that.
+comment states the residual. The dedicated resident host is the trust domain
+(`docs/security.md`, *Trust boundary: the dedicated resident host*), and
+nothing here changes that.

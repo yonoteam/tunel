@@ -109,7 +109,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
-use proto::update::{DeployCard, DeployOutcome, DeployResult, TunToUpdater, UpdaterToTun};
+use proto::update::{
+    deploy_reason, DeployCard, DeployOutcome, DeployResult, TunToUpdater, UpdaterToTun,
+};
 
 use crate::ceremony;
 use crate::install::Operator;
@@ -128,10 +130,10 @@ const SHORT_HASH_LEN: usize = 12;
 
 /// The longest NDJSON line [`CardConfig::new`] lets this module read before
 /// it closes the connection. It fits a [`DeployCard`] with every target this
-/// crate can produce (four) and long commit and summary text. It is far below
-/// [`crate::bundle::MAX_BUNDLE_BYTES`], because this socket carries metadata
-/// and never bundle bytes.
+/// crate can produce (four) and long commit and summary text. This socket
+/// carries metadata and never bundle bytes.
 const MAX_LINE_BYTES: u64 = 64 * 1024;
+const _: () = assert!(MAX_LINE_BYTES < crate::bundle::MAX_BUNDLE_BYTES);
 
 /// [`CardConfig::new`]'s poll interval (module doc, "Each new connection
 /// receives the current state first"). At one second, a stage arriving on
@@ -192,8 +194,7 @@ impl std::fmt::Debug for CardConfig {
 }
 
 impl CardConfig {
-    /// The production configuration for `operator`: real paths, the real clock,
-    /// and a restarter that runs `systemctl`. No default exists, so every
+    /// No default exists, so every
     /// configuration names an operator account.
     pub fn new(operator: Operator) -> Self {
         Self {
@@ -213,7 +214,7 @@ impl CardConfig {
 }
 
 impl CardConfig {
-    /// The watchdog for this configuration over `store` and `gate`. `main` builds
+    /// `main` builds
     /// the supervisor's watchdog from the same values, so both use the same
     /// store, gate, paths, clock and restarter.
     pub fn watchdog(&self, store: Arc<Store>, gate: Arc<std::sync::Mutex<()>>) -> Watchdog {
@@ -484,7 +485,7 @@ async fn read_loop(read_half: OwnedReadHalf, shared: Arc<Shared>, tx: mpsc::Send
         }
         line.pop();
         if line.iter().all(u8::is_ascii_whitespace) {
-            continue; // tolerate a stray blank line between frames
+            continue;
         }
         let text = match std::str::from_utf8(&line) {
             Ok(t) => t,
@@ -606,10 +607,7 @@ async fn handle_response(shared: Arc<Shared>, payload: Value, tx: &mpsc::Sender<
         // Marked before the gate is taken, so a root approval that finds the
         // gate held can say a deploy is being installed.
         let _installing = shared_for_blocking.root.installing();
-        let _guard = shared_for_blocking
-            .install_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::lock_recover(&shared_for_blocking.install_gate);
         run_response(
             &shared_for_blocking.watchdog,
             &shared_for_blocking.root,
@@ -659,10 +657,7 @@ async fn handle_root_response(
 fn admit_response(shared: &Shared) -> bool {
     let now = (shared.config.response_now)();
     {
-        let mut last_response_at = shared
-            .last_response_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut last_response_at = crate::lock_recover(&shared.last_response_at);
         if let Some(last) = *last_response_at {
             if now.duration_since(last) < shared.config.response_min_interval {
                 tracing::warn!(
@@ -696,6 +691,7 @@ fn run_response(
         tracing::warn!("card.sock: approval refused; a root command is running");
         let mut refused = refusal_shell(store, &payload);
         refused.message = ROOT_COMMAND_RUNNING.to_string();
+        refused.reason = Some(deploy_reason::ROOT_RUNNING.to_string());
         let _ = tx.blocking_send(UpdaterToTun::Result(refused));
         return;
     }
@@ -708,6 +704,7 @@ fn run_response(
         let mut refused = refusal_shell(store, &payload);
         refused.message = "The previous update is still being checked. Approve this one after its result appears."
             .to_string();
+        refused.reason = Some(deploy_reason::PREVIOUS_PENDING.to_string());
         let _ = tx.blocking_send(UpdaterToTun::Result(refused));
         return;
     }
@@ -792,7 +789,7 @@ fn internal_error_result(store: &Store, request_id: &str, serial: u64) -> Deploy
         outcome: DeployOutcome::Refused,
         message: "an internal error prevented installing this approved build".to_string(),
         candidate_build: None,
-        reason: None,
+        reason: Some(deploy_reason::INTERNAL.to_string()),
         outstanding_rollback_failure: watchdog::rollback_failure_outstanding(store),
     }
 }
@@ -804,6 +801,7 @@ fn internal_error_result(store: &Store, request_id: &str, serial: u64) -> Deploy
 fn refusal_result(store: &Store, payload: &Value, err: &VerifyError) -> DeployResult {
     let mut result = refusal_shell(store, payload);
     result.message = safe_refusal_message(err);
+    result.reason = Some(err.reason_word().to_string());
     result
 }
 
@@ -992,9 +990,7 @@ pub fn current_publishable_state(store: &Store, now_ms: u64) -> Option<UpdaterTo
 }
 
 /// Builds the `Result` frame [`current_publishable_state`] replays for
-/// `entry`. Every caller passes a non-empty `message`, so that a replayed
-/// `Installed` entry written without a `detail` says `"installed"`, as the
-/// live result does.
+/// `entry`.
 fn result_frame(
     entry: &LogEntry,
     outcome: DeployOutcome,
@@ -1015,7 +1011,6 @@ fn result_frame(
 
 /// The card for a pending stage. `watchdog` is always true because this
 /// updater runs every install under the watchdog.
-/// `previous_rollback_failed` is the failed-rollback flag.
 fn card_from_meta(meta: &StagedMeta, serial: u64, previous_rollback_failed: bool) -> DeployCard {
     let short_hash: String = meta.sha256.chars().take(SHORT_HASH_LEN).collect();
     DeployCard {
@@ -1038,8 +1033,6 @@ fn card_from_meta(meta: &StagedMeta, serial: u64, previous_rollback_failed: bool
 mod tests {
     use super::*;
 
-    /// The refusal for an approval no pinned signer verifies is one plain
-    /// sentence on the phone, and the error's own text is kept for logs.
     #[test]
     fn an_untrusted_deploy_key_reads_as_one_plain_sentence() {
         assert_eq!(
@@ -1051,7 +1044,6 @@ mod tests {
             .contains("inner signature"));
     }
 
-    /// With no pinned signer, the phone shows the same sentence.
     #[test]
     fn no_pinned_signer_reads_as_the_same_sentence() {
         assert_eq!(

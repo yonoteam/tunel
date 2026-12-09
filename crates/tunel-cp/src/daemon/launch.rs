@@ -150,7 +150,7 @@ impl Cp {
         self.start_resident_as(dir, mandate_path, prompt, Harness::ClaudeCode)
     }
 
-    /// Starts a resident on the named harness. A launch from a phone calls it
+    /// A launch from a phone calls it
     /// with the values the operator signed.
     pub fn start_resident_as(
         &self,
@@ -399,17 +399,17 @@ impl Cp {
     /// Starts a Claude resident without a prompt, recording the conventional
     /// mandate path. It serves callers that name no harness.
     ///
-    /// Only `testing::launch_from_wire` calls it, so a build without that
-    /// feature has no caller. It is marked `allow(dead_code)` rather than
+    /// Only `testing::launch_from_wire` calls it. It is kept rather than
     /// removed because the tests that use it are the containment suite for
     /// device-supplied launch paths, and they test the call without a
     /// harness.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    #[cfg(feature = "testing")]
     pub(crate) fn launch_from_wire(&self, requested: &str, create: bool) -> anyhow::Result<String> {
         self.launch_from_wire_as(requested, create, Harness::ClaudeCode)
     }
 
     /// Same as `launch_from_wire`, for the harness the device signed for.
+    #[cfg(feature = "testing")]
     pub(crate) fn launch_from_wire_as(
         &self,
         requested: &str,

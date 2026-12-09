@@ -58,7 +58,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use proto::update::{DeployOutcome, DeployResult};
+use proto::update::{deploy_reason, DeployOutcome, DeployResult};
 
 use crate::bundle::PREFIX_PWA;
 use crate::install::{
@@ -69,12 +69,13 @@ use crate::store::{
 };
 use crate::verify::VerifiedDeploy;
 
+/// The reason word every earlier updater wrote for any failed install. This
+/// updater writes a finer word instead, but [`decode_detail`] still reads it
+/// from log lines and flags an earlier updater left behind.
+pub use proto::update::deploy_reason::INSTALL_FAILED;
 /// The reason word for a rollback because no device confirmed the new build
 /// in time. The app maps it to its own sentence (`pwa/src/views/deploy.ts`).
-pub const NO_DEVICE_REACHED: &str = "no_device_reached";
-/// The reason word for a rollback because the install itself failed: a
-/// file could not be written, or a restart failed or overran.
-pub const INSTALL_FAILED: &str = "install_failed";
+pub use proto::update::deploy_reason::NO_DEVICE_REACHED;
 
 /// How long after both restarts return a device has to confirm the new
 /// build. The value is the design's, kept unchanged by the operator.
@@ -99,7 +100,6 @@ pub const RESTART_TIME_LIMIT: Duration = Duration::from_secs(120);
 pub const BOOT_WAIT: Duration = Duration::from_secs(120);
 /// The pause between two probes of the user manager during [`BOOT_WAIT`].
 pub const BOOT_POLL: Duration = Duration::from_secs(2);
-/// The bound on one probe of the user manager.
 const MANAGER_PROBE_LIMIT: Duration = Duration::from_secs(5);
 /// How often [`Watchdog::run_supervisor`] checks the deadline. The deadline
 /// is minutes away, so a check up to one interval late does not matter.
@@ -164,8 +164,7 @@ impl Restarter for SystemctlRestarter {
     }
 }
 
-/// Runs `command`, failing if it cannot start, exits non-zero, or is still
-/// running after `limit`. On overrun the client is killed and reaped, which
+/// On overrun the client is killed and reaped, which
 /// cancels no systemd job (module doc, "Restarts").
 pub fn run_bounded(command: &[String], limit: Duration) -> anyhow::Result<()> {
     let (program, args) = command
@@ -206,11 +205,9 @@ pub fn encode_detail(reason: &str, message: &str) -> String {
     format!("{reason}: {message}")
 }
 
-/// Splits a `detail` written by [`encode_detail`] into its reason word and
-/// message. Anything else is all message, with no reason.
 pub fn decode_detail(detail: &str) -> (Option<String>, String) {
     if let Some((head, rest)) = detail.split_once(": ") {
-        if head == NO_DEVICE_REACHED || head == INSTALL_FAILED {
+        if deploy_reason::ROLLBACK.contains(&head) {
             return (Some(head.to_string()), rest.to_string());
         }
     }
@@ -251,7 +248,6 @@ pub fn rollback_failure_outstanding(store: &Store) -> bool {
     }
 }
 
-/// What [`Watchdog::commit`] did with a device's commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitOutcome {
     /// Accepted: `Installed` is on record and this is the result to publish.
@@ -322,7 +318,7 @@ impl Watchdog {
     /// Takes the install gate, recovering from poison as every other holder
     /// of it does.
     pub fn lock_gate(&self) -> MutexGuard<'_, ()> {
-        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+        crate::lock_recover(&self.gate)
     }
 
     /// Installs an approved, already-consumed bundle under the watchdog.
@@ -348,13 +344,13 @@ impl Watchdog {
         let carries_pwa = verified.targets.iter().any(|t| t.name == PREFIX_PWA);
         let candidate_build = candidate_build(&bundle_path, carries_pwa, &self.pwa_dir);
 
-        let refused = |message: &str| DeployResult {
+        let refused = |reason: &str, message: &str| DeployResult {
             request_id: verified.request_id.clone(),
             serial,
             outcome: DeployOutcome::Refused,
             message: message.to_string(),
             candidate_build: None,
-            reason: None,
+            reason: Some(reason.to_string()),
             outstanding_rollback_failure: rollback_failure_outstanding(&self.store),
         };
 
@@ -362,6 +358,7 @@ impl Watchdog {
             tracing::error!(error = %err, request_id = %verified.request_id,
                 "watchdog: could not copy the live build aside; nothing installed");
             publish(refused(
+                deploy_reason::NOT_COPIED,
                 "The running build could not be copied. Nothing was installed.",
             ));
             return;
@@ -378,7 +375,10 @@ impl Watchdog {
         if let Err(err) = self.store.write_watchdog_state(&state) {
             tracing::error!(error = %err, request_id = %verified.request_id,
                 "watchdog: could not write watchdog.json; nothing installed");
-            publish(refused("The updater could not save its install record."));
+            publish(refused(
+                deploy_reason::RECORD_UNSAVED,
+                "The updater could not save its install record.",
+            ));
             return;
         }
 
@@ -413,6 +413,7 @@ impl Watchdog {
                     "watchdog: install failed before any managed write; nothing to restore");
                 self.remove_state();
                 publish(refused(
+                    deploy_reason::NOT_UNPACKED,
                     "The approved build could not be unpacked. Nothing was installed.",
                 ));
                 return;
@@ -421,7 +422,7 @@ impl Watchdog {
                 request_id = %state.request_id, "watchdog: install failed partway; rolling back");
             self.roll_back(
                 &state,
-                INSTALL_FAILED,
+                deploy_reason::FILES_NOT_WRITTEN,
                 "Some files of the new build could not be written.",
                 false,
                 publish,
@@ -438,7 +439,7 @@ impl Watchdog {
                     "watchdog: restart failed or overran; rolling back");
                 self.roll_back(
                     &state,
-                    INSTALL_FAILED,
+                    deploy_reason::RESTART_FAILED,
                     &restart_failed_sentence(label),
                     false,
                     publish,
@@ -458,7 +459,7 @@ impl Watchdog {
                 "watchdog: could not record the awaiting phase; rolling back");
             self.roll_back(
                 &state,
-                INSTALL_FAILED,
+                deploy_reason::RECORD_UNSAVED,
                 "The updater could not save its install record.",
                 false,
                 publish,
@@ -579,7 +580,7 @@ impl Watchdog {
                     "watchdog: an install stopped without finishing; rolling back");
                 self.roll_back(
                     &state,
-                    INSTALL_FAILED,
+                    deploy_reason::INSTALL_INTERRUPTED,
                     "The install stopped before it finished.",
                     false,
                     &mut |_| {},
@@ -648,10 +649,7 @@ impl Watchdog {
                 LogEvent::Installed | LogEvent::RolledBack | LogEvent::RollbackFailed
             )
         });
-        let already = self
-            .rolled_back
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let already = crate::lock_recover(&self.rolled_back)
             .iter()
             .any(|(id, serial)| *id == state.request_id && *serial == state.serial);
         if finished || already {
@@ -700,7 +698,7 @@ impl Watchdog {
                     "watchdog: startup found an install that never finished; rolling back");
                 self.roll_back(
                     &state,
-                    INSTALL_FAILED,
+                    deploy_reason::INSTALL_INTERRUPTED,
                     "The updater stopped before the install finished.",
                     true,
                     &mut |_| {},
@@ -744,7 +742,7 @@ impl Watchdog {
             deadline_ms: None,
         };
         let detail = encode_detail(
-            INSTALL_FAILED,
+            deploy_reason::RECORD_UNREADABLE,
             "The updater could not read its install record. The previous build was not restored.",
         );
         if let Err(err) = self.store.write_rollback_failed_flag(&RollbackFailedFlag {
@@ -846,15 +844,14 @@ impl Watchdog {
         }
     }
 
-    /// Runs the startup recovery, then checks the deadline every `interval`
-    /// for the life of the process. Started on a thread of its own by
+    /// Started on a thread of its own by
     /// `main`.
     pub fn run_supervisor(self: Arc<Self>, interval: Duration) {
         self.recover_at_startup();
         self.watch_deadline(interval);
     }
 
-    /// Checks the deadline every `interval`, for ever. It is the part of
+    /// It is the part of
     /// [`Self::run_supervisor`] after recovery, separate so a test can drive
     /// it alone.
     pub fn watch_deadline(&self, interval: Duration) {
@@ -876,10 +873,7 @@ impl Watchdog {
         at_boot: bool,
         publish: &mut dyn FnMut(DeployResult),
     ) {
-        self.rolled_back
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((state.request_id.clone(), state.serial));
+        crate::lock_recover(&self.rolled_back).push((state.request_id.clone(), state.serial));
         match self.restore(at_boot) {
             Ok(()) => {
                 let message = cause.to_string();
@@ -946,13 +940,7 @@ impl Watchdog {
         }
         let restarts: [(&str, Vec<String>); 2] = [
             ("tunel-cp", install::restart_tunel_cp(&self.operator)),
-            (
-                "tunneld",
-                install::RESTART_TUNNELD
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-            ),
+            ("tunneld", install::restart_tunneld()),
         ];
         for (label, command) in restarts {
             if let Err(err) = self.restarter.restart(label, &command, RESTART_TIME_LIMIT) {
@@ -987,7 +975,6 @@ impl Watchdog {
         Ok(())
     }
 
-    /// Waits up to [`BOOT_WAIT`] for the operator's user manager to answer.
     /// The caller restarts whatever this returns.
     fn wait_for_user_manager(&self) -> bool {
         let started = self.clock.now_ms();
@@ -1114,7 +1101,6 @@ fn sw_js_in_bundle(bundle: &Path) -> Option<String> {
     None
 }
 
-/// The first `tunel-shell-<12 lowercase hex>` in `text`.
 pub fn find_build_id(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(at) = rest.find(BUILD_ID_PREFIX) {

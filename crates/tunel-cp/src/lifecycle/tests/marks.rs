@@ -37,9 +37,6 @@ fn owes(kind: MarkKind) -> Option<Mark> {
     Some(Mark { kind, reason: None })
 }
 
-/// Checks the marks table cell by cell against the transitions `next`
-/// returns.
-///
 /// The rows are written out by hand. Rows derived from `mark` would agree
 /// with it by construction and check nothing.
 ///

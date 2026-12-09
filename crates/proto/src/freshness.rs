@@ -86,9 +86,6 @@ pub enum Persistence {
     InMemoryOnly(String),
 }
 
-/// The function rejects timestamps too far in the past or future, and rejects
-/// [`UNSTAMPED`].
-///
 /// A future timestamp needs the same bound: otherwise a payload stamped a year
 /// ahead could remain usable for that year. Missing and expired timestamps use
 /// the same refusal reason, as described on [`UNSTAMPED`].
@@ -193,8 +190,6 @@ impl NonceLog {
         Ok((seen, aged))
     }
 
-    /// The method records a device/nonce pair, rejecting one already retained.
-    ///
     /// The caller must first validate `issued_at` with [`check_issued_at`]. This
     /// method uses it only for retention and does not check freshness again.
     pub fn note(
@@ -278,7 +273,6 @@ impl NonceLog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum Admitted {
-    /// The variant records whether the spent nonce was persisted for restart.
     Spent(Persistence),
     /// An optional nonce was absent or empty. The command has no single-use
     /// protection.

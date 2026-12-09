@@ -1,7 +1,7 @@
 //! The desk key ceremony: filing a submitted deploy key as a candidate, and
 //! promoting a candidate into the pinned signer set.
 //!
-//! Both functions delegate to [`crate::store::Store`]. This module stores
+//! This module stores
 //! nothing and parses no key material. It gives `card.rs`'s `Enroll` handler
 //! and `main.rs`'s `trust` subcommand one call each, so neither reaches into
 //! the rest of `Store` (`pinned_signers`, staging, the log).

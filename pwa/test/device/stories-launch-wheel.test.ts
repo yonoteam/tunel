@@ -12,11 +12,14 @@
 // A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
 // `confirmed on device`.
 import { test, expect, afterEach } from 'vitest';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { Stack } from '../walkthrough/server.js';
 import {
-  deviceStory, deviceReady, teardownLiveDeviceStory, SETTLE_LIMIT_FRAMES, SETTLE_STILL_FRAMES, type Screen,
+  deviceStory, deviceReady, teardownLiveDeviceStory, HOME_SCREEN, SETTLE_LIMIT_FRAMES, SETTLE_STILL_FRAMES, type Screen,
 } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { WHEEL_ROW_PX as ROW_PX, WHEEL_VISIBLE_ROWS as VISIBLE_ROWS } from '../../src/views/model-wheel.js';
 
 // A timeout can leave `deviceStory` suspended before its `finally` runs.
 // This hook provides teardown then. See `live` in `screen.ts`.
@@ -27,10 +30,6 @@ afterEach(async () => {
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
 
-// Match `WHEEL_ROW_PX` and the minimum touch target.
-const ROW_PX = 44;
-// Match `WHEEL_VISIBLE_ROWS`.
-const VISIBLE_ROWS = 5;
 const WHEEL = '[data-model-wheel]';
 // Place the wheel past the midpoint of the third row, nearest the fourth.
 const BETWEEN_ROWS_PX = 2 * ROW_PX + 30;
@@ -88,6 +87,8 @@ runIf('the wheel is five rows tall, every row is a finger target, it opens on it
       };
     }, WHEEL);
 
+    expect(ROW_PX, 'a wheel row is a finger target').toBeGreaterThanOrEqual(44);
+    expect(VISIBLE_ROWS, 'the wheel shows five rows').toBe(5);
     expect(g.scroller.height, 'the wheel is not five rows tall').toBeCloseTo(VISIBLE_ROWS * ROW_PX, 0);
     for (const [i, row] of g.rowBoxes.entries()) {
       expect(row.height, `row ${g.ids[i]} is not a whole row tall`).toBeCloseTo(ROW_PX, 0);
@@ -152,14 +153,6 @@ runIf('the wheel is five rows tall, every row is a finger target, it opens on it
   });
 }, 90_000);
 
-
-// Use the Home Screen app's 414×896 CSS-pixel viewport from context creation.
-// The iPhone 11 Safari preset is 715px tall. Resizing was measured to report
-// `innerHeight` 896 while the fixed scroller and screenshot remained 715px.
-// The iPhone XR preset supplies 414×896 mobile WebKit metrics from the start.
-// Its pixel scale is 3 rather than 2, which does not change CSS box sizes.
-const HOME_SCREEN = { device: 'iPhone XR', height: 896 };
-
 // Use one scroll for the whole page, with no inner height limit or scroll
 // inside the launch panel.
 runIf('with the wheel showing on any harness row, Launch here is on screen with nothing scrolled, and the launch panel has no scroll of its own', async () => {
@@ -205,6 +198,71 @@ runIf('with the wheel showing on any harness row, Launch here is on screen with 
       await screen.shot(`launch-visible-${harness}`, { fullPage: false });
     }
   }, { ollama: ['qwen3:0.6b', 'gemma4:e4b'] }, { device: HOME_SCREEN.device });
+}, 90_000);
+
+
+/** Claude 2.1.332's catalogue as the wheel orders it, by display name. The
+ *  fake answers the launch picker's `list_models` with this catalogue. */
+const CLAUDE_BY_NAME = [
+  'Fable 5', 'Fable 5.1', 'Fable 5.2', 'Haiku 4.5', 'Haiku 5.5', 'Opus 4.6', 'Opus 4.7',
+  'Opus 4.8', 'Opus 5', 'Opus 5.5', 'Sonnet 4.6', 'Sonnet 5', 'Sonnet 5.5',
+];
+
+/** The model the registry stores for a resident, which is what a pick-up
+ *  passes back to `--model`. */
+function registryModel(stack: Stack, modelId: string): string | undefined {
+  const file = path.join(stack.dir, 'residents.json');
+  if (!existsSync(file)) return undefined;
+  const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { harness_model?: string }>;
+  return raw[modelId]?.harness_model;
+}
+
+// Mutation: in `pwa/src/model/launch-models.ts`, have `openingId` ignore the
+// harness default, and the wheel opens on Fable 5, its top row.
+runIf('the Claude row shows Claude\'s 13 models by name, opens on Opus 5.5 with Launch here on screen, and Opus 4.8 launches claude-opus-4-8', async () => {
+  await deviceStory('launch-wheel-claude-names', async (stack, screen) => {
+    await screen.open();
+    await screen.waitForSelector('[data-new-resident]');
+    await screen.page.locator('[data-new-resident]').first().tap();
+    await screen.waitForSelector('[data-launch-here]');
+    await screen.type('[data-resident-name]', 'tunel');
+    await screen.type('[data-new-dir]', 'tunel');
+    await screen.page.locator('[data-harness="claude-code"]').tap();
+    await screen.waitFor(async () => (await screen.count('[data-wheel-row]')) === CLAUDE_BY_NAME.length,
+      'the Claude wheel to offer the catalogue', 20_000);
+    await screen.waitForScrollSettle(WHEEL);
+
+    const names = await screen.page.$$eval('[data-wheel-row]', (rows) => rows.map((r) => (r.textContent ?? '').trim()));
+    expect(names, 'the rows are not Claude\'s names in order').toEqual(CLAUDE_BY_NAME);
+    const centred = screen.page.locator('[data-wheel-row][data-centred]');
+    expect(await centred.getAttribute('data-wheel-row')).toBe('opus');
+    expect((await centred.textContent())?.trim()).toBe('Opus 5.5');
+
+    const m = await screen.page.evaluate(() => {
+      (document.getElementById('app') as HTMLElement).scrollTop = 0;
+      const launch = document.querySelector('[data-launch-here]')!.getBoundingClientRect();
+      const panel = (document.querySelector('.launch-dock') as HTMLElement).getBoundingClientRect();
+      return { top: launch.top, bottom: launch.bottom, panelBottom: panel.bottom, innerHeight: window.innerHeight };
+    });
+    expect(m.innerHeight).toBe(HOME_SCREEN.height);
+    expect(m.top, 'Launch here is above the screen').toBeGreaterThanOrEqual(0);
+    expect(m.bottom, `Launch here is below the screen (${JSON.stringify(m)})`).toBeLessThanOrEqual(m.innerHeight);
+    expect(m.bottom, `Launch here is cut off by its panel (${JSON.stringify(m)})`).toBeLessThanOrEqual(m.panelBottom + 0.5);
+    await screen.assertNoOverflow();
+    await screen.shot('launch-wheel-claude-names', { fullPage: false });
+
+    await screen.page.locator('[data-wheel-row="claude-opus-4-8"]').tap();
+    await screen.waitFor(async () => (await centred.getAttribute('data-wheel-row')) === 'claude-opus-4-8',
+      'Opus 4.8 to reach the band');
+    await screen.waitForScrollSettle(WHEEL);
+    expect((await centred.textContent())?.trim()).toBe('Opus 4.8');
+    await screen.shot('launch-wheel-claude-opus-4-8', { fullPage: false });
+    await screen.page.locator('[data-create-launch]').first().tap();
+    await screen.waitForSelector('[data-chat]', 30_000);
+    const modelId = (await screen.page.locator('[data-session]').first().getAttribute('data-session'))!;
+    await screen.waitFor(async () => registryModel(stack, modelId) !== undefined, 'the launch to store its model', 20_000);
+    expect(registryModel(stack, modelId), 'the launch did not carry the exact id').toBe('claude-opus-4-8');
+  }, {}, { device: HOME_SCREEN.device });
 }, 90_000);
 
 

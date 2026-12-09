@@ -24,6 +24,9 @@ pub(super) struct OllamaStart {
 /// become the offer, the chosen model's served window goes on the argv, and a
 /// catalog naming every offered model is written for Codex.
 ///
+/// `service_length` is the local Ollama service's `OLLAMA_CONTEXT_LENGTH`,
+/// which lets a local model's window be known without loading it.
+///
 /// The offer comes from the shared discovery (`ollama::discover_within`): this
 /// computer's models, then the cloud catalogue's models under their run names.
 /// The launched model is always in the offer, even when the catalogue did not
@@ -38,6 +41,7 @@ pub(super) struct OllamaStart {
 /// Ollama that does not answer the listing leaves no offer, no window and no
 /// catalog, because a window request would wait on the same unresponsive
 /// server.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ask_ollama(
     base: &str,
     catalog: Option<&str>,
@@ -46,6 +50,7 @@ pub(super) fn ask_ollama(
     harness_model: Option<&str>,
     catalog_dir: &std::path::Path,
     model_id: &str,
+    service_length: Option<u64>,
 ) -> OllamaStart {
     let discovered = match tunel_cp::ollama::discover_within(base, catalog, limits, catalog_timeout)
     {
@@ -73,7 +78,7 @@ pub(super) fn ask_ollama(
                 tunel_cp::ollama::is_cloud_name(model)
             }
         };
-        tunel_cp::ollama::served_window_within(base, model, cloud, limits)
+        tunel_cp::ollama::served_window_within(base, model, cloud, limits, service_length)
     });
     if window.is_none() {
         tracing::warn!(

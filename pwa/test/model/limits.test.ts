@@ -54,7 +54,7 @@ const refusedFrame = (because: string, command = 'usage_limits') => ({
 test('a usage_limits refusal while checking ends the check with the existing sentence, and cancels the deadline', () => {
   const asked = { ...initialState, limits: limitsAsked(initialState.limits).state };
   const r = apply(asked, refusedFrame('stale'));
-  expect(r.state.limits.view).toEqual({ state: 'refused', sentence: 'it was signed too long ago — send it again' });
+  expect(r.state.limits.view).toEqual({ state: 'refused', sentence: 'Check limits was refused. It was signed too long ago. Send it again.' });
   expect(r.effects).toContainEqual({ kind: 'cancel-usage-deadline' });
   expect(r.state.refusals.refused.map((x) => x.command)).toEqual(['usage_limits']);
   // A deadline already queued when cancelled must not replace the refusal.
@@ -66,4 +66,17 @@ test('another command\'s refusal leaves a check in flight alone', () => {
   const r = apply(asked, refusedFrame('stale', 'stop'));
   expect(r.state.limits.view).toEqual({ state: 'checking' });
   expect(r.effects).not.toContainEqual({ kind: 'cancel-usage-deadline' });
+});
+
+// The wait ends only on a reason this build has a sentence for. A word the
+// refusals table does not own, an inherited name such as `constructor`
+// included, leaves the check waiting for its answer or its deadline.
+// Mutation: drop the own-key guard (`const known = typeof because === 'string'`).
+test('an unknown reason does not end the limits wait', () => {
+  const asked = { ...initialState, limits: limitsAsked(initialState.limits).state };
+  for (const because of ['constructor', 'a_reason_from_a_newer_server']) {
+    const r = apply(asked, refusedFrame(because));
+    expect(r.state.limits.view, because).toEqual({ state: 'checking' });
+    expect(r.effects, because).not.toContainEqual({ kind: 'cancel-usage-deadline' });
+  }
 });

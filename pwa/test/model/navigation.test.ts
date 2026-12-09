@@ -3,9 +3,9 @@ import {
   initialNavigation, openSession, back, openBrowser, closeBrowser, listing, browseError,
   openSettings,
   openSpawnedPane, openSpawnedChild, showConversationPane, reconcileSpawnedNavigation,
-  clearBrowseError, browseNotice, openFiles, closeFiles, listDir, readFile, openPath, openPathLink,
+  clearBrowseError, browseNotice, openFiles, closeFiles, listDir, readFile, openPath, previewRead,
   fileListing, fileWindow, readUnanswered, filesError, readJump, readerIdle,
-  openPreview, closePreview, previewReady, previewUnanswered,
+  openFile, fileBack, previewReady, previewUnanswered,
   type ListingEvent, type FileWindowEvent,
 } from '../../src/model/navigation.js';
 import { directChildren } from '../../src/model/workspaces.js';
@@ -61,7 +61,85 @@ test('a refused listing carries the error the server gave, rather than losing it
   const e: ListingEvent = {
     kind: 'listing', path: '/x', parent: null, entries: [], error: 'outside the root',
   };
-  expect(listing(opened, e).state.browsing?.error).toBe('outside the root');
+  expect(listing(opened, e).state.browsing?.error).toBe('This folder could not be read.');
+  expect(listing(opened, e).state.browsing).toHaveProperty('errorDetail', 'reason: none\nerror: outside the root');
+});
+
+test('the picker’s error is the mapped line, with the detail kept for the ▸', () => {
+  const event = { kind: 'listing' as const, path: '/x', parent: null, entries: [], error: 'raw /x' };
+  const unknown = listing(opened, { ...event, reason: 'future' }).state;
+  expect(unknown.browsing).toMatchObject({
+    error: 'This folder could not be read.', errorDetail: 'reason: future\nerror: raw /x',
+  });
+  const known = listing(unknown, { ...event, reason: 'missing' }).state;
+  expect(known.browsing?.error).toBe('That folder does not exist.');
+  expect(known.browsing).toHaveProperty('errorDetail', undefined);
+  expect(clearBrowseError(unknown).state.browsing).toHaveProperty('errorDetail', undefined);
+  expect(browseError(unknown).state.browsing).toHaveProperty('errorDetail', undefined);
+  const success = listing(unknown, { kind: 'listing', path: '/', parent: null, entries: [] }).state;
+  expect(success.browsing?.error).toBeUndefined();
+  expect(success.browsing).not.toHaveProperty('errorDetail');
+});
+
+test('a file listing error from the server is mapped, and an unlisted one keeps its words for the ▸', () => {
+  const event = { kind: 'file-listing' as const, modelId: 'm1', path: 'gone', entries: [] };
+  const unknown = fileListing(standing(), { ...event, error: 'raw /srv/path' }).state;
+  expect(unknown.files).toMatchObject({ error: 'Couldn’t open. Try again.', errorDetail: 'raw /srv/path' });
+  for (const [error, line] of [
+    ['that path is not inside this session\'s directory', 'That folder is outside this resident.'],
+    ['there is nothing at that path', 'Nothing is there any more.'],
+    ['that directory could not be read', 'This folder could not be read.'],
+    ['that session\'s directory could not be read', 'This folder could not be read.'],
+  ] as const) {
+    const known = fileListing(unknown, { ...event, error }).state;
+    expect(known.files?.error).toBe(line);
+    expect(known.files).toHaveProperty('errorDetail', undefined);
+  }
+  expect(listDir(unknown, 'm1', '').state.files).toHaveProperty('errorDetail', undefined);
+  const success = fileListing(unknown, event).state;
+  expect(success.files?.error).toBeUndefined();
+  expect(success.files).toHaveProperty('errorDetail', undefined);
+});
+
+test('the first path-link refusal keeps its mapped line and detail through parent fallback', () => {
+  for (const error of ['raw /srv/first', 'there is nothing at that path']) {
+    const state = standing();
+    const start = { ...state, files: { ...state.files!, pathLink: { path: 'a/b' } } };
+    const first = fileListing(start, { kind: 'file-listing', modelId: 'm1', path: 'a/b', entries: [], error }).state;
+    const expected = error === 'raw /srv/first'
+      ? { error: 'Couldn’t open. Try again.', errorDetail: error }
+      : { error: 'Nothing is there any more.', errorDetail: undefined };
+    expect(first.files).toMatchObject(expected);
+    expect(first.files?.pathLink).toMatchObject({ path: 'a', ...expected });
+    const next = fileListing(first, {
+      kind: 'file-listing', modelId: 'm1', path: 'a', entries: [], error: 'a different raw refusal',
+    }).state;
+    expect(next.files).toMatchObject(expected);
+    for (const terminal of [{}, { error: 'yet another raw refusal' }]) {
+      const last = fileListing(next, { kind: 'file-listing', modelId: 'm1', path: '', entries: [], ...terminal }).state;
+      expect(last.files).toMatchObject(expected);
+      expect(last.files?.pathLink).toBeUndefined();
+    }
+    const fileParent = fileWindow(first, {
+      kind: 'file-window', modelId: 'm1', path: 'a', offset: 0, total: 1, length: 1, text: 'x',
+    }).state;
+    expect(fileParent.files).toMatchObject(expected);
+    expect(fileParent.files?.pathLink).toMatchObject({ path: '', ...expected });
+  }
+});
+
+test('new reads, timeouts and unreadable answers clear the previous listing detail', () => {
+  const state = fileListing(standing(), {
+    kind: 'file-listing', modelId: 'm1', path: 'gone', entries: [], error: 'raw /srv/path',
+  }).state;
+  const nextStates = [
+    readFile(state, 'm1', 'a.txt', 0).state,
+    openPath(state, 'm1', 'a.txt', 'screen').state,
+    readUnanswered(state, { kind: 'read-unanswered', modelId: 'm1', path: 'gone' }).state,
+    filesError(state).state,
+    fileWindow(state, { kind: 'file-window', modelId: 'm1', path: 'a.txt', offset: 0, total: 1, length: 1, text: 'x' }).state,
+  ];
+  for (const next of nextStates) expect(next.files).toHaveProperty('errorDetail', undefined);
 });
 
 test('a refused listing keeps the trail it already had, rather than snapping to the path that was refused', () => {
@@ -81,7 +159,7 @@ test('a refused listing keeps the trail it already had, rather than snapping to 
   expect(view?.path).toBe('/home/op/a/b');
   expect(view?.root).toBe('/home/op');
   expect(view?.entries).toEqual(prev.entries);
-  expect(view?.error).toBe('no such directory');
+  expect(view?.error).toBe('This folder could not be read.');
 });
 
 test('a good listing still replaces state wholesale, even with a previous view on hand', () => {
@@ -308,15 +386,15 @@ function standing(): NavigationState {
 }
 
 test('a_refused_path_link_lands_on_the_nearest_existing_folder', () => {
-  const opened = openPathLink(initialNavigation, 'm1', 'a/b/gone.md');
-  expect(opened.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'a/b/gone.md' }]);
-  const refused = fileListing(opened.state, {
-    kind: 'file-listing', modelId: 'm1', path: 'a/b/gone.md', entries: [], error: 'File is gone.',
+  const opened = openFile(initialNavigation, 'm1', 'a/b/gone.pdf', { kind: 'chat' }, { screen: 'screen1' });
+  expect(opened.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'a/b/gone.pdf' }]);
+  const refused = previewRead(opened.state, {
+    kind: 'file-listing', modelId: 'm1', path: 'a/b/gone.pdf', entries: [], error: 'File is gone.',
   });
   expect(refused.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'a/b' }]);
   const entries = [{ name: 'sibling.md', kind: 'file' as const, size: 4, modified: 0 }];
   const nearest = fileListing(refused.state, { kind: 'file-listing', modelId: 'm1', path: 'a/b', entries });
-  expect(nearest.state.files).toMatchObject({ path: 'a/b', entries, error: 'File is gone.', loading: false });
+  expect(nearest.state.files).toMatchObject({ path: 'a/b', entries, error: 'Couldn’t open. Try again.', errorDetail: 'File is gone.', loading: false });
 
   let walk = refused;
   for (const [missing, parent] of [['a/b', 'a'], ['a', '']]) {
@@ -324,23 +402,23 @@ test('a_refused_path_link_lands_on_the_nearest_existing_folder', () => {
     expect(walk.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: parent }]);
   }
   const root = fileListing(walk.state, { kind: 'file-listing', modelId: 'm1', path: '', entries });
-  expect(root.state.files).toMatchObject({ path: '', entries, error: 'File is gone.', loading: false });
+  expect(root.state.files).toMatchObject({ path: '', entries, error: 'Couldn’t open. Try again.', errorDetail: 'File is gone.', loading: false });
   const rootRefused = fileListing(walk.state, { kind: 'file-listing', modelId: 'm1', path: '', entries: [], error: 'Root refused.' });
   expect(rootRefused.effects).toEqual([]);
-  expect(rootRefused.state.files?.error).toBe('File is gone.');
+  expect(rootRefused.state.files).toMatchObject({ error: 'Couldn’t open. Try again.', errorDetail: 'File is gone.' });
 
-  const binary = fileWindow(opened.state, { kind: 'file-window', modelId: 'm1', path: 'a/b/gone.md',
-    total: 4, offset: 0, length: 0, text: '', refused: 'not_text' });
+  const binary = previewRead(opened.state, { kind: 'file-window', modelId: 'm1', path: 'a/b/gone.pdf',
+    total: 4, offset: 0, length: 0, text: '', refused: 'unreadable' });
   expect(binary.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'a/b' }]);
-  expect(binary.state.files?.error).toBe('Not a text file.');
+  expect(binary.state.files?.error).toBe('This file could not be read.');
   const parentIsFile = fileWindow(refused.state, { kind: 'file-window', modelId: 'm1', path: 'a/b',
     total: 4, offset: 0, length: 4, text: 'file' });
   expect(parentIsFile.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'a' }]);
-  expect(parentIsFile.state.files?.error).toBe('File is gone.');
-  const read = fileWindow(opened.state, { kind: 'file-window', modelId: 'm1', path: 'a/b/gone.md',
+  expect(parentIsFile.state.files).toMatchObject({ error: 'Couldn’t open. Try again.', errorDetail: 'File is gone.' });
+  const read = previewRead(opened.state, { kind: 'file-window', modelId: 'm1', path: 'a/b/gone.pdf',
     total: 4, offset: 0, length: 4, text: 'okay' });
   expect(read.state.files?.pathLink).toBeUndefined();
-  expect(openPath(refused.state, 'm1', 'elsewhere').state.files?.pathLink).toBeUndefined();
+  expect(openPath(refused.state, 'm1', 'elsewhere', 'screen1').state.files?.pathLink).toBeUndefined();
   expect(listDir(refused.state, 'm1', '').state.files?.pathLink).toBeUndefined();
   expect(readFile(refused.state, 'm1', 'elsewhere', 0).state.files?.pathLink).toBeUndefined();
 });
@@ -364,7 +442,7 @@ test('a session with nowhere remembered opens at its own root', () => {
 test('a typed path is one ask with no offset — nothing here probes and nothing retries', () => {
   // Probing or adding an offset would guess whether this path is a file.
   // Only the control plane can determine its type from the filesystem.
-  const t = openPath(standing(), 'm1', 'src/read.rs');
+  const t = openPath(standing(), 'm1', 'src/read.rs', 'screen1');
   expect(t.effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'src/read.rs' }]);
   expect(Object.keys(t.effects[0]!)).not.toContain('offset');
 });
@@ -399,7 +477,8 @@ test('a refused listing keeps the folder that was on screen and says why', () =>
   });
   expect(s.state.files?.path).toBe('');
   expect(s.state.files?.entries).toHaveLength(2);
-  expect(s.state.files?.error).toBe('that path is outside this session');
+  expect(s.state.files?.error).toBe('Couldn’t open. Try again.');
+  expect(s.state.files).toHaveProperty('errorDetail', 'that path is outside this session');
   expect(s.state.files?.loading).toBe(false);
   // A refused path is not a successful explorer location to persist.
   expect(s.effects).toEqual([]);
@@ -470,11 +549,11 @@ test('leaving a file goes back to the folder immediately rather than blanking it
   expect(back.files?.loading).toBe(true);
 });
 
-test('a read nobody answered is said out loud rather than left as a spinner', () => {
+test('an unanswered read reads Couldn’t open. Try again.', () => {
   const waiting = listDir(standing(), 'm1', 'src').state;
   const s = readUnanswered(waiting, { kind: 'read-unanswered', modelId: 'm1', path: 'src' });
   expect(s.state.files?.loading).toBe(false);
-  expect(s.state.files?.error).toContain('Nothing came back');
+  expect(s.state.files?.error).toBe('Couldn’t open. Try again.');
 });
 
 test('an unanswered scrub stops the reader waiting too, not only the listing', () => {
@@ -485,12 +564,12 @@ test('an unanswered scrub stops the reader waiting too, not only the listing', (
   const scrubbing = readFile(open, 'm1', 'big.log', 4096).state;
   const s = readUnanswered(scrubbing, { kind: 'read-unanswered', modelId: 'm1', path: 'big.log' });
   expect(s.state.files?.file?.loading).toBe(false);
-  expect(s.state.files?.error).toContain('Nothing came back');
+  expect(s.state.files?.error).toBe('Couldn’t open. Try again.');
 });
 
 test('an answer this build cannot read is a different sentence from one that never came', () => {
   const s = filesError(standing());
-  expect(s.state.files?.error).toBe('That answer could not be read.');
+  expect(s.state.files?.error).toBe('Couldn’t read that. Try again.');
   expect(s.state.files?.loading).toBe(false);
 });
 
@@ -524,7 +603,7 @@ test('every ask clears the refusal the last one earned', () => {
     kind: 'file-listing', modelId: 'm1', path: 'nope', entries: [], error: 'no',
   }).state;
   expect(listDir(refused, 'm1', 'src').state.files?.error).toBeUndefined();
-  expect(openPath(refused, 'm1', 'src').state.files?.error).toBeUndefined();
+  expect(openPath(refused, 'm1', 'src', 'screen1').state.files?.error).toBeUndefined();
   expect(readFile(refused, 'm1', 'notes.md', 0).state.files?.error).toBeUndefined();
 });
 
@@ -672,9 +751,9 @@ test('stillness reported for a file the explorer has left changes nothing', () =
 
 
 test('opening a preview asks for one, and says it is waiting rather than showing nothing', () => {
-  const t = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024);
+  const t = openFile(standing(), 'm1', 'paper.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 58 * 1024 });
   expect(t.state.preview)
-    .toEqual({ modelId: 'm1', path: 'paper.pdf', total: 58 * 1024 });
+    .toEqual({ modelId: 'm1', path: 'paper.pdf', total: 58 * 1024, from: { kind: 'listing', folder: '' } });
   expect(t.effects).toEqual([{ kind: 'send-preview', modelId: 'm1', path: 'paper.pdf' }]);
   // Keep the folder listing to return from preview without another round trip.
   expect(t.state.files?.entries).toHaveLength(2);
@@ -684,17 +763,17 @@ test('opening a preview asks for one, and says it is waiting rather than showing
 // server has no preview-specific refusal frame: requesting anyway would
 // wait for a ten-second timeout that cannot explain the size limit.
 test('a file over the preview ceiling is refused here rather than asked for', () => {
-  const t = openPreview(standing(), 'm1', 'huge.pdf', PREVIEW_MAX_BYTES + 1);
+  const t = openFile(standing(), 'm1', 'huge.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: PREVIEW_MAX_BYTES + 1 });
   expect(t.effects).toEqual([]);
   expect(t.state.preview?.refused).toBe('too_large');
   expect(t.state.preview?.total).toBe(PREVIEW_MAX_BYTES + 1);
   // Match the server's inclusive byte limit.
-  expect(openPreview(standing(), 'm1', 'big.pdf', PREVIEW_MAX_BYTES).effects)
+  expect(openFile(standing(), 'm1', 'big.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: PREVIEW_MAX_BYTES }).effects)
     .toEqual([{ kind: 'send-preview', modelId: 'm1', path: 'big.pdf' }]);
 });
 
 test('the answer says where the document is and what it turned out to be', () => {
-  const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
+  const asked = openFile(standing(), 'm1', 'paper.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 58 * 1024 }).state;
   const t = previewReady(asked, {
     kind: 'preview-ready', modelId: 'm1', token: 'abc', previewKind: 'pdf',
   });
@@ -707,14 +786,13 @@ test('the answer says where the document is and what it turned out to be', () =>
 });
 
 test('a file refused on its size sends nothing', () => {
-  const refused = openPreview(standing(), 'm1', 'huge.pdf', PREVIEW_MAX_BYTES + 1);
+  const refused = openFile(standing(), 'm1', 'huge.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: PREVIEW_MAX_BYTES + 1 });
   expect(refused.effects).toEqual([]);
   expect(refused.state.preview?.refused).toBe('too_large');
 });
 
-// A late preview answer replaces the unanswered status with the document.
 test('an answer that arrives after the deadline clears it', () => {
-  const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
+  const asked = openFile(standing(), 'm1', 'paper.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 58 * 1024 }).state;
   const late = previewUnanswered(asked, { kind: 'preview-unanswered', modelId: 'm1', path: 'paper.pdf' }).state;
   const t = previewReady(late, { kind: 'preview-ready', modelId: 'm1', token: 't2', previewKind: 'pdf' });
   expect(t.state.preview?.unanswered).toBeUndefined();
@@ -724,29 +802,29 @@ test('an answer that arrives after the deadline clears it', () => {
 // Server preview failures produce an unanswered event. Without applying it,
 // the preview screen would remain pending indefinitely.
 test('a preview nobody answered is said out loud rather than left waiting', () => {
-  const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
+  const asked = openFile(standing(), 'm1', 'paper.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 58 * 1024 }).state;
   const t = previewUnanswered(asked, { kind: 'preview-unanswered', modelId: 'm1', path: 'paper.pdf' });
   expect(t.state.preview?.unanswered).toBe(true);
   expect(t.state.preview?.token).toBeUndefined();
 });
 
 test('an answer for a session the operator is no longer previewing is dropped', () => {
-  const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
+  const asked = openFile(standing(), 'm1', 'paper.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 58 * 1024 }).state;
   const other = previewReady(asked, {
     kind: 'preview-ready', modelId: 'm2', token: 'abc', previewKind: 'pdf',
   });
   expect(other.state).toBe(asked);
   expect(previewUnanswered(asked, { kind: 'preview-unanswered', modelId: 'm2', path: 'paper.pdf' }).state)
     .toBe(asked);
-  const closed = closePreview(asked).state;
+  const closed = fileBack(asked).state;
   expect(previewReady(closed, {
     kind: 'preview-ready', modelId: 'm1', token: 'abc', previewKind: 'pdf',
   }).state).toBe(closed);
 });
 
 test('closing a preview returns to the folder it was opened from', () => {
-  const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
-  const closed = closePreview(asked).state;
+  const asked = openFile(standing(), 'm1', 'paper.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 58 * 1024 }).state;
+  const closed = fileBack(asked).state;
   expect(closed.preview).toBeNull();
   expect(closed.files?.entries).toHaveLength(2);
   expect(closed.openModel).toBe('m1');
@@ -755,7 +833,7 @@ test('closing a preview returns to the folder it was opened from', () => {
 // Clear preview on every exit so it cannot overlay the session list,
 // another conversation or the folder picker after navigation.
 test('leaving takes the preview with it, whichever way out is taken', () => {
-  const asked = openPreview(standing(), 'm1', 'paper.pdf', 58 * 1024).state;
+  const asked = openFile(standing(), 'm1', 'paper.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 58 * 1024 }).state;
   expect(closeFiles(asked).state.preview).toBeNull();
   expect(back(asked).state.preview).toBeNull();
   expect(openSession(asked, 'm2').state.preview).toBeNull();

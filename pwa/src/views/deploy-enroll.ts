@@ -12,7 +12,7 @@
  * keyboard. Compare two PIN entries before generating a key: a key wrapped
  * under a forgotten PIN can only be replaced.
  */
-import { codeBox, el } from './parts.js';
+import { codeBox, el, pinInputEl } from './parts.js';
 import type { Handlers } from './types.js';
 
 /** Exclude trivial single-digit PINs. This product limit is not a cryptographic
@@ -144,26 +144,22 @@ function buildEnrollControl(h: Handlers): HTMLElement {
   const form = el('div', { className: 'deployenroll-form' });
   form.setAttribute('data-deploy-enroll-form', '');
   form.hidden = true;
-  const intro = el('p', { className: 'deployenroll-intro' },
-    'Choose a PIN of at least 4 digits. Forgetting the PIN requires setting up a new key.');
 
-  const pinInput = (attr: string, words: string): [HTMLElement, HTMLInputElement] => {
+  const pinInput = (attr: string, words: string, spoken = words): [HTMLElement, HTMLInputElement] => {
     const field = el('div', { className: 'field deployenroll-pin-field' });
-    const input = el('input') as HTMLInputElement;
-    input.type = 'text';
-    input.autocomplete = 'off';
-    input.setAttribute('inputmode', 'numeric');
-    input.setAttribute('pattern', '[0-9]*');
+    const input = pinInputEl();
     input.placeholder = words;
-    input.setAttribute('aria-label', words);
+    input.setAttribute('aria-label', spoken);
     input.setAttribute(attr, '');
     field.appendChild(input);
     return [field, input];
   };
-  const [pinField1, pin1] = pinInput('data-deploy-enroll-pin', 'Choose a PIN');
+  // What forgetting the PIN costs is behind the Deploy key ? in Settings.
+  const [pinField1, pin1] = pinInput('data-deploy-enroll-pin',
+    `At least ${MIN_PIN_LENGTH} digits`, `PIN, at least ${MIN_PIN_LENGTH} digits`);
   const [pinField2, pin2] = pinInput('data-deploy-enroll-pin2', 'Enter it again');
 
-  const mismatch = el('div', { className: 'deployenroll-mismatch' }, 'The two PINs differ.');
+  const mismatch = el('div', { className: 'field-error' }, 'The two PINs differ.');
   mismatch.setAttribute('data-deploy-enroll-mismatch', '');
   mismatch.setAttribute('role', 'status');
   mismatch.hidden = true;
@@ -176,11 +172,11 @@ function buildEnrollControl(h: Handlers): HTMLElement {
   cancel.setAttribute('data-deploy-enroll-cancel', '');
   buttonRow.append(cancel, submit);
 
-  const errorLine = el('div', { className: 'deployenroll-error' });
+  const errorLine = el('div', { className: 'field-error' });
   errorLine.setAttribute('data-deploy-enroll-error', '');
   errorLine.setAttribute('role', 'status');
   errorLine.hidden = true;
-  form.append(intro, pinField1, pinField2, mismatch, buttonRow, errorLine);
+  form.append(pinField1, pinField2, mismatch, buttonRow, errorLine);
 
   const fpBlock = el('div', { className: 'deployenroll-fingerprint' });
   fpBlock.setAttribute('data-deploy-enroll-fingerprint', '');
@@ -197,7 +193,7 @@ function buildEnrollControl(h: Handlers): HTMLElement {
   const unsent = el('div', { className: 'deployenroll-unsent' });
   unsent.setAttribute('data-deploy-enroll-unsent', '');
   unsent.hidden = true;
-  unsent.appendChild(el('p', { className: 'deployenroll-intro' }, 'The key is not on the server yet.'));
+  unsent.appendChild(el('p', { className: 'deployenroll-intro' }, 'The key is not on the computer yet.'));
   const resend = el('button', { className: 'btn btn--sm btn--accent' }, 'Send again') as HTMLButtonElement;
   resend.setAttribute('data-deploy-enroll-resend', '');
   unsent.appendChild(resend);
@@ -255,7 +251,6 @@ function buildEnrollControl(h: Handlers): HTMLElement {
   return wrap;
 }
 
-/** The enrolment renderer preserves the supplied node's identity and patches its contents. */
 export function renderDeployEnrollControl(h: Handlers, ctx: DeployEnrollView, previous: HTMLElement | null): HTMLElement {
   const wrap = previous ?? buildEnrollControl(h);
   applyEnrollContext(wrap, ctx);

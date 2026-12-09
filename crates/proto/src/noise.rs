@@ -12,29 +12,29 @@ impl Handshake {
     pub fn xx_initiator(local_priv: &[u8]) -> Result<Self> {
         Ok(Self(
             snow::Builder::new(XX.parse()?)
-                .local_private_key(local_priv)
+                .local_private_key(local_priv)?
                 .build_initiator()?,
         ))
     }
     pub fn xx_responder(local_priv: &[u8]) -> Result<Self> {
         Ok(Self(
             snow::Builder::new(XX.parse()?)
-                .local_private_key(local_priv)
+                .local_private_key(local_priv)?
                 .build_responder()?,
         ))
     }
     pub fn ik_initiator(local_priv: &[u8], remote_pub: &[u8]) -> Result<Self> {
         Ok(Self(
             snow::Builder::new(IK.parse()?)
-                .local_private_key(local_priv)
-                .remote_public_key(remote_pub)
+                .local_private_key(local_priv)?
+                .remote_public_key(remote_pub)?
                 .build_initiator()?,
         ))
     }
     pub fn ik_responder(local_priv: &[u8]) -> Result<Self> {
         Ok(Self(
             snow::Builder::new(IK.parse()?)
-                .local_private_key(local_priv)
+                .local_private_key(local_priv)?
                 .build_responder()?,
         ))
     }

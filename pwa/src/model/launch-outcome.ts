@@ -1,5 +1,5 @@
 import type { ConnEvent } from '../conn.js';
-import { DISK_RESIDENT_EMERGENCY_SENTENCE, DISK_RESIDENT_UNAVAILABLE_SENTENCE, SANDBOX_UNAVAILABLE_SENTENCE } from './refusals.js';
+import { launchRefusalLine, launchStarting } from './server-words.js';
 
 // Derive launch decisions here without changing slices.
 // The router in `model/app-model.ts` applies them across the four affected
@@ -21,10 +21,11 @@ export interface LaunchContext {
 
 /** Several actions may be returned for one event. */
 export interface LaunchAction {
-  /** Open this resident’s chat only when supplied. */
   openModel?: string;
 
-  notice?: string;
+  /** The line, and the server's words for the disclosure when the line
+   * could not carry them. */
+  notice?: { readonly text: string; readonly detail?: string };
   /** This flag clears the previous attempt’s feedback when superseded without
    * a new notice. */
   clearsNotice?: boolean;
@@ -36,49 +37,15 @@ export interface LaunchAction {
   terminal?: boolean;
 }
 
-/** Log error chains contain absolute paths and repeated context.
- * Display the first clause within the phone’s text limit. */
-export function phoneSized(reason: string): string {
-  const first = (reason.split(':')[0] || '').trim();
-  return first.length > 0 && first.length <= 120 ? first : reason.slice(0, 120);
-}
-
-/** Busy means no resident action was attempted and retrying is possible. */
-export const LAUNCH_BUSY = 'Busy — try again.';
-
-export const LAUNCH_STARTING = 'starting…';
 /** A missing acknowledgement establishes neither success nor refusal. */
-export const LAUNCH_UNANSWERED = 'No answer. Check the list before retrying.';
+export const LAUNCH_UNANSWERED = 'No answer. Check the list.';
 
-/** An unavailable model refusal tells the user to pick another model.
- * Show launch-refusal sentences whole, like disk refusals, rather
- * than after a "not started:" prefix. Conformance vectors check both
- * missing and extra words against `proto::payload::LaunchRefusal`. */
+/** The closed launch-refusal words this build knows, each with the line it
+ * shows when no name is known. Conformance vectors compare the keys with
+ * the words `proto::payload::LaunchRefusal` mints, in both directions. */
 export const LAUNCH_REFUSAL_SENTENCE: Record<'model_not_offered', string> = {
-  model_not_offered: 'That model is no longer available. Pick another.',
+  model_not_offered: launchRefusalLine(null, 'model_not_offered').line,
 };
-
-const isLaunchRefusalWord = (reason: string): reason is keyof typeof LAUNCH_REFUSAL_SENTENCE =>
-  Object.prototype.hasOwnProperty.call(LAUNCH_REFUSAL_SENTENCE, reason);
-
-/** For a clause after "<name> not started: ", lowercase its first
- * letter unless it starts an acronym, and omit its final period. */
-function asClause(reason: string): string {
-  const text = reason.trim().replace(/\.$/, '');
-  const [first = '', second = ''] = [...text];
-  const acronym = second !== '' && second === second.toUpperCase() && second !== second.toLowerCase();
-  return acronym ? text : first.toLowerCase() + text.slice(first.length);
-}
-
-function refusalLine(name: string | null | undefined, reason: string | undefined): string {
-  if (reason === DISK_RESIDENT_EMERGENCY_SENTENCE || reason === DISK_RESIDENT_UNAVAILABLE_SENTENCE
-    || reason === SANDBOX_UNAVAILABLE_SENTENCE) return reason;
-  if (reason !== undefined && isLaunchRefusalWord(reason)) return LAUNCH_REFUSAL_SENTENCE[reason];
-  const said = reason !== undefined ? phoneSized(reason).trim() : '';
-  if (said === LAUNCH_BUSY) return LAUNCH_BUSY;
-  const who = name ? `${name} not started` : 'Not started';
-  return said === '' ? `${who}.` : `${who}: ${asClause(said)}`;
-}
 
 /** The launch policy is pure so tests can check late success without
  * unrelated navigation, and refusals or timeouts after the browser closes. */
@@ -88,7 +55,7 @@ export function launchOutcome(ctx: LaunchContext, e: LaunchEvent): LaunchAction 
 
   // Replace earlier feedback with browser progress. The landing
   // remains without a pending-launch line.
-  if (e.state === 'pending') return { clearsNotice: true, progress: LAUNCH_STARTING };
+  if (e.state === 'pending') return { clearsNotice: true, progress: launchStarting(ctx.pendingName) };
 
   if (e.state === 'acknowledged' && e.result === 'started' && e.modelId) {
     // The new session’s list row and opened conversation provide success
@@ -99,11 +66,12 @@ export function launchOutcome(ctx: LaunchContext, e: LaunchEvent): LaunchAction 
   }
 
   if (e.state === 'acknowledged') {
-    // Limit log-oriented error chains to the first clause so paths
-    // and stacked context do not overflow the phone.
-    return { notice: refusalLine(ctx.pendingName, e.reason), terminal: true };
+    // A refusal this build has no words for keeps the server's text off
+    // the line: it goes behind the disclosure instead.
+    const { line, detail } = launchRefusalLine(ctx.pendingName, e.reason);
+    return { notice: detail === undefined ? { text: line } : { text: line, detail }, terminal: true };
   }
 
   // Report an unacknowledged launch as unknown, never success or refusal.
-  return { notice: LAUNCH_UNANSWERED, terminal: true };
+  return { notice: { text: LAUNCH_UNANSWERED }, terminal: true };
 }

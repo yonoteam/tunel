@@ -216,12 +216,14 @@ impl Cp {
                 model_id,
                 harness_model,
                 available,
+                entries,
             } => {
                 let changed = self.trace.note_harness_model(
                     &model_id,
                     crate::daemon::trace::HarnessModelReport {
                         harness_model,
                         available,
+                        entries,
                     },
                 );
                 if changed {

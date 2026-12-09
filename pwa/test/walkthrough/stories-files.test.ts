@@ -11,6 +11,7 @@ import path from 'node:path';
 import { binariesBuilt, until, type Stack } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
+import { openTheFiles } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { loadExplorerLocation } from '../../src/store.js';
 import { editorIn } from '../../src/views/editor-screen.js';
@@ -47,17 +48,6 @@ function writeFixtures(stack: Stack, resident: string): string {
   return dir;
 }
 
-
-/** Open files through the real session header. The control exists only when
- * `onOpenFiles` is wired, so this catches a missing app-to-view handler that
- * a direct view test would supply by hand. */
-async function openTheFiles(phone: Phone, modelId: string): Promise<void> {
-  await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 15000);
-  phone.openResident(modelId);
-  await phone.until('the conversation is open', () => phone.$('[data-chat]'), 10000);
-  phone.tap(`[data-open-files="${modelId}"]`);
-  await phone.until('the explorer is on screen', () => phone.$('[data-files-shell]'), 10000);
-}
 
 /** Focus before typing because focused input protects a partial path from
  * heartbeat redraws. Submit with the same input and Return events as the UI. */
@@ -98,11 +88,9 @@ runIf('the folder in a conversation opens on that resident\'s own directory', as
     expect(listedNames(phone)).toContain('src');
     expect(listedNames(phone)).toContain('agents');
 
-    // Exclude sibling residents to verify the session directory boundary.
     expect(phone.screen()).not.toContain('not-for-alpha.txt');
     expect(phone.screen()).not.toContain('somebody-else');
 
-    // Offer no Up route above the session root.
     expect(phone.$('[data-files-up]')).toBeNull();
     expect(phone.screen()).toContain('109 B');
   });
@@ -121,7 +109,6 @@ runIf('a folder opens when it is tapped, and the way back up comes back', async 
     await phone.until('the folder below is listed', () => phone.$('[data-entry="deep.txt"]'), 10000);
     expect(phone.screen()).toContain('deep.txt');
     expect(phone.$('[data-entry="notes.md"]')).toBeNull();
-    // Require the displayed location to change along with listing contents.
     expect((phone.$('[data-files-path]') as HTMLInputElement).value).toBe('src');
 
     phone.tap('[data-files-up]');
@@ -141,11 +128,9 @@ runIf('a file that is tapped opens on its rendered view, and its editor holds th
     await phone.until('the root is listed', () => phone.$('[data-entry="notes.md"]'), 15000);
 
     phone.tap('[data-entry="notes.md"] .rowhit');
-    // Markdown opens on its rendered view, with the App switch on.
     await phone.until('the file is drawn', () => phone.$('[data-file-rendered]'), 10000);
     expect(phone.$('[data-file-rendered]')!.textContent).toContain('jumps over the lazy dog');
     expect((phone.$('[data-file-switch]') as HTMLInputElement).checked).toBe(true);
-    // Require the header to identify the file whose content is displayed.
     expect(phone.$('[data-file-title]')?.textContent).toBe('notes.md');
 
     phone.tap('[data-file-switch]');
@@ -202,11 +187,8 @@ runIf('a path that leaves the session\'s directory is refused, and the folder st
     typePath(phone, 'shortcut.txt');
     await phone.until('the server refuses it', () => phone.$('[data-files-error]'), 10000);
 
-    // Preserve the server refusal detail on screen.
-    expect(phone.screen()).toContain('that path is not inside this session\'s directory');
+    expect(phone.screen()).toContain('That folder is outside this resident.');
     expect(phone.screen()).not.toContain('this is not the resident\'s to show');
-    // Retain the previous listing under the error instead of replacing it
-    // with a reader or another screen.
     expect(phone.$('[data-reader-text]')).toBeNull();
     expect(listedNames(phone)).toEqual(before);
     expect(phone.screen()).toContain('notes.md');
@@ -241,7 +223,6 @@ runIf('leaving the files and coming back lands where the operator left', async (
     await phone.until('it opened on the folder that was left',
       () => phone.$('[data-entry="deep.txt"]'), 10000);
 
-    // Restore the saved subdirectory rather than the initial root.
     expect((phone.$('[data-files-path]') as HTMLInputElement).value).toBe('src');
     expect(phone.$('[data-entry="notes.md"]')).toBeNull();
   });
@@ -265,16 +246,36 @@ runIf('a file that is not text says so, by what is in it and not by its name', a
 
     expect(phone.screen()).toContain('Not a text file.');
     expect(phone.$('[data-reader-refused]')?.getAttribute('data-reader-refused')).toBe('not_text');
-    // Display the size to distinguish unreadable binary content from an empty file.
-    expect(phone.screen()).toContain('2.0 KB');
+    expect(phone.$('.reader-note')).toBeNull();
     expect(phone.$('[data-reader-text]')).toBeNull();
     // Read a neighboring text file to exclude a generally broken reader.
-    // Back from it says where it goes: the folder it was opened from.
     expect(phone.$('[data-files-back]')?.textContent).toBe('Files');
     phone.tap('[data-files-back]');
     await phone.until('the folder is back', () => phone.$('[data-entry="notes.md"]'), 10000);
     phone.tap('[data-entry="notes.md"] .rowhit');
     await phone.until('the text file opens', () => phone.$('[data-file-rendered]'), 10000);
     expect(phone.$('[data-file-rendered]')!.textContent).toContain('the quick brown fox');
+  });
+}, 90000);
+
+runIf('an empty folder is listed with no text of its own', async () => {
+  await story('files-empty-folder', async (stack) => {
+    const dir = writeFixtures(stack, 'gamma');
+    mkdirSync(path.join(dir, 'void'), { recursive: true });
+    const modelId = await stack.startResident('gamma');
+    const phone = new Phone(stack);
+    await phone.open();
+    await openTheFiles(phone, modelId);
+    await phone.until('the root is listed', () => phone.$('[data-entry="void"]'), 15000);
+
+    phone.tap('[data-entry="void"] .rowhit');
+    await phone.until('the empty folder is shown',
+      () => (phone.$('[data-files-path]') as HTMLInputElement | null)?.value === 'void', 10000);
+    // The listing is answered once the up row is the only row and the wait is gone.
+    await phone.until('the answer has replaced the wait',
+      () => phone.$('[data-files-up]') && !phone.$('.entries-slot .browse-loading'), 10000);
+    expect(phone.all('[data-entry]'), 'no entries').toHaveLength(0);
+    expect(phone.$('.entries-slot')?.querySelectorAll(':scope > :not(.is-up)').length,
+      'the empty folder draws nothing but its way up').toBe(0);
   });
 }, 90000);

@@ -121,7 +121,6 @@ pub(crate) fn dial_loop(cp: &Arc<Cp>) {
     }
 }
 
-/// Serves one connection to the tunnel until it closes.
 pub(crate) fn serve(cp: &Arc<Cp>, stream: UnixStream) -> anyhow::Result<()> {
     let writer = stream.try_clone()?;
     let reader = BufReader::new(stream);

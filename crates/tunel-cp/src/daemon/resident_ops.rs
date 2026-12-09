@@ -38,7 +38,7 @@ pub const MAX_INDEPENDENT_DELEGATION_TREE_RESIDENTS: usize = 8;
 pub const INDEPENDENT_DELEGATION_TREE_MEMORY_BUDGET: u64 = 32 * 1024 * 1024 * 1024;
 /// The maximum number of durable MCP spawn requests waiting for a worker.
 pub const MAX_QUEUED_SPAWNS: usize = 32;
-/// The maximum delegation depth. Top-level residents have depth zero.
+/// Top-level residents have depth zero.
 pub const MAX_INDEPENDENT_DELEGATION_DEPTH: usize = 4;
 /// The number of spawn workers across the daemon. Scheduling also allows at
 /// most one running worker per parent.
@@ -95,6 +95,7 @@ pub(super) fn handle_mcp_request(
         McpRequest::RequestAccess { path, reason } => cp.request_access(model_id, &path, &reason),
         McpRequest::ListTools
         | McpRequest::ListResidents
+        | McpRequest::ListResidentsAfter { .. }
         | McpRequest::SendMessage { .. }
         | McpRequest::ReplyMessage { .. } => McpResponse::Unsupported {
             detail: "this resident MCP operation is not enabled yet".into(),
@@ -366,7 +367,7 @@ impl super::Cp {
                 harness: record.harness,
                 resumable_session: session_id,
                 owner_scope: "independent-resident unit".into(),
-                consequence: "The resident unit will stop and restart with this exact path writable; interrupted work must be reevaluated.".into(),
+                consequence: "The resident unit will stop and restart with this exact path writable. Interrupted work must be reevaluated.".into(),
             };
             let request_id = format!("grant-{}", operation_id);
             let request = crate::approval::ApprovalRequest {
@@ -2240,7 +2241,6 @@ pub(super) fn bound_detail(kind: BoundKind) -> &'static str {
 }
 
 /// Parses the finite systemd `MemoryMax` forms that `ResidentLimits` uses.
-/// It refuses unknown spellings, `infinity`, and values that overflow.
 pub fn parse_memory_max(value: &str) -> anyhow::Result<u64> {
     let value = value.trim();
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();

@@ -80,9 +80,9 @@ runIf('a refusal at the edge of a held span says why, in a sentence that fits it
     await stack.startResident('beta');
     await openInReader(screen, 'beta', 'mixed.bin');
 
-    // Select the edge-refusal banner beside retained text. The separate
-    // `.reader-refusal .banner` appears when no file text is displayed.
-    const BANNER = '.reader-body > .banner.is-halt';
+    // Select the edge-refusal message beside retained text. The separate
+    // `.reader-refusal` one appears when no file text is displayed.
+    const BANNER = '.reader-body .statusbanner.is-halt[data-reader-refused]';
 
     // The refused edge follows the text in `TEXT_HEAD`, near the next window.
     // Use End-key strides: this story measures the refusal, while the other

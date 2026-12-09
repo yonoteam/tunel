@@ -5,7 +5,7 @@
 import { test, expect } from 'vitest';
 import { apply, initialState, type AppEvent } from '../../src/model/app-model.js';
 import type { AppState, FoundTranscript } from '../../src/model/types.js';
-import { foldChecked, orderings } from '../helpers/orderings.js';
+import { everyOrdering, foldChecked, orderings } from '../helpers/orderings.js';
 
 const F = 'found/owner-1/4242-1';
 const G = 'found/owner-1/4343-2';
@@ -23,10 +23,10 @@ type EventNo = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 const EVENTS: Record<EventNo, { label: string; event: AppEvent }> = {
   1: { label: '1 answer t1 for F', event: { kind: 'found-transcript', foundId: F, nonce: 't1', cursor: 'tail', page: page(F, 500, 900) } },
   2: { label: '2 answer t1 for G', event: { kind: 'found-transcript', foundId: G, nonce: 't1', cursor: 'tail', page: page(G, 500, 900) } },
-  3: { label: '3 reader at the top', event: { kind: 'ui-found-earlier', foundId: F } },
+  3: { label: '3 close found screen', event: { kind: 'found-closed' } },
   4: { label: '4 asked before h1', event: { kind: 'found-asked', foundId: F, cursorKind: 'before', nonce: 'h1' } },
   5: { label: '5 answer h1', event: { kind: 'found-transcript', foundId: F, nonce: 'h1', cursor: 'before', page: page(F, 100, 500) } },
-  6: { label: '6 reader at the bottom', event: { kind: 'ui-found-latest', foundId: F } },
+  6: { label: '6 reopen same found screen', event: { kind: 'found-opened', foundId: F } },
   7: { label: '7 unanswered t1', event: { kind: 'found-transcript-unanswered', foundId: F, nonce: 't1' } },
   8: { label: '8 unanswered h1', event: { kind: 'found-transcript-unanswered', foundId: F, nonce: 'h1' } },
 };
@@ -36,22 +36,8 @@ const SEQUENCES = orderings(NUMBERS, 4);
 
 type Outcome = Extract<AppEvent, { kind: 'found-transcript' | 'found-transcript-unanswered' }>;
 
-/** The helper counts checked steps so an unmet event guard cannot pass without assertions. */
-function everyOrdering(
-  across: readonly EventNo[],
-  check: (before: AppState, after: AppState, effects: readonly unknown[], where: string, event: AppEvent) => void,
-): number {
-  let checked = 0;
-  for (const sequence of SEQUENCES) {
-    foldChecked(START, sequence.map((n) => EVENTS[n].event), (before, event, after, effects, step) => {
-      if (!across.includes(sequence[step]!)) return;
-      checked += 1;
-      const where = `after [${sequence.slice(0, step + 1).map((n) => EVENTS[n].label).join(', ')}]`;
-      check(before, after, effects, where, event);
-    });
-  }
-  return checked;
-}
+const eventOf = (n: EventNo): AppEvent => EVENTS[n].event;
+const labelOf = (n: EventNo): string => EVENTS[n].label;
 
 test('the sequences are every ordering of four distinct events', () => {
   expect(SEQUENCES).toHaveLength(8 * 7 * 6 * 5);
@@ -60,7 +46,7 @@ test('the sequences are every ordering of four distinct events', () => {
 
 test('F1: an answer for another found conversation changes nothing and emits nothing', () => {
   let guarded = 0;
-  everyOrdering(OUTCOMES, (before, after, effects, where, event) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, OUTCOMES, (before, after, effects, where, event) => {
     if ((event as Outcome).foundId === F) return;
     guarded += 1;
     expect(after, where).toBe(before);
@@ -74,7 +60,7 @@ test('F2: an answer or silence for any ask but the one out leaves the ask state 
   let nothingOut = 0;
   let superseded = 0;
   let accepted = 0;
-  everyOrdering(OUTCOMES, (before, after, effects, where, event) => {
+  everyOrdering(START, SEQUENCES, eventOf, labelOf, OUTCOMES, (before, after, effects, where, event) => {
     const outcome = event as Outcome;
     if (outcome.foundId === F && outcome.nonce === before.foundAsk?.nonce) {
       accepted += 1;

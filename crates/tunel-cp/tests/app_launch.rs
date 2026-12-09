@@ -793,7 +793,6 @@ fn child_launcher_sends_sigterm_and_the_app_can_save() {
     );
     assert!(!launcher.is_running(&l.unit));
     assert!(launcher.running_units().is_empty());
-    // Stopping again is not an error.
     launcher.stop(&l.unit).unwrap();
 }
 
@@ -1113,7 +1112,6 @@ fn a_relative_program_runs_from_the_folder() {
     );
     let l = serve_command(&folder, "./run.sh");
 
-    // The unit is handed the absolute path inside the folder.
     assert_eq!(
         command_of(&argv_of(&l).unwrap()),
         vec![folder.join("run.sh").display().to_string()]
@@ -1133,7 +1131,6 @@ fn a_program_escaping_the_folder_is_refused() {
     let folder = dir.join("app");
     std::fs::create_dir(&folder).unwrap();
     script(&dir.join("outside.sh"), "echo escaped > escaped");
-    // A link inside the folder whose target is outside it.
     std::os::unix::fs::symlink("../outside.sh", folder.join("link.sh")).unwrap();
     let state = dir.join("app-children.json");
     for program in ["../outside.sh", "./link.sh", "./missing.sh"] {

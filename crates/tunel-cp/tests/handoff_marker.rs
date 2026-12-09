@@ -104,3 +104,61 @@ fn a_handoff_ordered_by_a_one_shot_is_marked_in_the_trace_within_a_second() {
 
     eprintln!("the handed-off mark reached the conversation {seen:?} after the handoff");
 }
+
+/// A one-shot write that lands after a pass's final drain, before the pass
+/// ends, is still drained within the watch slice. The registry stamp the watch
+/// compares against must be the one read before the pass, or that write is
+/// counted as already seen and its mark waits a whole `RECONCILE_INTERVAL`.
+#[test]
+fn a_handoff_written_at_the_end_of_a_pass_is_still_marked_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("cp.sock")).unwrap();
+    let builder = CpBuilder::new(dir.path()).launcher(Arc::new(ConfirmingLauncher));
+    let cfg = builder.config();
+    let daemon = builder.bind();
+    let link = tunel_cp::testing::collect(daemon.clone(), listener);
+
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let mandate = proj.join("mandate.md");
+    std::fs::write(&mandate, "x").unwrap();
+    let model_id = daemon.start_resident(&proj, &mandate, Some("x")).unwrap();
+    tunel_cp::testing::set_session(&daemon, &model_id, "sess-handoff").unwrap();
+
+    // The first pass stops after its final drain until the handoff is written.
+    let (at_gap_tx, at_gap_rx) = std::sync::mpsc::channel();
+    let (written_tx, written_rx) = std::sync::mpsc::channel::<()>();
+    let written_rx = std::sync::Mutex::new(written_rx);
+    tunel_cp::testing::after_reconcile_final_drain(
+        &daemon,
+        Arc::new(move || {
+            at_gap_tx.send(()).unwrap();
+            let _ = written_rx.lock().unwrap().recv();
+        }),
+    );
+    tunel_cp::testing::spawn_daemon_loops(&daemon);
+    wait("the first pass to reach the end of its final drain", || {
+        Ok(at_gap_rx.try_recv().ok())
+    });
+
+    let one_shot = Cp::open(cfg.clone(), Arc::new(ConfirmingLauncher)).unwrap();
+    one_shot
+        .handoff(&model_id)
+        .expect("the handoff was refused");
+    drop(one_shot);
+    assert!(
+        link.records("handed_off").is_empty(),
+        "the mark was written before the pass resumed"
+    );
+    let resumed = Instant::now();
+    written_tx.send(()).unwrap();
+
+    let seen = wait("the handed-off mark to reach the conversation", || {
+        Ok((!link.records("handed_off").is_empty()).then(|| resumed.elapsed()))
+    });
+    tunel_cp::testing::shutdown(&daemon);
+    assert!(
+        seen <= PROMPTLY,
+        "the handed-off mark took {seen:?}, past {PROMPTLY:?}"
+    );
+}

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Every state word is distinct. Two states sharing a word would make the
+/// Two states sharing a word would make the
 /// phone unable to tell them apart.
 #[test]
 fn resident_state_words_are_closed() {
@@ -124,7 +124,7 @@ fn mark_subtypes_are_snake_case_and_reuse_the_two_that_already_exist() {
 // below fix the Rust side by value: the exact bytes each subtype writes, which
 // keys each subtype carries, and which keys are omitted.
 
-/// A mark without a reason writes exactly three keys. The `reason` key must be
+/// The `reason` key must be
 /// absent rather than null: a phone that treats a present `reason` as text to show
 /// would draw an empty explanation under every ordinary stop.
 #[test]
@@ -200,7 +200,7 @@ fn a_refusal_writes_its_two_words_flat_and_no_sentence() {
     );
 }
 
-/// A body parsed from the wire serializes back to the same bytes. A type that
+/// A type that
 /// wrote back a different shape would change the protocol when a
 /// construction site was moved onto it.
 #[test]
@@ -221,8 +221,7 @@ fn a_marker_body_round_trips_to_the_bytes_it_was_read_from() {
     }
 }
 
-/// Every mark kind writes a subtype word in `MarkDetail::SUBTYPES`, and the
-/// list holds no word the marks cannot produce. The phone's mirror is checked
+/// The phone's mirror is checked
 /// against the list: a listed word nothing writes is an unreachable client
 /// branch, and a written word missing from the list is a record the client
 /// has no rule for.

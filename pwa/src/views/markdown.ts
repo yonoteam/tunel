@@ -600,6 +600,8 @@ function addressStops(s: string): Int32Array {
   return out;
 }
 
+const INLINE_MARKS: ReadonlySet<string> = new Set(['\\', '`', '*', '_', '[', ']']);
+
 function tokenize(s: string): Tok[] {
   const toks: Tok[] = [];
   let buf = '';
@@ -681,8 +683,11 @@ function tokenize(s: string): Tok[] {
       }
     }
 
-    buf += c;
-    i++;
+    // A single slice avoids allocating a string fragment per character.
+    let j = i + 1;
+    while (j < s.length && !INLINE_MARKS.has(s[j]!)) j++;
+    buf += s.slice(i, j);
+    i = j;
   }
   flush();
   return toks;
@@ -804,7 +809,6 @@ function appendInline(src: string, into: HTMLElement, opts: MarkdownReaderOption
         break;
       }
       case 'delim': {
-        // Render closers before literal unpaired characters, then openers.
         for (let k = 0; k < tok.closes.length; k++) open.pop();
         if (tok.rem > 0) appendText(top(), tok.ch.repeat(tok.rem));
         for (let k = tok.opens.length - 1; k >= 0; k--) {

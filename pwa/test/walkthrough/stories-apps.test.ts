@@ -21,6 +21,7 @@ import { binariesBuilt, type Stack } from './server.js';
 import { story } from './story.js';
 import { editorIn } from '../../src/views/editor-screen.js';
 import { Phone } from './phone.js';
+import { openTheFiles } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
@@ -86,14 +87,6 @@ function seatOnStack(stack: Stack): void {
   });
 }
 
-async function openTheFiles(phone: Phone, modelId: string): Promise<void> {
-  await phone.until('the session is listed', () => phone.$(`[data-model="${modelId}"]`), 15000);
-  phone.openResident(modelId);
-  await phone.until('the conversation is open', () => phone.$('[data-chat]'), 10000);
-  phone.tap(`[data-open-files="${modelId}"]`);
-  await phone.until('the explorer is on screen', () => phone.$('[data-files-shell]'), 10000);
-}
-
 /** Return to the session root because explorer locations persist per session
  * on each phone's storage map. */
 async function toTheRoot(phone: Phone): Promise<void> {
@@ -128,6 +121,33 @@ function statusLine(phone: Phone): { state: string; text: string } | null {
   const line = phone.$('[data-app-status]');
   return line ? { state: line.getAttribute('data-app-state') ?? '', text: line.textContent ?? '' } : null;
 }
+
+// Mutation: draw parser detail on the status line without its disclosure.
+runIf('app-settings-error: open a broken app, read its explanation, then go back to its files', async () => {
+  await story('app-settings-error', async (stack) => {
+    const work = seedApps(stack, 'alpha');
+    writeFileSync(path.join(work, 'static-app', 'tunel-app.toml'), 'name = [');
+    const modelId = await stack.startResident('alpha');
+    const phone = new Phone(stack);
+    await phone.open();
+    seatOnStack(stack);
+    await openTheFiles(phone, modelId);
+    await openFolderAsApp(phone, 'static-app');
+    await phone.until('the broken settings are refused', () => phone.$('[data-app-state="refused"]'));
+    const disclosure = phone.$('[data-app-status] .s-main > details') as HTMLDetailsElement;
+    expect(disclosure).not.toBeNull();
+    expect(disclosure.open).toBe(false);
+    expect(disclosure.querySelector('summary')?.textContent).toBe('The app’s settings file has a mistake.');
+    disclosure.open = true;
+    disclosure.dispatchEvent(new Event('toggle'));
+    expect(disclosure.querySelector('[data-unfold-text]')?.textContent)
+      .toContain('The app’s tunel-app.toml could not be read. Fix it, then open the app again.\n\n');
+    expect(disclosure.querySelector('[data-unfold-text]')?.textContent).toContain('invalid array\nexpected `]`');
+    expect(phone.$('[data-app-back]')?.textContent).toBe('Files');
+    phone.tap('[data-app-back]');
+    await phone.until('the same folder is back', () => phone.$('[data-entry="tunel-app.toml"]'));
+  }, UNFRAMED);
+}, 120000);
 
 /** The helper uses a shorter bound than `appOpenTimeoutMs`, which allows worst-case
  * stops and probes not incurred by these fixtures. */
@@ -218,7 +238,7 @@ runIf('app-refuses-framing: an app that forbids frames is refused in words, and 
       return framedAt(phone) !== null || (line !== null && line.state !== 'pending');
     }, 45000);
     expect(statusLine(phone)?.state).toBe('refused');
-    expect(statusLine(phone)!.text).toContain('This app refuses to be shown inside tunel.');
+    expect(statusLine(phone)!.text).toContain('This app can’t be shown here.');
     expect(framedAt(phone)).toBe(null);
     // A failed frame-policy probe must stop the process started for the probe.
     await phone.until('no app process remains', () => appsIn(stack, path.join(work, 'no-frame-app')) === 0, 15000);
@@ -234,8 +254,6 @@ runIf('app-html-file-opens: a tap on a page with no manifest opens it as an app'
     seatOnStack(stack);
     await openTheFiles(phone, modelId);
     await tapEntry(phone, 'pages');
-    // Tapping an app-capable file must open the app view directly.
-    // A page-row tap must enter the app directly, without a preview or reader.
     await tapEntry(phone, 'page.html');
     await phone.until('the app screen is up', () => phone.$('[data-app-shell]'), 10000);
     expect(phone.$('[data-preview-shell]')).toBe(null);
@@ -264,7 +282,6 @@ runIf('app-source-and-back: the App switch off shows the tapped page in the edit
     const origin = await waitForFrame(phone);
     const frame = phone.$('iframe[data-app-frame]');
 
-    // The source is the editor, while the running app is kept.
     const appSwitch = (): HTMLInputElement => phone.$('[data-app-switch]') as HTMLInputElement;
     expect(appSwitch().checked).toBe(true);
     expect(phone.$('[data-app-source]')).toBe(null);
@@ -272,13 +289,10 @@ runIf('app-source-and-back: the App switch off shows the tapped page in the edit
     await phone.until('the source is on screen', () =>
       editorIn(phone.root, modelId, 'pages/page.html')?.text().includes('<h1>SINGLE-PAGE-HEADING</h1>'), 15000);
     expect(phone.$('[data-app-source-pane] [data-editor-host]')).not.toBe(null);
-    // Preserve the frame node and process while source is displayed.
     expect((phone.$('[data-app-shell]') as HTMLElement).hidden).toBe(true);
     expect(phone.$('iframe[data-app-frame]')).toBe(frame);
     expect(appsIn(stack, folder)).toBe(1);
-    // Source rendering must not reopen the underlying file listing.
     expect(phone.$('[data-files-shell]')).toBe(null);
-    // Keep one App switch and one Back control while reading source.
     expect(appSwitch().checked).toBe(false);
     expect(phone.$('[data-app-source-pane] [data-app-switch]')).toBe(appSwitch());
     expect(phone.$('[data-app-source-back]')).toBe(null);
@@ -292,7 +306,6 @@ runIf('app-source-and-back: the App switch off shows the tapped page in the edit
     expect(framedAt(phone)!.replace(/\/$/, '')).toBe(origin);
     expect(appsIn(stack, folder)).toBe(1);
 
-    // Back must stop the app even when source is the active pane.
     phone.tap('[data-app-switch]');
     await phone.until('the source is on screen again', () => editorIn(phone.root, modelId, 'pages/page.html'), 15000);
     phone.tap('[data-app-back]');
@@ -433,7 +446,6 @@ runIf('path-link-opens-explorer: a path in a reply opens that file in the editor
     expect((phone.$('[data-app-switch]') as HTMLInputElement).checked).toBe(true);
     await phone.until('the app is framed', () => phone.$('iframe[data-app-frame]'), 15000);
     await phone.until('the app runs', () => appsIn(stack, path.join(work, 'static-app')) === 1, 15000);
-    // Back from a conversation link must restore the conversation and stop the app.
     phone.tap('[data-app-back]');
     await phone.until('the conversation is back', () =>
       phone.$('[data-path-link="serve-app/server.mjs"]') && !phone.$('[data-app-shell]'), 10000);
@@ -447,7 +459,6 @@ runIf('path-link-opens-explorer: a path in a reply opens that file in the editor
       editorIn(phone.root, modelId, 'markdown-report.txt')?.text() === 'MARKDOWN-REPORT-FIXTURE\n', 15000);
     expect((phone.$('[data-file-path]') as HTMLInputElement).value).toBe('markdown-report.txt');
     expect(phone.$('[data-files-shell]')).toBe(null);
-    // Back from a file opened from a reply returns to the chat at once.
     expect(phone.$('[data-file-back]')?.textContent).toBe('Chat');
     phone.tap('[data-file-back]');
     await phone.until('the conversation returns after the Markdown link', () => phone.$('[data-path-link="nowhere/missing.txt"]'), 10000);

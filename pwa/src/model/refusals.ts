@@ -1,5 +1,6 @@
 import type { ConnEvent } from '../conn.js';
 import type { Transition } from './types.js';
+import { EXPLAIN_LEAD } from './explain-lead.js';
 
 export const DISK_RESIDENT_EMERGENCY_SENTENCE = 'A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.';
 export const DISK_RESIDENT_UNAVAILABLE_SENTENCE = 'Tunel could not read the disk safety status. No resident was started. Try again shortly.';
@@ -14,7 +15,7 @@ export const SANDBOX_UNAVAILABLE_SENTENCE = 'The sandbox on the server is missin
 const READ_REFUSAL_SENTENCES: Record<string, string> = {
   not_text: 'Not a text file.',
   unreadable: 'This file could not be read.',
-  too_large: 'This file is too large for the reader to open.',
+  too_large: 'This file is too large to open.',
 };
 
 export function readRefusalSentence(word: string): string {
@@ -98,7 +99,7 @@ export const COMMAND_WORDS: Record<RefusedCommand, string> = {
   resume: 'Pick up',
   forget: 'Remove',
   forget_many: 'Remove selected',
-  cancel_native: 'Cancel native work',
+  cancel_native: 'Cancel',
   approval_response: 'Answer',
   chat: 'Message',
   notify: 'Alerts',
@@ -117,24 +118,49 @@ export const COMMAND_WORDS: Record<RefusedCommand, string> = {
   write_file: 'Save',
 };
 
-/** Mirror `RefusalReason::as_wire`. Describe malformed commands without
- * retry advice because resending identical invalid bytes cannot help.
- * The operator approved the exact `unknown_model`, `stale`, and `replayed`
- * sentences as exceptions to that wording policy. They describe validly shaped
- * requests rejected for session identity, signature age, or prior execution.
- * A stopped session can be started and a stale command can be signed afresh.
- * Preserve those approved sentences. New reasons follow the no-retry-advice
- * rule unless the operator decides otherwise. */
-export const REASON_WORDS: Record<RefusalReason, string> = {
-  missing_field: 'something it needs was missing',
-  wrong_type: 'a value was of the wrong kind',
-  unknown_field: 'it carried a field this server does not know',
-  unknown_action: 'it named something this server cannot do',
-  malformed: 'it could not be read at all',
-  unknown_model: 'it named a session this server is not running — start it again',
-  stale: 'it was signed too long ago — send it again',
-  replayed: 'it had already been carried out once',
+/** One full sentence per refusal reason, for the conversation's refusal
+ * boundary, the landing refusal block and the usage-limits refusal. The
+ * malformed-request reasons share one sentence without retry advice, because
+ * resending identical invalid bytes cannot help. The `unknown_model`, `stale`
+ * and `replayed` sentences are the operator's approved words, kept as written.
+ * Callers that act only on a known reason
+ * look a word up with `refusalSentence`, which answers `undefined` for a word
+ * this build does not know. */
+export const REFUSAL_SENTENCE: Record<RefusalReason, string> = {
+  missing_field: 'It was not understood.',
+  wrong_type: 'It was not understood.',
+  unknown_field: 'It was not understood.',
+  unknown_action: 'It was not understood.',
+  malformed: 'It was not understood.',
+  unknown_model: 'It named a resident this computer is not running. Start it again.',
+  stale: 'It was signed too long ago. Send it again.',
+  replayed: 'It had already been carried out once.',
 };
+
+/** A reason this build does not know reads like a malformed request: the
+ * sender's word is never quoted on screen. */
+const UNKNOWN_REASON_SENTENCE = 'It was not understood.';
+
+/** Look up only keys the table holds, so a wire word such as `constructor`
+ * is not answered by the object's prototype. */
+export function own<T>(table: Readonly<Record<string, T>>, v: unknown): T | undefined {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(table, v) ? table[v] : undefined;
+}
+
+export function refusalSentence(wire: string): string | undefined {
+  return own(REFUSAL_SENTENCE, wire);
+}
+
+export function refusalLabel(command: string): string {
+  const word = own(COMMAND_WORDS, command);
+  return word === undefined ? 'Refused' : `${word} refused`;
+}
+
+export function refusalLine(command: string, because: string): string {
+  const word = own(COMMAND_WORDS, command);
+  const head = word === undefined ? 'A command was refused.' : `${word} was refused.`;
+  return `${head} ${refusalSentence(because) ?? UNKNOWN_REASON_SENTENCE}`;
+}
 
 /** Mirror the kebab-case `AppRefusal` in `crates/proto/src/app.rs`. */
 export type AppRefusal =
@@ -153,25 +179,39 @@ export type AppRefusal =
   | 'no-free-port'
   | 'superseded';
 
-/** Replace `{detail}` in `bad-manifest` with `AppRefused.detail`. Append
- * `start-failed` details, such as sandbox failures, after its fixed sentence.
- * Omit `superseded` because the screen is already awaiting a newer open. */
+/** Omit `superseded` because the screen is already awaiting a newer open.
+ * Raw parser and launch errors belong in the disclosure, never the sentence. */
 export const APP_REFUSAL_SENTENCE: Record<Exclude<AppRefusal, 'superseded'>, string> = {
-  'disk-emergency': 'A writable filesystem is at Tunel’s emergency reserve. No App was started. Free space, then try again.',
-  'disk-safety-unavailable': 'Tunel could not read the disk safety status. No App was started. Try again shortly.',
-  'resource-safety-unavailable': 'Tunel could not establish the shared resident safety boundary. No App was started.',
-  'not-an-app': 'This folder has no tunel-app.toml.',
-  'bad-manifest': 'tunel-app.toml could not be read: {detail}',
-  'start-failed': "The app's command could not be started.",
-  exited: 'The app stopped while starting.',
+  'disk-emergency': 'The disk is almost full. No app was started. Free space, then try again.',
+  'disk-safety-unavailable': 'The disk could not be checked. No app was started. Try again.',
+  'resource-safety-unavailable': 'Safety limits could not be set up. No app was started.',
+  'not-an-app': 'This folder is not an app.',
+  'bad-manifest': 'The app’s settings file has a mistake.',
+  'start-failed': 'The app’s command could not be started.',
+  exited: 'Stopped while starting.',
   'not-ready': 'The app started but did not answer in time.',
-  'entry-failed': 'The app answered, but its first page did not load.',
+  'entry-failed': 'Its first page did not load.',
   'listens-beyond-loopback':
-    'The app was listening on your home network, so it was stopped. It must listen on 127.0.0.1 only.',
-  'refuses-framing': 'This app refuses to be shown inside tunel.',
-  'port-unavailable': "The app's address is in use by something else.",
+    'The app was reachable from your network, so it was stopped.',
+  'refuses-framing': 'This app can’t be shown here.',
+  'port-unavailable': 'The app’s address is in use by something else.',
   'no-free-port': 'Too many apps have been opened, and no address is free.',
 };
+
+/** Translate known sandbox prose and keep all other raw details off the main line. */
+export function appRefusal(
+  reason: Exclude<AppRefusal, 'superseded'>, detail?: string,
+): { line: string; unfold?: { lead: string; detail: string } } {
+  const line = APP_REFUSAL_SENTENCE[reason];
+  if (reason === 'start-failed' && detail === SANDBOX_UNAVAILABLE_SENTENCE) {
+    return { line: line + ' The sandbox is missing or out of date. Run the installer again on the computer.' };
+  }
+  if (detail && (reason === 'bad-manifest' || reason === 'start-failed')) {
+    const lead = reason === 'bad-manifest' ? EXPLAIN_LEAD['app-bad-manifest'] : EXPLAIN_LEAD['app-start-failed'];
+    return { line, unfold: { lead, detail } };
+  }
+  return { line };
+}
 
 /** Derive parser and conformance vocabularies from the sentence table plus
  * `superseded`, which has no sentence. */
@@ -184,18 +224,14 @@ export function commandWord(wire: string): string | undefined {
   return (COMMAND_WORDS as Record<string, string>)[wire];
 }
 
-export function refusalReason(wire: string): string | undefined {
-  return (REASON_WORDS as Record<string, string>)[wire];
-}
-
-/** The predicate matches both channel and type. Known-session refusals appear on their trace
+/** Known-session refusals appear on their trace
  * channel, while sessionless refusals use `control`. A refusal must not appear
  * both in a conversation and on the session list. */
 export function isRefusalFrame(f: ControlFrame): boolean {
   return f.channel === 'control' && f.type === 'refused';
 }
 
-/** The transition requires recognizable command and reason words. Report unreadable refusals
+/** Report unreadable refusals
  * through the visible frame-error path rather than silently losing feedback.
  * Ignore surplus fields for forward compatibility, including the originating
  * device omitted from the stored record. These fields grant no authority. */
@@ -214,7 +250,7 @@ export function noteRefusal(
   // Newer servers can extend either vocabulary. Report unknown words
   // instead of inserting untranslated protocol terms into the session list.
   if (commandWord(command) === undefined) return unreadable('it names a command this app does not know');
-  if (refusalReason(because) === undefined) return unreadable('it gives a reason this app does not know');
+  if (refusalSentence(because) === undefined) return unreadable('it gives a reason this app does not know');
   const refused = [{ command, because, at }, ...s.refused].slice(0, MAX_REFUSALS);
   return { state: { ...s, refused }, effects: [], ok: true };
 }

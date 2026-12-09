@@ -140,7 +140,7 @@ async function read(page: Page, id: string): Promise<Reading> {
 
 function expectLevel(where: string, width: number, m: Reading, editing: boolean): void {
   const at = `${where} at ${width}px`;
-  expect.soft(m.meta, `${at}: the grey line reads`).toContain('Coordinator · Running · waiting for you');
+  expect.soft(m.meta, `${at}: the grey line reads`).toContain('Coordinator · Running · Waiting for you');
   // Edit mode appends another metadata part, so require at least the four base
   // parts.
   expect.soft(m.parts, `${at}: parts of the grey line`).toBeGreaterThanOrEqual(4);
@@ -163,14 +163,14 @@ async function atWidth(screen: Screen, width: number): Promise<void> {
   await screen.resize(width, screen.page.viewportSize()!.height);
 }
 
-runIf('a resident waiting for you keeps its name level with its grey line, on its own card and on a shared one', async () => {
+runIf('a resident Waiting for you keeps its name level with its grey line, on its own card and on a shared one', async () => {
   await deviceStory('name-level-with-meta', async (stack, screen) => {
     const seeded = await seedPetunios(stack);
     await screen.open();
     const page = screen.page;
     await page.locator(`[data-resident-open="${seeded.landing}"]`).waitFor();
     await expect.poll(async () => (await read(page, seeded.landing)).meta, { timeout: 30_000 })
-      .toContain('waiting for you');
+      .toContain('Waiting for you');
 
     for (const width of WIDTHS) {
       await atWidth(screen, width);
@@ -241,7 +241,7 @@ runIf('a long unbroken name stays in its box on its own card and on a shared one
     await screen.open();
     const page = screen.page;
     await page.locator(`[data-resident-open="${seeded.landing}"]`).waitFor();
-    await expect.poll(async () => (await read(page, seeded.landing)).meta, { timeout: 30_000 }).toContain('waiting for you');
+    await expect.poll(async () => (await read(page, seeded.landing)).meta, { timeout: 30_000 }).toContain('Waiting for you');
     const check = async (where: string, id: string, editing: boolean): Promise<void> => {
       for (const width of WIDTHS) {
         await atWidth(screen, width);

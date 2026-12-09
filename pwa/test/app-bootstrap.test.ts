@@ -52,5 +52,5 @@ test('initial startup stays awaitable until the paired-state read renders pairin
 
   control.releaseState();
   await initialStartup;
-  expect(document.querySelector('#app [data-pairing="code"]')?.textContent).toContain('Pair this device.');
+  expect(document.querySelector('#app [data-pairing="code"]')?.textContent).toContain('Pair this device');
 });

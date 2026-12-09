@@ -110,8 +110,8 @@ pub(crate) struct Trace {
 
 /// A shim's latest report about its harness's model.
 ///
-/// The two fields arrive together and are kept together, because neither is
-/// useful alone. A picker cannot draw a row per model from the current model
+/// The fields arrive together and are kept together, because neither the
+/// model nor the list is useful alone. A picker cannot draw a row per model from the current model
 /// alone, and a current model with no alternatives offers no choice.
 ///
 /// `harness_model` is `None` when the harness has not named a model. That
@@ -125,11 +125,15 @@ pub(crate) struct HarnessModelReport {
     /// list never reaches a row, and the control plane refuses a switch
     /// against it exactly as it refuses one with no report.
     pub(crate) available: Vec<String>,
+    /// The same models with their names. Empty from a shim that sends no
+    /// names, and then omitted from the row, so the phone shows the ids.
+    pub(crate) entries: Vec<proto::payload::HarnessModelEntry>,
 }
 
 /// A shim's latest report about its harness's context.
 ///
-/// `window` and `pct` are both present or both absent. A harness can report
+/// `window` and `pct` are independent: either can be absent without the
+/// other. A harness can report
 /// what it has used without reporting its window size, and then there is no
 /// percentage. That case must stay distinct from a resident that never
 /// reported, because the operator is shown a different sentence for each.
@@ -168,11 +172,18 @@ impl Trace {
     /// must-keep message.
     /// `Some(model_id)` targets the devices opted into that session, and
     /// `None` reports a server-wide failure to every device.
-    pub(crate) fn notify(&self, outbox: &Outbox, model_id: Option<&str>, kind: PushKind) {
+    pub(crate) fn notify(
+        &self,
+        outbox: &Outbox,
+        model_id: Option<&str>,
+        name: Option<&str>,
+        kind: PushKind,
+    ) {
         outbox.queue(CpToTun::Notify {
             device_id: None,
             model_id: model_id.map(|s| s.to_string()),
             kind: kind.into(),
+            name: name.map(str::to_owned),
         });
     }
 
@@ -210,11 +221,10 @@ impl Trace {
             // The store is shared, so the failure is server-wide and the
             // notification goes to every device, not only those opted into
             // this session.
-            self.notify(outbox, None, PushKind::TraceStoreFailed);
+            self.notify(outbox, None, None, PushKind::TraceStoreFailed);
             return Err((e, stopped));
         }
-        // Only a durably stored record counts as activity. A failed write
-        // takes the stop path above.
+        // Only a durably stored record counts as activity.
         self.note_activity(model_id, now_ms(), store.disk_bytes(&channel));
         Ok(())
     }
@@ -254,7 +264,7 @@ impl Trace {
                 error = %e,
                 "a handoff-boundary marker could not be recorded in the trace"
             );
-            self.notify(outbox, None, PushKind::TraceStoreFailed);
+            self.notify(outbox, None, None, PushKind::TraceStoreFailed);
             return Err(e);
         }
         self.note_activity(model_id, now_ms(), store.disk_bytes(&channel));
@@ -274,13 +284,21 @@ impl Trace {
             .insert(model_id.to_string(), reading);
     }
 
-    /// Drops a resident's reading, so an id reused after a removal does not
-    /// show the reading of the previous resident with that id.
-    pub(crate) fn forget_context_usage(&self, model_id: &str) {
+    /// Drops a resident's reading, reported model and settling note, so an id
+    /// reused after a removal does not show the previous resident's. Ids are
+    /// derived from the folder, so a session started again in the same folder
+    /// gets the same id, and a stale name would show the previous resident's
+    /// model on a conversation that has not reported one.
+    pub(crate) fn forget_resident_state(&self, model_id: &str) {
         self.context
             .lock()
             .expect("context readings")
             .remove(model_id);
+        self.harness_models
+            .lock()
+            .expect("harness models")
+            .remove(model_id);
+        self.clear_settling(model_id);
     }
 
     /// Records a shim's report of the model its harness runs, and returns
@@ -319,18 +337,6 @@ impl Trace {
             .map(|r| r.available.clone())
     }
 
-    /// Drops a resident's reported model, for the same reason
-    /// [`Trace::forget_context_usage`] drops its reading. Ids are derived from
-    /// the folder, so a session started again in the same folder gets the
-    /// same id, and a stale name would show the previous resident's model on
-    /// a conversation that has not reported one.
-    pub(crate) fn forget_harness_model(&self, model_id: &str) {
-        self.harness_models
-            .lock()
-            .expect("harness models")
-            .remove(model_id);
-    }
-
     /// Adds the reported models to rows the registry built without them.
     ///
     /// It runs inside `publish_models_if_changed`, for the same reason as
@@ -353,6 +359,9 @@ impl Trace {
             row.harness_model = r.harness_model.clone();
             if !r.available.is_empty() {
                 row.harness_models = Some(r.available.clone());
+            }
+            if !r.entries.is_empty() {
+                row.harness_model_entries = Some(r.entries.clone());
             }
         }
         map
@@ -438,8 +447,7 @@ impl Trace {
         map
     }
 
-    /// Replaces the found-process list with a scan's result, and returns
-    /// whether that changed anything. Owners with no found process are not
+    /// Owners with no found process are not
     /// kept, so "nothing found" has one representation.
     pub(crate) fn note_found(&self, mut owner_lists: BTreeMap<String, Vec<FoundProcess>>) -> bool {
         owner_lists.retain(|_, list| !list.is_empty());
@@ -599,7 +607,6 @@ impl Trace {
         let mut map = self.activity.lock().expect("activity");
         for (id, ts, bytes) in seen {
             // A record stored during the save leaves a newer value in the map.
-            // Only the values that were written are cleared.
             if map.get(&id) == Some(&(ts, bytes)) {
                 map.remove(&id);
             }
@@ -719,6 +726,7 @@ mod tests {
             context_threshold_pct: None,
             harness_model: None,
             harness_models: None,
+            harness_model_entries: None,
             provider: None,
             stopping: false,
             stopping_note: None,

@@ -4,14 +4,14 @@
 // The harness suggestion must be returned unchanged so rule matching succeeds.
 // Cards for ended sessions must not offer decisions for removed requests.
 import { test, expect, vi, beforeEach } from 'vitest';
-import { approvalRow, approvalResolvedRow, approvalStatusText, type ApprovalContext } from '../../src/views/approval.js';
+import { approvalRow, approvalResolvedRow, approvalStatusText, ANSWER_WITHHELD, OUTCOMES, type ApprovalContext } from '../../src/views/approval.js';
 import type { ApprovalItem, ApprovalResolvedItem } from '../../src/views/approval.js';
 import type { ApprovalQuestionView } from '../../src/trace.js';
 import type { ApprovalStatus } from '../../src/views/types.js';
 
 const h = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(), onOpenBrowser: vi.fn(),
+  onSetNotify: vi.fn(), onOpenBrowser: vi.fn(),
   onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(),
@@ -54,7 +54,7 @@ const writeGrant = (): ApprovalItem => ({
     ],
     harness: 'claude-code', resumableSession: 'session-7',
     ownerScope: 'independent-resident unit',
-    consequence: 'The resident unit will stop and restart with this exact path writable; interrupted work must be reevaluated.',
+    consequence: 'The resident unit will stop and restart with this exact path writable. Interrupted work must be reevaluated.',
   },
   suggestions: [],
 } as unknown as ApprovalItem);
@@ -123,7 +123,7 @@ test('a write-grant card shows all typed authority facts and sends the distinct 
   const visible = row.textContent ?? '';
   for (const fact of [
     '/home/op/Programs/my_projects/tunel/fixtures',
-    'The resident unit will stop and restart with this exact path writable; interrupted work must be reevaluated.',
+    'The resident unit will stop and restart with this exact path writable. Interrupted work must be reevaluated.',
     'independent-resident unit', 'effective-r4', 'desired-r5',
     '/home/op/.ssh', '/home/op/.config/secrets', '/var/lib/tunel', '/run/tunel/adapter.sock',
     '/work/other', 'tunel',
@@ -143,9 +143,9 @@ test('a write-grant card shows all typed authority facts and sends the distinct 
 
 test('a declined, expired, or stale write grant explicitly grants no authority', () => {
   for (const [result, expected] of [
-    ['declined', 'The write grant was declined. No authority changed.'],
-    ['expired', 'The write grant expired unanswered. No authority changed.'],
-    ['stale', 'The write grant is stale. No authority changed.'],
+    ['declined', 'Declined. Nothing changed.'],
+    ['expired', 'Expired. Nothing changed. The model was told you were away.'],
+    ['stale', 'Nothing left to answer here. Nothing changed.'],
   ] as const) {
     const row = approvalRow(writeGrant(), 0, h, ctx({
       status: { requestId: 'grant-request-1', state: 'acknowledged', result },
@@ -163,8 +163,7 @@ test('an accepted write-grant ack waiting for reconfiguration uses pending tone,
   expect(banner.classList.contains('is-pending')).toBe(true);
   expect(banner.classList.contains('is-halt')).toBe(false);
   expect(banner.classList.contains('is-ok')).toBe(false);
-  expect(banner.textContent).toMatch(/^Accepted\..*reconfiguring/);
-  expect(banner.textContent).toMatch(/takes effect once it reconnects/);
+  expect(banner.textContent).toBe('Accepted. It takes effect after the restart.');
 });
 
 // The control plane forwards only a suggestion equal to a harness offer.
@@ -263,7 +262,6 @@ test('an answer that is only whitespace is not sent', () => {
   const row = approvalRow(blankLabels(), 0, h, ctx());
   tap(row, '[data-option-key="0:   "]');
   const send = row.querySelector('[data-answer]') as HTMLButtonElement;
-  // Selection enables Send even when the selected label trims to nothing.
   expect(send.disabled).toBe(false);
   send.click();
   expect(h.onApproval).not.toHaveBeenCalled();
@@ -295,14 +293,12 @@ test('two questions offering the same labels are answered independently', () => 
   expect(h.onApproval).toHaveBeenCalledWith('tunel-abcd', 'r4', { decision: 'answer', reply: 'Yes, No' });
 });
 
-// A tap selects one answer on a multi-question card. Only Send submits the card.
 test('a card of several questions waits for Send even where no question is multi-select', () => {
   const row = approvalRow(twoQuestions(), 0, h, ctx());
   tap(row, '[data-option-key="0:Yes"]');
   expect(h.onApproval).not.toHaveBeenCalled();
 });
 
-// Restore by question and label to avoid assigning a choice to another question.
 test('a restored choice belongs to the question it was made under', () => {
   const row = approvalRow(twoQuestions(), 0, h, ctx({ chosen: new Set(['1:Yes']) }));
   expect(row.querySelector('[data-option-key="1:Yes"]')!.getAttribute('aria-pressed')).toBe('true');
@@ -392,7 +388,6 @@ test('Send stays refused while the typed answer trims to nothing', () => {
   expect(h.onApproval).toHaveBeenCalledWith('tunel-abcd', 'r6', { decision: 'answer', reply: 'main' });
 });
 
-// Keep the single tap path for a single question with options.
 test('a question that offers options draws no field and still answers on the tap', () => {
   const row = approvalRow(question(false), 0, h, ctx());
   expect(row.querySelector('[data-answer-text="0"]')).toBeNull();
@@ -401,8 +396,6 @@ test('a question that offers options draws no field and still answers on the tap
   expect(h.onApproval).toHaveBeenCalledWith('tunel-abcd', 'r3', { decision: 'answer', reply: 'Tabs' });
 });
 
-// Mixed cards follow the multi-question rule: one Send submits answers
-// in card order, whether each answer is selected or typed.
 const mixedCard = (): ApprovalItem => ({
   kind: 'approval', requestId: 'r7', toolName: 'requestUserInput', displayName: 'Question',
   card: {
@@ -433,8 +426,6 @@ test('a card mixing options and a text answer sends both, in card order', () => 
   });
 });
 
-// A partial answer is valid: the operator may answer only the typed question
-// or only the question with options.
 test('a mixed card sends on the typed half alone', () => {
   const row = approvalRow(mixedCard(), 0, h, ctx());
   const send = row.querySelector('[data-answer]') as HTMLButtonElement;
@@ -592,7 +583,7 @@ test('a card whose session is not running offers nothing to tap', () => {
   const row = approvalRow(permission(), 0, h, ctx({ stateWord: 'stopped' }));
   expect(row.querySelector('[data-approve]')).toBeNull();
   expect(row.querySelector('[data-decline]')).toBeNull();
-  expect(row.querySelector('[data-approval-closed]')!.textContent).toBe('Session ended — nothing left to answer.');
+  expect(row.querySelector('[data-approval-closed]')!.textContent).toBe('Resident ended. Nothing left to answer.');
 });
 
 test('a question card on a session that is not running offers no options', () => {
@@ -607,7 +598,7 @@ test('a question with no options offers no field once the session has ended', ()
   const row = approvalRow(openQuestion(), 0, h, ctx({ stateWord: 'stopped' }));
   expect(row.querySelector('[data-answer-text="0"]')).toBeNull();
   expect(row.querySelector('[data-answer]')).toBeNull();
-  expect(row.querySelector('[data-approval-closed]')!.textContent).toBe('Session ended — nothing left to answer.');
+  expect(row.querySelector('[data-approval-closed]')!.textContent).toBe('Resident ended. Nothing left to answer.');
 });
 
 // An `unreachable` resident retains pending requests until its exit is
@@ -618,14 +609,14 @@ test('an unreachable session says the question is still open, not that it is gon
   const row = approvalRow(permission(), 0, h, ctx({ stateWord: 'unreachable' }));
   expect(row.querySelector('[data-approve]')).toBeNull();
   const said = row.querySelector('[data-approval-closed]')!.textContent!;
-  expect(said).toBe('Session unreachable. Stop it to cancel this question.');
+  expect(said).toBe('Lost contact. Stop it to cancel this question.');
   expect(said).not.toMatch(/ended/i);
 });
 
 test('a handing-off session says the decision would not reach it', () => {
   const row = approvalRow(permission(), 0, h, ctx({ stateWord: 'handing-off' }));
   expect(row.querySelector('[data-approve]')).toBeNull();
-  expect(row.querySelector('[data-approval-closed]')!.textContent).toBe('Handing off — can’t be answered from here.');
+  expect(row.querySelector('[data-approval-closed]')!.textContent).toBe('Handed off. Can’t be answered from here.');
 });
 
 // Name unknown states without inferring whether their questions remain open.
@@ -684,7 +675,7 @@ test('a server that never answered says so and leaves the buttons', () => {
     ctx({ status: { requestId: 'r1', state: 'unacknowledged' } }));
   expect((row.querySelector('[data-approve]') as HTMLButtonElement).disabled).toBe(false);
   expect(row.querySelector('[data-approval-status]')!.textContent)
-    .toBe('No answer — it may not have been decided. Tapping again is safe.');
+    .toBe('No answer. It may not have been decided. Tapping again is safe.');
 });
 
 test('a decision the server carried out retires the buttons', () => {
@@ -700,8 +691,21 @@ const resolved = (over: Partial<ApprovalResolvedItem> = {}): ApprovalResolvedIte
 test('a resolved request reads as what happened to it, with the reply it carried', () => {
   const row = approvalResolvedRow(resolved({ reply: 'Spaces' }), 0, false);
   expect(row.getAttribute('data-approval-resolved')).toBe('r1');
-  expect(row.textContent).toContain('answered');
+  expect(row.textContent).toContain('Answered.');
   expect(row.textContent).toContain('Spaces');
+});
+
+// Mutation: draw the outcome beside the card
+// too, or join the withheld note with the old dash.
+test('a footnote without its card leads with the outcome, and beside the card carries only the rest', () => {
+  const bubble = (row: HTMLElement) => row.querySelector('.tbubble')!.textContent;
+  expect(bubble(approvalResolvedRow(resolved({ reply: 'Spaces' }), 0, false, false)))
+    .toBe(`${OUTCOMES.answered} Spaces`);
+  expect(bubble(approvalResolvedRow(resolved({ answerWithheld: true }), 0, false, false)))
+    .toBe(`${OUTCOMES.answered} ${ANSWER_WITHHELD}`);
+  expect(bubble(approvalResolvedRow(resolved({ reply: 'Spaces' }), 0, false, true))).toBe('Spaces');
+  expect(bubble(approvalResolvedRow(resolved({ answerWithheld: true }), 0, false, true))).toBe(ANSWER_WITHHELD);
+  expect(bubble(approvalResolvedRow(resolved({ outcome: 'declined' }), 0, false, false))).toBe(OUTCOMES.declined);
 });
 
 // Explain that the answer was withheld so omission cannot be mistaken
@@ -712,7 +716,7 @@ test('a resolved request reads as what happened to it, with the reply it carried
 test('an answer kept out of the trace says so, and reads differently from one of no words', () => {
   const withheld = approvalResolvedRow(resolved({ answerWithheld: true }), 0, false);
   const silent = approvalResolvedRow(resolved(), 0, false);
-  expect(withheld.textContent).toContain('answer not saved');
+  expect(withheld.textContent).toContain('Answer not saved.');
   expect(withheld.getAttribute('data-answer-withheld')).toBe('');
   expect(withheld.textContent).not.toBe(silent.textContent);
   expect(silent.textContent).not.toContain('not saved');
@@ -725,14 +729,13 @@ test('a resolved answer shows the note the operator left beside it', () => {
   const row = approvalResolvedRow(
     resolved({ reply: 'Postgres', note: 'neither — use the existing one' }), 0, false);
   expect(row.querySelector('[data-resolved-note]')?.textContent)
-    .toBe('note: neither — use the existing one');
-  expect(row.querySelector('.tbubble')!.textContent).toBe('answered from the phone: Postgres');
+    .toBe('Note: neither — use the existing one');
+  expect(row.querySelector('.tbubble')!.textContent).toBe('Answered. Postgres');
 });
 
-// A note without a reply still needs a labeled note line.
 test('a note sent with no answer beside it is still drawn', () => {
   const row = approvalResolvedRow(resolved({ reply: '', note: 'none of these' }), 0, false);
-  expect(row.querySelector('[data-resolved-note]')?.textContent).toBe('note: none of these');
+  expect(row.querySelector('[data-resolved-note]')?.textContent).toBe('Note: none of these');
 });
 
 test('an answer with no note has no note line', () => {
@@ -761,8 +764,11 @@ const allowed = (over: Partial<ApprovalResolvedItem> = {}): ApprovalResolvedItem
 test('an allow that offered a rule and saved none says so', () => {
   const row = approvalResolvedRow(allowed({ suggestionApplied: false }), 0, true);
   expect(row.querySelector('[data-suggestion-applied]')?.textContent).toBe(
-    'the rule was not saved',
+    'Rule not saved.',
   );
+  const note = row.querySelector('[data-suggestion-applied]') as HTMLElement;
+  expect(note.classList.contains('chat-record')).toBe(true);
+  expect(note.querySelector('svg, [data-dismiss]')).toBeNull();
 });
 
 test('an allow that saved the rule says nothing about it', () => {
@@ -817,7 +823,6 @@ test('typed words on an options question reach the decision', () => {
 });
 
 test('tapping an option still answers on the tap', () => {
-  // Keep single tap selection even when a free-text alternative is present.
   const item = question(false);
   item.card = { ...item.card, questions: [{ ...(item.card as { questions: ApprovalQuestionView[] }).questions[0]!, isOther: true }] } as typeof item.card;
   const row = approvalRow(item, 0, h, ctx());
@@ -837,8 +842,7 @@ test('a card asking more than one thing offers no typed answer at all', () => {
   expect(row.querySelector('[data-answer-text="1"]')).toBeNull();
 });
 
-// Red outcomes need the common 44px dismiss control. Pending and
-// successful outcomes have no dismiss control.
+// Red outcomes need the common 44px dismiss control.
 test('a red outcome carries a ×; a grey or green one does not', () => {
   const at = (status: ApprovalStatus) =>
     approvalRow(permission(), 0, h, ctx({ status })).querySelector('[data-approval-status] [data-dismiss]');
@@ -858,25 +862,90 @@ test('a dismissed outcome stays away for that attempt, and a new attempt shows a
   expect(row.querySelector('[data-approval-status]')).toBeNull();
   const again = approvalRow(permission({ requestId: 'rx2' }), 0, h, ctx({ status }));
   expect(again.querySelector('[data-approval-status]')).toBeNull();
-  // Dismissing status does not resolve the question or remove its controls.
   expect(again.querySelector('[data-approve]')).not.toBeNull();
   const retried = approvalRow(permission({ requestId: 'rx2' }), 0, h, ctx({ status: { ...status, nonce: 'n2' } }));
-  expect(retried.querySelector('[data-approval-status]')?.textContent).toBe('Busy — still waiting. Try again.');
+  expect(retried.querySelector('[data-approval-status]')?.textContent).toBe('Busy. Still waiting. Try again.');
   const other = approvalRow(permission({ requestId: 'rx3' }), 0, h, ctx({ status: { ...status, requestId: 'rx3' } }));
   expect(other.querySelector('[data-approval-status]')).not.toBeNull();
 });
 
-// Write-grant outcomes must state whether authority changed and avoid
+// Write access statuses must state whether anything changed and avoid
 // naming the server as the actor in on-screen wording.
-test('write-grant outcomes say what happened without the server in them', () => {
+test('a write access status reads in the operator\'s words', () => {
   const said = (status: ApprovalStatus) => approvalStatusText(status, true);
-  expect(said({ requestId: 'w', state: 'unacknowledged' })).toBe('No answer — not known whether this grant was accepted.');
-  expect(said({ requestId: 'w', state: 'acknowledged', result: 'pending' }))
-    .toBe('Accepted. The session is reconfiguring; the grant takes effect once it reconnects.');
-  expect(said({ requestId: 'w', state: 'acknowledged', result: 'busy' })).toBe('Busy — no authority changed. Still waiting; try again.');
-  expect(said({ requestId: 'w', state: 'acknowledged', result: 'invalid' })).toBe('Not accepted — no authority changed. Still waiting.');
-  expect(said({ requestId: 'w', state: 'acknowledged', result: 'surprise' })).toBe('Failed (surprise). No authority changed.');
+  const ack = (result: string) => said({ requestId: 'w', state: 'acknowledged', result });
+  expect(said({ requestId: 'w', state: 'pending' })).toBe('Sending your decision…');
+  expect(said({ requestId: 'w', state: 'unacknowledged' })).toBe('No answer. Not known whether write access was given.');
+  expect(ack('pending')).toBe('Accepted. It takes effect after the restart.');
+  expect(ack('declined')).toBe('Declined. Nothing changed.');
+  expect(ack('expired')).toBe('Expired. Nothing changed. The model was told you were away.');
+  expect(ack('stale')).toBe('Nothing left to answer here. Nothing changed.');
+  expect(ack('busy')).toBe('Busy. Nothing changed. Try again.');
+  expect(ack('invalid')).toBe('Not accepted. Nothing changed. Still waiting.');
+  expect(ack('surprise')).toBe('Failed. Nothing changed.');
+  expect(said({ requestId: 'w', state: 'acknowledged' })).toBe('Failed. Nothing changed.');
   for (const result of ['pending', 'declined', 'expired', 'stale', 'busy', 'invalid', 'surprise']) {
-    expect(said({ requestId: 'w', state: 'acknowledged', result })).not.toMatch(/server/i);
+    expect(ack(result)).not.toMatch(/server/i);
   }
+});
+
+test('the asking reason is said in words for the two known reasons, unchanged for others', () => {
+  const reasonOf = (item: ApprovalItem) =>
+    [...approvalRow(item, 0, h, ctx()).querySelectorAll('.eyebrow')]
+      .map((e) => e.textContent).find((t) => /asked|resident|rule|harness/i.test(t ?? ''));
+  expect(reasonOf(writeGrant())).toBe('The resident asked for this.');
+  expect(reasonOf(permission({ reason: 'rule' }))).toBe('Asked because a rule requires it.');
+  expect(reasonOf(permission({ reason: 'harness-label' }))).toBe('asked because: harness-label');
+});
+
+test('the write access card is headed Write access request', () => {
+  const row = approvalRow(writeGrant(), 0, h, ctx());
+  expect(row.querySelector('[data-write-grant] .approval-ask')?.textContent).toBe('Write access request');
+});
+
+// Owner and revisions are for the resident, not the decision: they sit
+// behind a ▸ on the heading, which starts closed.
+// Mutation: draw the three facts as rows again, with no ▸ on the heading.
+test('the write access card keeps owner and revisions behind a ▸', () => {
+  const row = approvalRow(writeGrant(), 0, h, ctx());
+  const d = row.querySelector('[data-write-grant] > details.unfold') as HTMLDetailsElement;
+  expect(d).not.toBeNull();
+  expect(d.open).toBe(false);
+  expect(d.getAttribute('data-unfold')).toBe('grant-card:grant-request-1');
+  expect(d.querySelector('summary .approval-ask')!.textContent).toBe('Write access request');
+  expect(d.querySelector('[data-unfold-text]')!.textContent).toBe([
+    'The write access request names its owner and revisions.',
+    '',
+    'owner: resident-1 · independent-resident unit',
+    'current revision: effective-r4',
+    'requested revision: desired-r5',
+  ].join('\n'));
+  const outside = Array.from(row.querySelectorAll('[data-write-grant] .eyebrow')).map((e) => e.textContent);
+  expect(outside).not.toContain('Execution owner');
+  expect(outside).not.toContain('Current effective revision');
+  expect(outside).not.toContain('Requested revision');
+  expect(outside).toEqual(expect.arrayContaining(['Requested root', 'Reason', 'Consequence']));
+});
+
+// Mutation: draw the status sentence alone for every result.
+test('an unknown card result keeps its word behind the ▸', () => {
+  const status = (result?: string): ApprovalStatus => ({ requestId: 'grant-request-1', nonce: `n-${result}`, state: 'acknowledged', ...(result ? { result } : {}) });
+  const banner = approvalRow(writeGrant(), 0, h, ctx({ status: status('surprise') }))
+    .querySelector('[data-approval-status]') as HTMLElement;
+  const d = banner.querySelector('.s-main > details.unfold') as HTMLDetailsElement;
+  expect(d).not.toBeNull();
+  expect(d.open).toBe(false);
+  expect(d.getAttribute('data-unfold')).toBe('grant-status:grant-request-1:surprise');
+  expect(d.querySelector('summary')!.textContent).toBe('Failed. Nothing changed.');
+  expect(d.querySelector('[data-unfold-text]')!.textContent)
+    .toBe('The write access answer came back with this result.\n\nresult: surprise');
+  expect(banner.lastElementChild!.hasAttribute('data-dismiss')).toBe(true);
+  for (const known of ['declined', 'busy', 'invalid', undefined]) {
+    const plain = approvalRow(writeGrant(), 0, h, ctx({ status: status(known) }))
+      .querySelector('[data-approval-status]') as HTMLElement;
+    expect(plain.querySelector('details'), `${known}`).toBeNull();
+  }
+  const other = approvalRow(permission(), 0, h, ctx({ status: { requestId: 'r1', state: 'acknowledged', result: 'surprise' } }))
+    .querySelector('[data-approval-status]') as HTMLElement;
+  expect(other.querySelector('details')).toBeNull();
 });

@@ -4,12 +4,14 @@
 // and that it "updates while open".
 // Show a resident-started Claude process from its owner's Spawned pane
 // as a read-only conversation that updates while open.
+import { positionHistoryRows } from '../helpers/history-geometry.js';
 import { test, expect, vi, beforeEach } from 'vitest';
 import {
-  FoundFollow, FOUND_MAX_PAGES, FOUND_REFRESH_MS, renderFoundConversation,
+  FoundFollow, FOUND_REFRESH_MS, renderFoundConversation,
   type FoundConversationState, type FoundFollowDeps,
 } from '../../src/views/found-conversation.js';
-import { renderSession, type SessionState } from '../../src/views/session.js';
+import { type SessionState } from '../../src/views/session.js';
+import { renderSessionFixture as renderSession } from '../helpers/session-fixture.js';
 import {
   FOUND_READ_ONLY, FOUND_REFUSAL, FOUND_TOO_LARGE,
 } from '../../src/model/found-words.js';
@@ -23,12 +25,11 @@ const ID = 'found/owner-1/4242-987654321';
 
 const h = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(), onOpenBrowser: vi.fn(),
+  onSetNotify: vi.fn(), onOpenBrowser: vi.fn(),
   onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(), onOpenContext: vi.fn(), onCloseCompact: vi.fn(), onCompact: vi.fn(),
   onOpenModelPicker: vi.fn(), onSetHarnessModel: vi.fn(), onOpenFiles: vi.fn(),
-  onFoundEarlier: vi.fn(), onFoundLatest: vi.fn(),
 } as unknown as Handlers;
 beforeEach(() => { for (const f of Object.values(h)) (f as ReturnType<typeof vi.fn>).mockClear(); });
 
@@ -55,7 +56,6 @@ function shell(ask: (cursor: FoundCursor) => string | null, every: FoundFollowDe
     for (const effect of next.effects) {
       if (effect.kind === 'found-page') f?.page(effect.answer);
       else if (effect.kind === 'found-silence') f?.silence();
-      else if (effect.kind === 'found-history-wanted') f?.historyNow();
     }
   };
   return {
@@ -116,7 +116,6 @@ function follow(opts: { link?: boolean; id?: string } = {}) {
 const drawn = (root: HTMLElement): string[] =>
   Array.from(root.querySelectorAll('[data-found-tail] [data-line]')).map((n) => n.textContent ?? '');
 
-// Compare assistant and tool rows with the session's data attributes.
 test('a found transcript page draws the same message and tool-call rows a session draws', () => {
   const records = [say('Reading the config first.'), bash('cat config.toml')];
   const found = document.createElement('div');
@@ -126,7 +125,7 @@ test('a found transcript page draws the same message and tool-call rows a sessio
     v: 1, channel: 'trace/m1', seq: i + 1, ts: i + 1, type: 'trace', content_type: 'application/json', body,
   }));
   const s: SessionState = {
-    mode: 'running', stateWord: 'running', frames, gap: null, stop: null, resume: null, chat: null,
+    mode: 'running', stateWord: 'running', frames, stop: null, resume: null, chat: null,
   };
   renderSession(session, 'm1', s, h);
   const shape = (root: HTMLElement, tail: string) => Array.from(root.querySelectorAll(`${tail} [data-line]`))
@@ -254,7 +253,6 @@ test('an unanswered ask keeps the screen asking', () => {
   expect(t.asks).toHaveLength(2);
 });
 
-// A retry must not add loading status beside an existing refusal.
 test('a refusal on screen is not joined by a loading line while the screen asks again', () => {
   const root = document.createElement('div');
   const t = follow();
@@ -264,7 +262,6 @@ test('a refusal on screen is not joined by a loading line while the screen asks 
   renderFoundConversation(root, t.f.state, h);
   expect(root.querySelector('[data-found-refusal="no_transcript_yet"]')).not.toBeNull();
   expect(root.querySelector('[data-found-pending]')).toBeNull();
-  // Keep loading status for the initial request with no content or refusal.
   const fresh = follow();
   const other = document.createElement('div');
   renderFoundConversation(other, fresh.f.state, h);
@@ -322,7 +319,7 @@ test('an oversized-only append is warned once and not re-read, then an ordinary 
 test('a refresh tick while a history ask is pending sends nothing', () => {
   const t = follow();
   t.answer(page(500, 900, [say('tail')]));
-  t.f.earlier();
+  t.f.approach({ viewport: 100, height: 300, drawnRows: 3, first: 0, last: 0 }, 'older', true);
   expect(t.asks.at(-1)!.cursor).toEqual({ before: 500 });
   const sent = t.asks.length;
   t.tick();
@@ -336,21 +333,31 @@ test('a history ask made while a refresh is pending waits for that answer', () =
   t.tick();
   const refresh = t.asks.at(-1)!;
   expect(refresh.cursor).toEqual({ after: 900 });
-  t.f.earlier();
+  t.f.approach({ viewport: 100, height: 300, drawnRows: 3, first: 0, last: 0 }, 'older', true);
   expect(t.asks.at(-1)).toBe(refresh);
   t.answer(page(900, 900, []), refresh.nonce);
   expect(t.asks.at(-1)!.cursor).toEqual({ before: 500 });
 });
 
-test('answers are applied by the cursor kind of their own ask', () => {
+const flush = async () => { for (let n = 0; n < 8; n++) await Promise.resolve(); };
+const messages = (prefix: string, count: number) => Array.from({ length: count }, (_, n) => say(`${prefix} ${n}`));
+const demand = (f: FoundFollow, direction: 'older' | 'newer') =>
+  f.approach({ viewport: 100, height: 300,
+    drawnRows: 3, first: direction === 'older' ? 0 : 2, last: direction === 'older' ? 0 : 2 }, direction, true);
+
+test('one demand crosses empty projected byte pages and reveals a short floor batch', async () => {
   const t = follow();
   t.answer(page(500, 900, [say('tail')]));
-  t.f.earlier();
-  const before = t.asks.at(-1)!;
-  // Classify by the request's history cursor, not an append-shaped response.
-  t.answer(page(200, 500, [say('older')]), before.nonce);
-  expect(t.f.state.pages.map((p) => p.from)).toEqual([200, 500]);
+  demand(t.f, 'older');
+  t.answer(page(200, 500, []));
+  await flush();
+  expect(t.asks.at(-1)?.cursor).toEqual({ before: 200 });
+  t.answer(page(0, 200, [say('older')]));
+  await flush();
+  expect(t.f.state.pages.map((p) => p.from)).toEqual([0, 500]);
+  expect(t.f.state.window).toHaveLength(2);
   expect(t.f.state.followEnd).toBe(900);
+  expect(t.f.state.historyLine).toBe('Start of available history.');
 });
 
 test('closing the found screen, the row disappearing, or a gone answer stops asking', () => {
@@ -358,7 +365,7 @@ test('closing the found screen, the row disappearing, or a gone answer stops ask
   closed.answer(page(0, 100, [say('a')]));
   closed.f.close();
   closed.tick();
-  closed.f.earlier();
+  closed.f.approach({ viewport: 100, height: 300, drawnRows: 3, first: 0, last: 0 }, 'older', true);
   expect(closed.asks).toHaveLength(1);
   expect(closed.cancelled).toBe(true);
 
@@ -368,7 +375,6 @@ test('closing the found screen, the row disappearing, or a gone answer stops ask
   left.tick();
   expect(left.asks).toHaveLength(1);
   expect(left.cancelled).toBe(true);
-  // Retain the drawn transcript when reporting that the process ended.
   const root = document.createElement('div');
   renderFoundConversation(root, left.f.state, h);
   expect(drawn(root)).toHaveLength(1);
@@ -392,120 +398,66 @@ test('a page with too_large shows how many messages were too long', () => {
   expect(root.querySelector('[data-found-too-large]')?.textContent).toBe(FOUND_TOO_LARGE(3));
 });
 
-test('scrolling to the top asks for the page before the first one', () => {
-  const root = document.createElement('div');
-  renderFoundConversation(root, state({ pages: [page(4096, 9000, [say('a')])] }), h);
-  const tail = root.querySelector('[data-found-tail]') as HTMLElement;
-  tail.scrollTop = 0;
-  tail.dispatchEvent(new Event('scroll'));
-  expect(h.onFoundEarlier).toHaveBeenCalledWith(ID);
+test('a short opening fills from its older byte boundary without a scroll event', () => {
   const t = follow();
-  t.answer(page(4096, 9000, [say('a')]));
-  t.f.earlier();
-  expect(t.asks.at(-1)!.cursor).toEqual({ before: 4096 });
+  t.answer(page(4096, 9000, [say('tail')]));
+  t.f.approach({ viewport: 100, height: 150, drawnRows: 3, first: 1, last: 2 }, null, false);
+  expect(t.asks).toHaveLength(1);
+  t.f.approach({ viewport: 100, height: 80, drawnRows: 0, first: -1, last: -1 }, null, false);
+  expect(t.asks.at(-1)?.cursor).toEqual({ before: 4096 });
 });
 
-test('past FOUND_MAX_PAGES the oldest page is dropped and scrolling up fetches it again', () => {
+test('the visible window restores dropped newest rows by after cursor and resumes follow', async () => {
   const t = follow();
-  t.answer(page(0, 10, [say('p0')]));
-  for (let i = 1; i <= FOUND_MAX_PAGES; i += 1) {
+  t.answer(page(1000, 1100, messages('early tail', 100)));
+  for (let i = 1; i < 3; i++) {
     t.tick();
-    t.answer(page(i * 10, i * 10 + 10, [say(`p${i}`)]));
+    t.answer(page(1000 + i * 100, 1100 + i * 100, messages(`new ${i}`, 100)));
   }
-  expect(t.f.state.pages).toHaveLength(FOUND_MAX_PAGES);
-  expect(t.f.state.pages[0]!.from).toBe(10);
-  expect(t.f.state.live).toBe(true);
-  t.f.earlier();
-  expect(t.asks.at(-1)!.cursor).toEqual({ before: 10 });
-});
-
-test('fetching history into a full cache keeps the older messages visible and pauses live follow', () => {
-  const root = document.createElement('div');
-  const t = follow();
-  const top = 1000;
-  t.answer(page(top, top + 10, [say('t0')]));
-  for (let i = 1; i < FOUND_MAX_PAGES; i += 1) {
-    t.tick();
-    t.answer(page(top + i * 10, top + i * 10 + 10, [say(`t${i}`)]));
-  }
-  expect(t.f.state.pages).toHaveLength(FOUND_MAX_PAGES);
-  t.f.earlier();
-  t.answer(page(900, top, [say('history')]));
-  renderFoundConversation(root, t.f.state, h);
-  expect(drawn(root)[0]).toContain('history');
-  expect(drawn(root).some((s) => s.includes(`t${FOUND_MAX_PAGES - 1}`))).toBe(false);
+  expect(t.f.state.window).toHaveLength(300);
+  demand(t.f, 'older');
+  t.answer(page(900, 1000, messages('older', 100)));
+  await flush();
+  expect(t.f.state.window).toHaveLength(300);
   expect(t.f.state.live).toBe(false);
   const sent = t.asks.length;
   t.tick();
   expect(t.asks).toHaveLength(sent);
+  demand(t.f, 'newer');
+  expect(t.asks.at(-1)?.cursor).toEqual({ after: 1200 });
+  t.answer(page(1200, 1300, messages('new 2', 100)));
+  await flush();
+  demand(t.f, 'newer');
+  t.answer(page(1300, 1320, [say('arrived while parked')]));
+  await flush();
+  expect(t.asks.at(-1)?.cursor).toEqual({ after: 1320 });
+  t.answer(page(1320, 1320, []));
+  await flush();
+  expect(t.f.state.live).toBe(true);
+  expect(t.f.state.followEnd).toBe(1320);
+  expect(t.f.state.window).toHaveLength(300);
+  expect(t.f.state.window?.at(-1)?.item).toMatchObject({ text: 'arrived while parked' });
 });
 
-test('scrolling back to the bottom after history resets to the tail and resumes live follow', () => {
-  const root = document.createElement('div');
+test('a direction reversal drains a stale earlier result without revealing it', async () => {
   const t = follow();
-  t.answer(page(1000, 1010, [say('t0')]));
-  for (let i = 1; i < FOUND_MAX_PAGES; i += 1) {
+  t.answer(page(1000, 1100, messages('early tail', 100)));
+  for (let i = 1; i < 3; i++) {
     t.tick();
-    t.answer(page(1000 + i * 10, 1010 + i * 10, [say(`t${i}`)]));
+    t.answer(page(1000 + i * 100, 1100 + i * 100, messages(`new ${i}`, 100)));
   }
-  t.f.earlier();
-  t.answer(page(900, 1000, [say('history')]));
+  demand(t.f, 'older');
+  t.answer(page(900, 1000, messages('older', 100)));
+  await flush();
   expect(t.f.state.live).toBe(false);
-  // The view reports reaching the bottom. The follow owns the tail reset.
-  renderFoundConversation(root, t.f.state, h);
-  const tail = root.querySelector('[data-found-tail]') as HTMLElement;
-  Object.defineProperty(tail, 'scrollHeight', { configurable: true, value: 1000 });
-  Object.defineProperty(tail, 'clientHeight', { configurable: true, value: 400 });
-  tail.scrollTop = 600;
-  tail.dispatchEvent(new Event('scroll'));
-  expect(h.onFoundLatest).toHaveBeenCalledWith(ID);
-  t.f.latest();
-  expect(t.f.state.pages).toEqual([]);
-  expect(t.asks.at(-1)!.cursor).toBeUndefined();
-  t.answer(page(1500, 2000, [say('newest')], { too_large: 2 }));
-  expect(t.f.state.live).toBe(true);
-  expect(t.f.state.followEnd).toBe(2000);
-  expect(t.f.state.tooLarge).toBe(2);
-  t.tick();
-  expect(t.asks.at(-1)!.cursor).toEqual({ after: 2000 });
-});
-
-test('a reset whose tail ends past an oversized-only span still resumes live follow', () => {
-  const root = document.createElement('div');
-  const t = follow();
-  t.answer(page(1000, 1010, [say('t0')]));
-  for (let i = 1; i < FOUND_MAX_PAGES; i += 1) {
-    t.tick();
-    t.answer(page(1000 + i * 10, 1010 + i * 10, [say(`t${i}`)]));
-  }
-  t.f.earlier();
-  t.answer(page(900, 1000, [say('history')]));
-  t.f.latest();
-  t.answer(page(5000, 5000, [], { too_large: 1 }));
-  expect(t.f.state.live).toBe(true);
-  renderFoundConversation(root, t.f.state, h);
-  expect(root.querySelector('[data-found-too-large]')?.textContent).toBe(FOUND_TOO_LARGE(1));
-  t.tick();
-  expect(t.asks.at(-1)!.cursor).toEqual({ after: 5000 });
-});
-
-test('an answer to an ask made before a reset is dropped', () => {
-  const t = follow();
-  t.answer(page(1000, 1010, [say('t0')]));
-  for (let i = 1; i < FOUND_MAX_PAGES; i += 1) {
-    t.tick();
-    t.answer(page(1000 + i * 10, 1010 + i * 10, [say(`t${i}`)]));
-  }
-  t.f.earlier();
-  t.answer(page(900, 1000, [say('history')]));
-  t.f.earlier();
+  const before = t.f.state.window;
+  demand(t.f, 'older');
   const stale = t.asks.at(-1)!;
-  expect(stale.cursor).toEqual({ before: 900 });
-  t.f.latest();
-  t.answer(page(800, 900, [say('stale history')]), stale.nonce);
-  expect(t.f.state.pages).toEqual([]);
-  t.answer(page(1500, 2000, [say('fresh')]));
-  expect(t.f.state.pages.map((p) => p.from)).toEqual([1500]);
+  demand(t.f, 'newer');
+  t.answer(page(800, 900, messages('stale', 100)), stale.nonce);
+  await flush();
+  expect(t.f.state.window).toEqual(before);
+  expect(t.asks.at(-1)?.cursor).toEqual({ after: 1200 });
 });
 
 test('an open whose answer was lost, or that had nothing yet, asks for the end again', () => {
@@ -538,14 +490,37 @@ test('a later page patches the screen without rebuilding it', () => {
   t.answer(page(0, 100, [say('first')]));
   renderFoundConversation(root, t.f.state, h);
   const shell = root.firstElementChild;
-  const firstPage = root.querySelector('[data-found-page="0-100"]');
+  const firstPage = root.querySelector('[data-history-row="found:0-100:0:0"]');
   t.tick();
   t.answer(page(100, 200, [say('second')]));
   renderFoundConversation(root, t.f.state, h);
   expect(root.firstElementChild).toBe(shell);
   expect(firstPage).not.toBeNull();
-  expect(root.querySelector('[data-found-page="0-100"]')).toBe(firstPage);
+  expect(root.querySelector('[data-history-row="found:0-100:0:0"]')).toBe(firstPage);
   expect(drawn(root)).toHaveLength(2);
+});
+
+// Records in a found transcript often carry no timestamp. An opened ▸ is
+// kept by the row's place in the page, so two unstamped rows must not
+// share one key and open together when the screen is drawn again.
+test('an opened ▸ on one unstamped found row stays the only open one after a rebuild', () => {
+  const records = [{ type: 'mystery-first', note: 'a' }, { type: 'mystery-second', note: 'b' }];
+  const pages = [page(0, 100, records)];
+  const disclosures = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll<HTMLDetailsElement>('[data-found-tail] details.unfold'));
+  const first = document.createElement('div');
+  renderFoundConversation(first, state({ pages }), h);
+  const before = disclosures(first);
+  expect(before).toHaveLength(2);
+  expect(before.map((d) => d.open)).toEqual([false, false]);
+  before[0]!.open = true;
+  before[0]!.dispatchEvent(new Event('toggle'));
+
+  const again = document.createElement('div');
+  renderFoundConversation(again, state({ pages }), h);
+  const after = disclosures(again);
+  expect(after[0]).not.toBe(before[0]);
+  expect(after.map((d) => d.open)).toEqual([true, false]);
 });
 
 // Draw prompts typed into a found session as unmarked prompts.
@@ -640,8 +615,6 @@ test('a gone answer while the row is still listed keeps what was drawn and asks 
   expect(t.asks).toHaveLength(sent);
   expect(t.f.state.refused).toBe('gone');
   expect(t.f.state.pages).toHaveLength(1);
-  // A later activity scan removing the row must also preserve pages
-  // and keep requests stopped.
   t.f.rowGone();
   renderFoundConversation(root, t.f.state, h);
   expect(drawn(root)).toHaveLength(1);
@@ -679,4 +652,87 @@ test('no row on the found screen can open the Spawned list', () => {
   expect(links.every((l) => l.disabled)).toBe(true);
   links[0]!.click();
   expect(onOpenSpawnedPane).not.toHaveBeenCalled();
+});
+
+test('a replaced found pane discards a held reply and can request the same cursor', async () => {
+  const t = follow();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const bind = () => {
+    const tail = document.createElement('div');
+    Object.defineProperties(tail, {
+      clientHeight: { value: 100 }, scrollHeight: { value: 300 },
+    });
+    host.replaceChildren(tail);
+    t.f.bind(tail, () => tail.scrollTop >= 0);
+    return tail;
+  };
+  try {
+    t.answer(page(500, 900, [say('tail')]));
+    const tail = bind();
+    demand(t.f, 'older');
+    tail.scrollTop = -10;
+    tail.dispatchEvent(new Event('scroll'));
+    const sent = t.asks.length;
+    t.answer(page(0, 500, [say('held reply')]));
+    await flush();
+    expect(t.f.state.historyLine).toBe('Loading earlier messages.');
+    expect(t.f.state.pages.map((p) => p.from)).toEqual([500]);
+    expect(t.asks).toHaveLength(sent);
+    bind();
+    expect(t.f.state.historyLine).toBeNull();
+    tail.scrollTop = 0;
+    tail.dispatchEvent(new Event('scroll'));
+    await flush();
+    expect(t.f.state.pages.map((p) => p.from)).toEqual([500]);
+    demand(t.f, 'older');
+    expect(t.asks).toHaveLength(sent + 1);
+    expect(t.asks.at(-1)?.cursor).toEqual({ before: 500 });
+  } finally {
+    t.f.close();
+    host.remove();
+  }
+});
+
+test('a late found reply cannot evict readable rows or reask on paint', async () => {
+  const t = follow();
+  const tail = document.createElement('div');
+  document.body.append(tail);
+  try {
+    t.answer(page(500, 900, messages('opening', 300)));
+    for (const { key } of t.f.state.window!) {
+      const row = document.createElement('div');
+      row.setAttribute('data-history-row', key);
+      tail.append(row);
+    }
+    Object.defineProperties(tail, {
+      clientHeight: { value: 100 }, scrollHeight: { value: 12_000 },
+    });
+    positionHistoryRows(tail);
+    t.f.bind(tail);
+    demand(t.f, 'older');
+    expect(t.asks.at(-1)?.cursor).toEqual({ before: 500 });
+    tail.scrollTop = 11_900;
+    const sent = t.asks.length;
+    t.answer(page(0, 500, messages('earlier', 100)));
+    await flush();
+    expect(t.f.state.pages.map((p) => p.from)).toEqual([500]);
+    expect(t.f.state.historyLine).toBeNull();
+
+    t.f.bind(tail);
+    tail.scrollTop = 0;
+    t.f.bind(tail);
+    await flush();
+    expect(t.asks).toHaveLength(sent);
+    tail.scrollTop = 1;
+    tail.dispatchEvent(new Event('scroll'));
+    tail.scrollTop = 0;
+    tail.dispatchEvent(new Event('scroll'));
+    await flush();
+    expect(t.asks).toHaveLength(sent + 1);
+    expect(t.asks.at(-1)?.cursor).toEqual({ before: 500 });
+  } finally {
+    t.f.close();
+    tail.remove();
+  }
 });

@@ -133,7 +133,6 @@ pub fn peer_for_address(paths: &Paths, ip: &str) -> anyhow::Result<Option<String
         let mut fields = line.split_whitespace();
         let Some(key) = fields.next() else { continue };
         for allowed in fields {
-            // Both CIDR and bare-address output can identify the requested address.
             let bare = allowed.split('/').next().unwrap_or(allowed);
             if bare == ip {
                 return Ok(Some(key.to_string()));

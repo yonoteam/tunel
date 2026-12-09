@@ -139,8 +139,6 @@ impl Uploads {
     fn take_part(&self, device_id: &str, part: &WriteFile) -> Step {
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         let upload = if part.part == 0 {
-            // A first part starts an upload, and replaces whatever this
-            // device left unfinished.
             held.remove(device_id);
             Upload {
                 upload_id: part.upload_id.clone(),

@@ -4,19 +4,21 @@
 //!
 //! **Nothing here runs on the link reader.** The reader serves the heartbeat
 //! and the Stop, and every row's answer can wait on something outside this
-//! process: Ollama on a socket, or a Codex process that this daemon starts.
+//! process: Ollama on a socket, or a Claude or Codex process that this daemon
+//! starts.
 //! The reader only chooses where the request is answered:
 //!
-//! * Claude Code and Ollama rows are answered on a worker slot, as a `read`
-//!   is. With no slot free the request gets no answer and the phone's own
-//!   deadline expires, because no answer shape means "busy", and answering
-//!   "unreachable" would make a false claim about the harness.
-//! * The Codex row is answered by at most one dedicated thread, never a worker
-//!   slot, for the same reason as the weekly-limits check
-//!   (`commands::ask_usage`): it starts a harness and can wait out the whole
-//!   deadline, and a slot held that long is unavailable to a Stop. A request
-//!   that arrives while that thread runs is added to its waiters and answered
-//!   from the same reading, under its own nonce.
+//! * The Ollama row is answered on a worker slot, as a `read` is. With no slot
+//!   free the request gets no answer and the phone's own deadline expires,
+//!   because no answer shape means "busy", and answering "unreachable" would
+//!   make a false claim about the source.
+//! * The Claude Code and Codex rows are each answered by at most one dedicated
+//!   thread per row, never a worker slot, for the same reason as the
+//!   weekly-limits check (`commands::ask_usage`): each starts a harness and
+//!   can wait out the whole deadline, and a slot held that long is unavailable
+//!   to a Stop. A request that arrives while its row's thread runs is added to
+//!   that row's waiters and answered from the same reading, under its own
+//!   nonce.
 
 use std::sync::Arc;
 
@@ -55,8 +57,8 @@ pub(crate) fn ask(cp: &Arc<Cp>, device_id: String, row: Option<LaunchRow>, nonce
         send(cp, device_id, unreachable(nonce));
         return;
     };
-    if row.harness == Harness::Codex && row.provider.is_none() {
-        ask_codex(cp, device_id, nonce);
+    if starts_a_harness(row) {
+        ask_coalesced(cp, row, device_id, nonce);
         return;
     }
     let Some(slot) = cp.take_worker_slot() else {
@@ -78,53 +80,54 @@ pub(crate) fn ask(cp: &Arc<Cp>, device_id: String, row: Option<LaunchRow>, nonce
     });
 }
 
-const CODEX: LaunchRow = LaunchRow {
-    harness: Harness::Codex,
-    provider: None,
-};
+/// Whether answering `row` starts a harness: a row on the harness's own
+/// backend. Ollama is asked over HTTP instead.
+fn starts_a_harness(row: LaunchRow) -> bool {
+    row.provider.is_none()
+}
 
-/// Adds a device to the waiters for Codex's offer, and starts the answering
-/// thread if none is running.
-fn ask_codex(cp: &Arc<Cp>, device_id: String, nonce: String) {
+/// Adds a device to the waiters for `row`'s offer, and starts that row's
+/// answering thread if none is running.
+fn ask_coalesced(cp: &Arc<Cp>, row: LaunchRow, device_id: String, nonce: String) {
     let start = {
-        let mut waiters = cp.usage.launch_models_waiters();
+        let mut all = cp.usage.launch_models_waiters();
+        let waiters = all.entry(row.key()).or_default();
         waiters.asks.push((device_id, nonce));
         !std::mem::replace(&mut waiters.running, true)
     };
     if start {
         let me = cp.clone();
-        std::thread::spawn(move || answer_codex(&me));
+        std::thread::spawn(move || answer_coalesced(&me, row));
     }
 }
 
-/// Answers every waiter for Codex's offer, until the waiter list is empty.
+/// Answers every waiter for `row`'s offer, until its waiter list is empty.
 ///
 /// Each pass reads the offer first and only then takes the waiters, so every
-/// request that arrived while Codex was being queried is answered from that
-/// one reading, each under its own nonce. The thread ends after a pass when no
-/// request arrived while it was sending, so it never reads the offer with no
-/// waiter.
-fn answer_codex(cp: &Cp) {
+/// request that arrived while the harness was being asked is answered from
+/// that one reading, each under its own nonce. The thread ends after a pass
+/// when no request arrived while it was sending, so it never reads the offer
+/// with no waiter.
+fn answer_coalesced(cp: &Cp, row: LaunchRow) {
     // Without this guard, a panic below would leave `running` set, and every
     // later request would be added to the waiters of a thread that no longer
     // exists. The requests already waiting stay listed, so the thread that
     // the next request starts answers them.
-    struct Release<'a>(&'a Cp);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                self.0.usage.launch_models_waiters().running = false;
-            }
-        }
-    }
-    let _release = Release(cp);
+    let _release = super::usage_state::OnPanic(|| {
+        let mut all = cp.usage.launch_models_waiters();
+        all.entry(row.key()).or_default().running = false;
+    });
     loop {
         // The empty nonce is replaced with each requester's own below.
-        let read = cp
-            .usage
-            .launch_models()
-            .answer(CODEX, "", || cp.usage_now());
-        let asks = std::mem::take(&mut cp.usage.launch_models_waiters().asks);
+        let read = cp.usage.launch_models().answer(row, "", || cp.usage_now());
+        let asks = std::mem::take(
+            &mut cp
+                .usage
+                .launch_models_waiters()
+                .entry(row.key())
+                .or_default()
+                .asks,
+        );
         for (device_id, nonce) in asks {
             send(
                 cp,
@@ -135,7 +138,8 @@ fn answer_codex(cp: &Cp) {
                 },
             );
         }
-        let mut waiters = cp.usage.launch_models_waiters();
+        let mut all = cp.usage.launch_models_waiters();
+        let waiters = all.entry(row.key()).or_default();
         if waiters.asks.is_empty() {
             waiters.running = false;
             return;

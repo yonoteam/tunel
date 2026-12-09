@@ -1,7 +1,5 @@
 // @vitest-environment jsdom
 // Deploy approval depends on a PIN-wrapped key created by this control.
-// Check mismatched PINs, progress and errors, and DOM reuse that preserves
-// a partially typed PIN and focus during redraws.
 import { test, expect, vi, beforeEach } from 'vitest';
 import { renderSettings } from '../../src/views/settings.js';
 import { renderDeployEnrollControl, type DeployEnrollView } from '../../src/views/deploy-enroll.js';
@@ -12,7 +10,7 @@ const NOW = 1_700_000_000_000;
 
 const h = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(),
+  onSetNotify: vi.fn(),
   onOpenBrowser: vi.fn(), onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(), onDeployApprove: vi.fn(), onDeployEnroll: vi.fn(),
@@ -53,17 +51,23 @@ test('the button reads Set up deploy key without a key and Replace key with one'
   expect(root.querySelector('[data-deploy-enroll-toggle]')!.textContent).toBe('Replace key');
 });
 
-// The replacement warning is excluded from the approved wording.
-test('the PIN form says K1 in the approved words', () => {
+// The replacement warning is excluded from the approved wording. What a
+// forgotten PIN costs is behind the Deploy key ? in Settings, so the form
+// opens on the PIN box with no explanation and no second ?.
+// Mutation: put the intro paragraph back; the form's first child is no
+// longer the PIN field.
+test('the PIN form opens on the PIN box, its length in the box', () => {
   const root = document.createElement('div');
   renderWith(root, { hasKey: true });
   open(root);
   expect(root.querySelector('[data-deploy-enroll-warn]')).toBeNull();
   const form = root.querySelector('[data-deploy-enroll-form]') as HTMLElement;
   expect(form.hidden).toBe(false);
-  expect(form.querySelector('.deployenroll-intro')!.textContent)
-    .toBe('Choose a PIN of at least 4 digits. Forgetting the PIN requires setting up a new key.');
-  expect((root.querySelector('[data-deploy-enroll-pin]') as HTMLInputElement).placeholder).toBe('Choose a PIN');
+  const pin1 = root.querySelector('[data-deploy-enroll-pin]') as HTMLInputElement;
+  expect(form.firstElementChild!.contains(pin1)).toBe(true);
+  expect(form.querySelector('[data-help]')).toBeNull();
+  expect(pin1.placeholder).toContain('4');
+  expect(pin1.getAttribute('aria-label')).toMatch(/^PIN, /);
   expect((root.querySelector('[data-deploy-enroll-pin2]') as HTMLInputElement).placeholder).toBe('Enter it again');
   expect(root.querySelector('[data-deploy-enroll-submit]')!.textContent).toBe('Create key');
   expect(root.querySelector('[data-deploy-enroll-mismatch]')!.textContent).toBe('The two PINs differ.');
@@ -122,7 +126,6 @@ test('a PIN and its mismatched confirmation are refused before anything is gener
   expect((root.querySelector('[data-deploy-enroll-mismatch]') as HTMLElement).hidden).toBe(false);
 });
 
-// Clear the submitted PIN immediately rather than retaining it in the DOM.
 // Mutation: omit the post-submit clear. Swapping the two matching values
 // cannot test this property because those values are equal.
 // Retaining the PIN fails the empty-value assertions for both fields.
@@ -132,6 +135,11 @@ test('matching PINs call onDeployEnroll with the typed PIN and clear the fields'
   open(root);
   const pin1 = root.querySelector('[data-deploy-enroll-pin]') as HTMLInputElement;
   const pin2 = root.querySelector('[data-deploy-enroll-pin2]') as HTMLInputElement;
+  // A PIN is never shown, and the numeric keypad still opens.
+  for (const input of [pin1, pin2]) {
+    expect(input.type).toBe('password');
+    expect(input.getAttribute('inputmode')).toBe('numeric');
+  }
   pin1.value = '9042'; pin1.dispatchEvent(new Event('input'));
   pin2.value = '9042'; pin2.dispatchEvent(new Event('input'));
   (root.querySelector('[data-deploy-enroll-submit]') as HTMLButtonElement).click();
@@ -225,7 +233,7 @@ test('K5 offers to send the stored key again', () => {
   renderWith(root, { hasKey: true, stage: 'unsent' });
   const unsent = root.querySelector('[data-deploy-enroll-unsent]') as HTMLElement;
   expect(unsent.hidden).toBe(false);
-  expect(unsent.querySelector('p')!.textContent).toBe('The key is not on the server yet.');
+  expect(unsent.querySelector('p')!.textContent).toBe('The key is not on the computer yet.');
   expect((root.querySelector('[data-deploy-enroll-form]') as HTMLElement).hidden).toBe(true);
   const resend = root.querySelector('[data-deploy-enroll-resend]') as HTMLButtonElement;
   expect(resend.textContent).toBe('Send again');
@@ -269,7 +277,6 @@ test('K7 says how to finish at the computer, with the command in a code box', ()
   expect(hint.hidden).toBe(true);
 });
 
-// The handed-off PIN must be absent from both fields and other DOM text.
 // Mutation: omit `resetFields()` from `setFormOpen`.
 // The fields retain the submitted PIN, failing the input-value assertions.
 test('a submitted PIN is nowhere in the DOM afterwards', () => {
@@ -287,7 +294,6 @@ test('a submitted PIN is nowhere in the DOM afterwards', () => {
   expect(root.innerHTML).not.toContain('738291');
 });
 
-// Cancel must prevent a partially entered PIN from reappearing on reopen.
 // Mutation: omit `resetFields()` from `setFormOpen`, which Cancel calls.
 // The reopened field retains the partial PIN, failing the empty-value assertion.
 test('Cancel closes the panel and clears the fields', () => {
@@ -333,13 +339,11 @@ test('a redraw with nothing about the ceremony changed leaves a half-typed PIN a
   expect(after).toBe(pin1);
   expect(after.value).toBe('77');
   expect(document.activeElement).toBe(after);   // Losing focus dismisses the iOS keyboard.
-  // Preserve the open panel through the redraw too.
   expect((root.querySelector('[data-deploy-enroll-panel]') as HTMLElement).hidden).toBe(false);
 
   root.remove();
 });
 
-// Settings places enrolment under its key-status line beside the build id.
 test('the control sits on the settings screen, under a status line that is not it', () => {
   // Keep key state in the status line and the button's action in its label
   // so the button's purpose remains clear.

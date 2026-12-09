@@ -93,8 +93,6 @@ fn tar_archive(entries: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// An archive with `extra` appended after its end-of-archive marker, for
-/// testing `BundleError::TrailingData`.
 fn tar_archive_with_trailing(entries: &[Vec<u8>], extra: &[u8]) -> Vec<u8> {
     let mut out = tar_archive(entries);
     out.extend_from_slice(extra);
@@ -236,8 +234,6 @@ fn valid_bundle_sha256_matches_independent_hash() {
 // digest correct. That mutation is caught by
 // `trailing_data_after_end_of_archive_is_refused`.
 
-/// Property: a bundle cannot carry either root component.
-///
 /// `tunel-updated` installs software as root, and `tunel-wg-helper`
 /// reconfigures the network as root. A bundle that could carry either would
 /// let a bad build replace the component that is meant to refuse it, and an
@@ -421,8 +417,6 @@ fn empty_bundle_is_refused() {
 // nothing. Both assertions fail.
 // Reverted after confirming the failure.
 
-// Truncation.
-//
 // A stream cut partway through a tar archive does not always produce a read
 // error. The `tar-rs` entry iterator stops without error both at an
 // end-of-archive marker and at the end of the stream. A complete bundle ends
@@ -493,8 +487,7 @@ fn truncated_after_one_zero_block_is_refused() {
 
 #[test]
 fn well_formed_bundle_still_validates_after_the_truncation_fix() {
-    // A complete, properly terminated bundle still validates. This is a test
-    // of its own, not left to the tests that call `valid_bundle_bytes()`, so
+    // This is a test of its own, not left to the tests that call `valid_bundle_bytes()`, so
     // an over-strict threshold (the mutation below) fails a test named for
     // it.
     let manifest = validate_bundle(Cursor::new(valid_bundle_bytes())).expect("valid bundle parses");

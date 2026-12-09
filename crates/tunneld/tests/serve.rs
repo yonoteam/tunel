@@ -382,6 +382,7 @@ async fn overlapping_tail_and_range_on_one_channel_each_return_to_their_asker() 
             from_seq: 1,
             to_seq: 4,
             from_part: 0,
+            rid: None,
         })
         .await
         .unwrap();
@@ -402,8 +403,13 @@ async fn overlapping_tail_and_range_on_one_channel_each_return_to_their_asker() 
     cp.send(&tail_answer(&device, "trace/m1", tail_ask)).await;
 
     match recv_frame(&mut newer).await {
-        ServerMsg::History { channel, frames } => {
+        ServerMsg::History {
+            channel,
+            frames,
+            rid,
+        } => {
             assert_eq!(channel, "trace/m1");
+            assert_eq!(rid, None, "a request without a rid was answered with one");
             assert_eq!(
                 frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
                 [1, 2, 3, 4]
@@ -481,7 +487,6 @@ async fn a_tail_from_the_newer_connection_still_reaches_it() {
 #[tokio::test]
 async fn a_read_answer_returns_to_the_connection_that_sent_its_nonce() {
     // Safari and the Home Screen app can connect as the same device concurrently.
-    // Their read answers must remain scoped to the requesting connection.
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let served = tunneld::serve(cfg.clone()).await.unwrap();
@@ -760,6 +765,126 @@ async fn a_launch_models_answer_returns_to_the_connection_that_asked() {
     hears_nothing(
         &mut newer,
         "the newer connection received the older one's launch models",
+    )
+    .await;
+    assert_eq!(pending(&served, OLDER).await, 0);
+    served.handle.abort();
+}
+
+/// A preview is signed, and its answer is not a frame the control plane
+/// built: `tunneld` builds the `preview_ready` from a `PreviewMinted`. The
+/// capability it carries reaches only the connection whose signed payload
+/// carried the nonce, and the route is released once delivered.
+#[tokio::test]
+async fn a_signed_preview_answer_returns_to_the_connection_that_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let mut cp = FakeCp::dial(&cfg).await;
+    let (keys, mut older) = pair_on(&cfg, &served, "phone").await;
+    until_serving(&mut older).await;
+    let mut newer = resume_on(&cfg, &served, &keys).await;
+    until_serving(&mut newer).await;
+
+    older
+        .send(&ClientMsg::SendFrame {
+            frame: Frame {
+                model_id: Some("m1".into()),
+                ..control(
+                    "preview",
+                    proto::identity::signed_body(
+                        &keys,
+                        &serde_json::json!({
+                            "action": "preview", "model_id": "m1", "path": "docs/report.pdf",
+                            "nonce": "p1", "issued_at": proto::frame::now_ms()
+                        }),
+                    ),
+                )
+            },
+        })
+        .await
+        .unwrap();
+    match cp.next().await {
+        TunToCp::Inbound { frame, .. } => assert_eq!(frame.kind, "preview"),
+        other => panic!("the preview did not reach the control plane: {other:?}"),
+    }
+    cp.send(&CpToTun::PreviewMinted {
+        device_id: keys.device_id(),
+        model_id: "m1".into(),
+        token: "ab".repeat(32),
+        kind: proto::payload::PREVIEW_KIND_PDF.into(),
+        nonce: Some("p1".into()),
+        native: None,
+    })
+    .await;
+
+    match recv_frame(&mut older).await {
+        ServerMsg::Frame { frame } => {
+            assert_eq!(frame.kind, proto::payload::PREVIEW_READY);
+            let body = frame.body.unwrap();
+            assert_eq!(body["nonce"], "p1");
+            assert_eq!(body["token"], "ab".repeat(32));
+        }
+        other => panic!("the asker received {other:?} in place of its preview"),
+    }
+    hears_nothing(
+        &mut newer,
+        "the newer connection received the older one's preview",
+    )
+    .await;
+    assert_eq!(pending(&served, OLDER).await, 0);
+    served.handle.abort();
+}
+
+/// A found conversation's page is an unsigned read whose request carries no
+/// envelope model id, because a found id contains `/`. Its answer reaches
+/// only the connection that asked, and the route is released once delivered.
+#[tokio::test]
+async fn a_found_transcript_answer_returns_to_the_connection_that_asked() {
+    const FOUND: &str = "found/someone/4242-987654321";
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let mut cp = FakeCp::dial(&cfg).await;
+    let (keys, mut older) = pair_on(&cfg, &served, "phone").await;
+    until_serving(&mut older).await;
+    let mut newer = resume_on(&cfg, &served, &keys).await;
+    until_serving(&mut newer).await;
+
+    older
+        .send(&ClientMsg::SendFrame {
+            frame: control(
+                proto::payload::FOUND_TRANSCRIPT,
+                serde_json::json!({ "model_id": FOUND, "nonce": "f1" }),
+            ),
+        })
+        .await
+        .unwrap();
+    match cp.next().await {
+        TunToCp::Inbound { frame, .. } => {
+            assert_eq!(frame.kind, proto::payload::FOUND_TRANSCRIPT)
+        }
+        other => panic!("the found ask did not reach the control plane: {other:?}"),
+    }
+    let answer = control(
+        proto::payload::FOUND_TRANSCRIPT,
+        serde_json::json!({
+            "model_id": FOUND, "nonce": "f1", "records": [], "from": 0, "end": 0, "size": 0
+        }),
+    );
+    cp.send(&CpToTun::Direct {
+        device_id: keys.device_id(),
+        frame: answer.clone(),
+    })
+    .await;
+
+    match recv_frame(&mut older).await {
+        ServerMsg::Frame { frame } => assert_eq!(frame, answer),
+        other => panic!("the asker received {other:?} in place of its page"),
+    }
+    hears_nothing(
+        &mut newer,
+        "the newer connection received the older one's found page",
     )
     .await;
     assert_eq!(pending(&served, OLDER).await, 0);
@@ -1782,6 +1907,8 @@ async fn dictation_https_finish_cancel_terminal_disconnect_and_shutdown() {
     assert!(!store.connected());
 }
 
+#[path = "common/nodelay.rs"]
+mod nodelay;
 #[path = "common/tls.rs"]
 mod tls;
 use tls::provision_tls;
@@ -1912,9 +2039,9 @@ async fn a_configured_preview_socket_is_bound_by_the_daemon_and_fills_its_store(
     served.handle.abort();
 }
 
-/// Forward tail subscriptions to the store and send its gap marker followed by `Frame`
-/// messages. Sending `History` instead would make the app advance its older-gap cursor to
-/// the newest tail sequence and conceal records never loaded.
+/// Forward tail subscriptions to the store and send its `replay_gap` followed by `Frame`
+/// messages. Sending `History` instead would make the app treat the newest tail sequence as
+/// the end of an older-history reply and conceal records never loaded.
 #[tokio::test]
 async fn a_tail_reaches_the_phone_as_a_marker_then_frames() {
     let dir = tempfile::tempdir().unwrap();
@@ -1997,7 +2124,7 @@ async fn a_tail_reaches_the_phone_as_a_marker_then_frames() {
                 assert_eq!(frame.body.unwrap()["n"], n);
             }
             ServerMsg::History { .. } => panic!(
-                "the tail arrived as history; the app would close the gap marker over records it \
+                "the tail arrived as history; the app would take the tail for an older-history reply over records it \
                  has never seen"
             ),
             other => panic!("unexpected {other:?}"),
@@ -2082,7 +2209,7 @@ async fn a_relayed_tail_ends_with_tail_complete_even_when_empty() {
 }
 
 /// Exceed the direct channel’s 64-message capacity. Using `try_send` as for a single
-/// `History` reply would discard tail frames without gap markers.
+/// `History` reply would discard tail frames without a `replay_gap`.
 #[tokio::test]
 async fn a_tail_longer_than_the_direct_queue_arrives_whole() {
     let dir = tempfile::tempdir().unwrap();
@@ -2545,8 +2672,6 @@ async fn ca_endpoint_serves_cert_matching_pairing_fingerprint() {
 
     let body = http_get_body(served.http_addr, "/ca.crt").await;
     assert_eq!(body, ca_pem);
-    // The fingerprint utility must produce the same value from the downloaded certificate
-    // bytes.
     assert_eq!(sha256_fingerprint(&body), sha256_fingerprint(ca_pem));
     served.handle.abort();
 }
@@ -3290,4 +3415,159 @@ async fn a_missing_viewer_file_is_not_found_not_a_listing() {
     let r = s.get("/pdf-viewer.js").await;
     assert_eq!(r.status(), 404);
     assert!(!r.has_header("access-control-allow-origin"));
+}
+
+/// Once written, unanswered store reads must survive more than one control-plane
+/// restart without replaying ordinary commands or delivering duplicate answers.
+#[tokio::test]
+async fn a_tail_request_lost_with_its_control_plane_is_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let served = tunneld::serve(cfg.clone()).await.unwrap();
+    let mut cp = FakeCp::dial(&cfg).await;
+    let (keys, mut phone) = pair_on(&cfg, &served, "phone").await;
+    until_serving(&mut phone).await;
+    phone
+        .send(&ClientMsg::SendFrame {
+            frame: read_frame("ordinary-read"),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(cp.next().await, TunToCp::Inbound { .. }));
+    subscribe_tail(&mut phone, "trace/m1").await;
+    let original = cp.next().await;
+    let ask = match &original {
+        TunToCp::TailRequest { ask, .. } => *ask,
+        other => panic!("expected tail, got {other:?}"),
+    };
+    for _ in 0..2 {
+        drop(cp);
+        cp = FakeCp::dial(&cfg).await;
+        let resent = cp.next().await;
+        assert_eq!(
+            serde_json::to_value(&resent).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+    }
+    let answer = tail_answer(&keys.device_id(), "trace/m1", ask);
+    cp.send(&answer).await;
+    cp.send(&answer).await;
+    assert_eq!(
+        expect_tail(&mut phone, "trace/m1", "restarted tail").await,
+        [8, 9]
+    );
+    hears_nothing(&mut phone, "a duplicate tail answer must be dropped").await;
+    phone
+        .send(&ClientMsg::RangeRequest {
+            channel: "trace/m1".into(),
+            from_seq: 1,
+            to_seq: 4,
+            from_part: 0,
+            rid: Some(41),
+        })
+        .await
+        .unwrap();
+    let original = cp.next().await;
+    let ask = match &original {
+        TunToCp::RangeRequest { ask, .. } => *ask,
+        other => panic!("expected range, got {other:?}"),
+    };
+    for _ in 0..2 {
+        drop(cp);
+        cp = FakeCp::dial(&cfg).await;
+        let resent = cp.next().await;
+        assert_eq!(
+            serde_json::to_value(&resent).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+    }
+    let answer = CpToTun::History {
+        device_id: keys.device_id(),
+        channel: "trace/m1".into(),
+        frames: (1..=4).map(trace).collect(),
+        ask,
+    };
+    cp.send(&answer).await;
+    cp.send(&answer).await;
+    match recv_frame(&mut phone).await {
+        ServerMsg::History {
+            channel,
+            frames,
+            rid,
+        } => {
+            assert_eq!(channel, "trace/m1");
+            assert_eq!(rid, Some(41), "the replayed range's answer lost its rid");
+            assert_eq!(
+                frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+                [1, 2, 3, 4]
+            );
+        }
+        other => panic!("range answer missing: {other:?}"),
+    }
+    hears_nothing(&mut phone, "a duplicate range answer must be dropped").await;
+    drop(cp);
+    let mut cp = FakeCp::dial(&cfg).await;
+    // A new forwarded request is a barrier: completed reads and the earlier
+    // Inbound must not precede it on the new link.
+    phone
+        .send(&ClientMsg::SendFrame {
+            frame: read_frame("after-restarts"),
+        })
+        .await
+        .unwrap();
+    match cp.next().await {
+        TunToCp::Inbound { frame, .. } => {
+            assert_eq!(frame.body.unwrap()["nonce"], "after-restarts")
+        }
+        other => panic!("a completed ask was replayed: {other:?}"),
+    }
+    served.handle.abort();
+}
+
+/// One request on a kept-open connection proves the daemon has accepted it and
+/// run its acceptors; the stream is returned so the socket stays open.
+fn one_request_kept_open(
+    addr: std::net::SocketAddr,
+    tls: bool,
+) -> (std::net::SocketAddr, Box<dyn std::any::Any + Send>) {
+    use std::io::{Read, Write};
+    let tcp = std::net::TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
+    let local = tcp.local_addr().unwrap();
+    let request = b"GET /nothing HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut head = [0u8; 12];
+    if tls {
+        let mut connector =
+            openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
+        connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
+        let mut stream = connector.build().connect("localhost", tcp).unwrap();
+        stream.write_all(request).unwrap();
+        stream.read_exact(&mut head).unwrap();
+        (local, Box::new(stream))
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(request).unwrap();
+        tcp.read_exact(&mut head).unwrap();
+        (local, Box::new(tcp))
+    }
+}
+
+#[tokio::test]
+async fn accepted_https_and_tunnel_streams_set_tcp_nodelay() {
+    let dir = tempfile::tempdir().unwrap();
+    let served = tunneld::serve(test_config(dir.path())).await.unwrap();
+    for (name, addr, tls) in [
+        ("https", served.https_addr, true),
+        ("tunnel", served.addr, false),
+    ] {
+        let (local, _open) = tokio::task::spawn_blocking(move || one_request_kept_open(addr, tls))
+            .await
+            .unwrap();
+        assert_eq!(
+            nodelay::server_side_nodelay(addr, local),
+            Some(true),
+            "the {name} listener's accepted socket should set TCP_NODELAY"
+        );
+    }
+    served.handle.abort();
 }

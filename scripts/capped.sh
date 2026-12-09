@@ -46,7 +46,9 @@ if [[ "$unit" == resident-*.service ]]; then
   props+=(-p "PartOf=$unit")
 fi
 
-systemd-run --user --scope --quiet --collect "${props[@]}" -- "$@"
+# The command runs as given. systemd 259 expands `${NAME}` in a scope's
+# command line too, which emptied `${#workers[@]}` in run.sh's load driver.
+systemd-run --user --scope --quiet --collect --expand-environment=no "${props[@]}" -- "$@"
 status=$?
 if [[ $status -eq 137 ]]; then
   echo "capped.sh: killed at the $limit ceiling (or by SIGKILL): ${name:-$*}" >&2

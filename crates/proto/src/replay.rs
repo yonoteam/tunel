@@ -150,8 +150,6 @@ impl ChannelLog {
         self.next_seq - 1
     }
 
-    /// The newest frame of a kind still held, if any.
-    ///
     /// For the kinds that carry state rather than an event, the activity map
     /// above all, a subscriber needs the current state, not only the events
     /// since its cursor.
@@ -207,7 +205,7 @@ impl ChannelLog {
     /// another, for a trace whose store had grown to eleven megabytes. The
     /// shortened history must still say it is shortened: the records cut are
     /// reported through the same `Truncated` an eviction produces, so the app
-    /// draws its existing gap marker and can request them.
+    /// learns where the store now starts and can request what remains.
     ///
     /// A `tail` of 0 means no limit, which a reconnect uses: it carries its
     /// own cursor and needs everything after it.
@@ -398,7 +396,7 @@ mod tests {
     /// The tail counts records, not frames. A record too large for one frame
     /// is several frames sharing a sequence, and sending only some of them
     /// made the resident's largest output render as a blank. A record is
-    /// either wholly in the tail or wholly behind the gap marker.
+    /// either wholly in the tail or wholly in older history.
     #[test]
     fn a_tail_never_cuts_a_record_in_half() {
         let mut log = ChannelLog::new(64);
@@ -563,8 +561,6 @@ mod tests {
         assert_eq!(latest.body.as_ref().unwrap()["models"][0]["id"], "m1");
     }
 
-    /// A later map replaces an earlier one: the log keeps the latest map,
-    /// not the first one received.
     #[test]
     fn a_later_activity_map_replaces_the_held_one() {
         let mut log = ChannelLog::new(4);
@@ -616,8 +612,6 @@ mod tests {
         assert_eq!(parts, vec![(7, Some(0)), (7, Some(1))]);
     }
 
-    /// A newer map's pieces must not replace the older complete map until the
-    /// newer map is complete, and then the newer map replaces it.
     #[test]
     fn a_complete_map_stands_until_a_newer_one_is_complete() {
         let mut log = ChannelLog::new(64);
@@ -647,8 +641,6 @@ mod tests {
     fn a_non_models_kind_is_still_lost_to_ring_eviction() {
         let mut log = ChannelLog::new(2);
         log.append(heartbeat_frame());
-        // Two more frames of a different kind fill the ring's two slots,
-        // evicting the heartbeat above entirely.
         log.append(models_frame());
         log.append(models_frame());
         assert!(

@@ -6,8 +6,7 @@ use proto::payload::{ExecutionKind, ModelRow, NativeState};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A finished native child is hidden from the map only when every one of its
-/// descendants is also a finished native child. Callers pass every descendant
+/// Callers pass every descendant
 /// from the same snapshot.
 pub fn hidden_finished<'a>(
     row: &ModelRow,
@@ -29,8 +28,7 @@ pub fn annotate(rows: &mut [ModelRow]) {
     let _ = annotate_with_hidden(rows);
 }
 
-/// Annotates a complete snapshot and returns the hidden flags the annotation
-/// used. Map projection filters by these flags, so the filter and the counts
+/// Map projection filters by these flags, so the filter and the counts
 /// cannot disagree about which rows are hidden.
 pub(crate) fn annotate_with_hidden(rows: &mut [ModelRow]) -> Vec<bool> {
     let hidden = hidden_flags(rows);
@@ -97,9 +95,8 @@ pub(crate) fn annotate_with_hidden(rows: &mut [ModelRow]) -> Vec<bool> {
     hidden
 }
 
-/// Which rows of a complete activity snapshot are hidden. Map annotation and
-/// the on-demand listing both call this one implementation. A row whose
-/// descendants form a cycle is not hidden.
+/// Map annotation and
+/// the on-demand listing both call this one implementation.
 pub fn hidden_flags(rows: &[ModelRow]) -> Vec<bool> {
     let by_id: BTreeMap<_, _> = rows
         .iter()

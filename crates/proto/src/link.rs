@@ -22,10 +22,10 @@ pub enum CpToTun {
     /// `frames` does not cover.
     ///
     /// A separate variant from `History` all the way to the phone. `History`
-    /// answers a range request, and the app advances its gap marker to the
-    /// highest sequence a `History` carries. A tail carries the newest
-    /// sequences in the channel, so an app that read a tail as history would
-    /// close the gap marker over older records it never received.
+    /// answers a range request, and the app takes the highest sequence a
+    /// `History` carries as the end of the older interval it asked for. A tail
+    /// carries the newest sequences in the channel, so an app that read a tail
+    /// as history would treat older records it never received as loaded.
     Tail {
         device_id: String,
         channel: String,
@@ -33,7 +33,7 @@ pub enum CpToTun {
         /// The inclusive span the store holds and `frames` does not carry.
         ///
         /// Both are zero when nothing older exists. A span claimed for records
-        /// that were never written produces a gap marker that can never be
+        /// that were never written produces an older interval that can never be
         /// filled: every range request for it returns empty, because no
         /// records on disk answer it.
         missing_from: u64,
@@ -93,8 +93,7 @@ pub enum CpToTun {
         model_id: String,
         /// The capability: 32 bytes of OS randomness, hex-encoded.
         token: String,
-        /// The preview kind is always `pdf`, the only kind a preview is served as, decided by the
-        /// file's first bytes. It stays a string on this link so that a line
+        /// Decided by the file's first bytes. It stays a string on this link so that a line
         /// from an older control plane naming another kind parses and is
         /// refused where the frame is built, rather than dropped as unreadable.
         kind: String,
@@ -122,6 +121,8 @@ pub enum CpToTun {
         /// The public port `tunneld` must relay to the app's loopback port.
         port: u16,
         started: bool,
+        #[serde(default)]
+        manifest: Option<bool>,
     },
     /// An app did not open; see [`crate::app::AppRefusal`].
     AppRefused {
@@ -153,6 +154,10 @@ pub enum CpToTun {
         /// decodes as `NotifyKind::Unrecognised`, so a `tunneld` older than
         /// the control plane still accepts the message.
         kind: crate::push::NotifyKind,
+        /// The resident's display name, carried inside the encrypted push.
+        /// Older control planes omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
 }
 
@@ -249,10 +254,10 @@ pub enum TunToCp {
         /// body that could name the device would let one enrolled phone write
         /// a record attributed to another.
         device_id: String,
-        /// Which command was refused. A closed set, so no text from the
+        /// A closed set, so no text from the
         /// refused frame reaches a trace through this field.
         command: RefusedCommand,
-        /// Why it was refused. Also a closed set, for the same reason: a
+        /// Also a closed set, for the same reason: a
         /// parser's error string names the offending field, and for an
         /// unknown field that name is the sender's bytes verbatim.
         reason: RefusalReason,
@@ -391,7 +396,7 @@ impl RefusedCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalReason {
-    /// A field the command requires was absent. Without this refusal an
+    /// Without this refusal an
     /// absent field defaulted to an empty id or a false flag and was acted on.
     MissingField,
     /// A field was present with the wrong type: `"true"` or `1` where a

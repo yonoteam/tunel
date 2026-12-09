@@ -56,15 +56,13 @@ fn run_list(store_dir: &Path, admin_socket: &Path) -> std::process::Output {
 /// this file runs no async runtime. Returns the 8-character hex fingerprint
 /// the daemon reports.
 fn enroll_over_card_sock(card_socket: &Path) -> String {
-    use ed25519_dalek::SigningKey;
-
     let stream = std::os::unix::net::UnixStream::connect(card_socket)
         .expect("connect to the running daemon's card.sock");
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = std::io::BufReader::new(stream);
 
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     let deploy_pub = hex::encode(key.verifying_key().as_bytes());
     let req = serde_json::json!({
         "op": "enroll",
@@ -94,9 +92,6 @@ fn enroll_over_card_sock(card_socket: &Path) -> String {
         .to_string()
 }
 
-/// Property: `trust` and `list` succeed promptly while the daemon is running,
-/// without hanging and without failing.
-///
 /// The built binary runs as the daemon (`run`, a child process) and as the
 /// desk commands (`trust`, `list`, each run to completion while the daemon is
 /// alive), so the test covers the binary and not only the library.
@@ -148,7 +143,6 @@ fn trust_and_list_succeed_while_the_daemon_is_running() {
         "expected a promotion confirmation naming {fingerprint}, got {trust_stdout:?}"
     );
 
-    // `list` under the same conditions must show the key `trust` promoted.
     let list_output = run_list(store_dir.path(), &admin_socket);
     assert!(
         list_output.status.success(),
@@ -174,8 +168,7 @@ fn trust_and_list_succeed_while_the_daemon_is_running() {
     );
 }
 
-/// Property: `list` and `trust` work with **no** daemon running. This covers
-/// the fallback that opens the store directly when no daemon accepts a
+/// This covers the fallback that opens the store directly when no daemon accepts a
 /// connection on `admin.sock` (`AdminOutcome::NotRunning`).
 #[test]
 fn list_and_trust_work_with_no_daemon_running() {
@@ -225,7 +218,6 @@ fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
     );
     wait_for_sockets(&mut daemon, &[&admin_socket, &card_socket]);
 
-    // Row: the socket file is removed.
     std::fs::remove_file(&admin_socket).unwrap();
     let out = run_trust(store_dir.path(), &admin_socket, "deadbeef");
     assert!(
@@ -235,7 +227,6 @@ fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // Row: a plain file at the socket path.
     std::fs::write(&admin_socket, b"not a socket").unwrap();
     let out = run_trust(store_dir.path(), &admin_socket, "deadbeef");
     assert!(
@@ -267,8 +258,6 @@ fn trust_never_hangs_regardless_of_what_is_at_the_admin_socket_path() {
     );
 }
 
-/// Property: a second `tunel-updated run` against the same store exits
-/// non-zero and names the lock conflict instead of blocking.
 #[test]
 fn a_second_run_against_the_same_store_reports_the_conflict_instead_of_hanging() {
     let store_dir = tempfile::tempdir().unwrap();
@@ -330,8 +319,6 @@ fn a_second_run_against_the_same_store_reports_the_conflict_instead_of_hanging()
     );
 }
 
-/// Property: `run` without `--operator` exits non-zero and names the flag.
-///
 /// Mutation: give `--operator` a default. The daemon starts, and the
 /// subprocess is killed at the timeout instead of exiting at once.
 #[test]

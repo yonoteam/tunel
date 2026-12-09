@@ -32,9 +32,6 @@ impl PairingBundle {
     }
 }
 
-/// Hash the first PEM certificate's DER bytes as lowercase SHA-256 hex.
-/// If PEM parsing fails, hash the input bytes instead.
-///
 /// This supports certificate comparisons, including the served CA against
 /// the on-disk CA in `tests/serve.rs`. It does not authenticate pairing:
 /// the app pins the Noise static key before message 3 and installs the

@@ -4,8 +4,9 @@ use super::*;
 //
 // Each fixture in `tests/fixtures/subagents/codex/` holds the notifications
 // Codex emitted for one sub-agent scenario. Unsuffixed names were captured on
-// 0.162.1 and `-0.163.0` names on 0.163.0. Both versions are kept because
-// stored records were written by the older version. The capture `large-child` is a
+// 0.162.1, `-0.163.0` names on 0.163.0 and `-0.172.0` names on 0.172.0. All
+// are kept because stored records were written by the older versions. The
+// capture `large-child` is a
 // 0.163.0 child whose edits and command output exceed the frame size, cut to
 // the records these tests use. The expected children are computed from the
 // same records by `announced`, a simpler reading independent of the shim's.
@@ -160,8 +161,6 @@ fn codex_replay(records: &[Value], owner: &str) -> CodexReplay {
     out
 }
 
-/// Returns every native record the shim emits for a capture, paired with the
-/// agent id it was addressed to.
 fn codex_child_records(records: &[Value], owner: &str) -> Vec<(String, Value)> {
     let s = a_session_with_no_running_turn(owner);
     for r in records {
@@ -225,7 +224,7 @@ fn assert_codex_kept_apart(name: &str, records: &[Value], owner: &str, r: &Codex
     }
 }
 
-const CODEX_CASES: [&str; 15] = [
+const CODEX_CASES: [&str; 22] = [
     "sequential-background",
     "concurrent-siblings",
     "nested-grandchild",
@@ -241,7 +240,43 @@ const CODEX_CASES: [&str; 15] = [
     "closed-child-0.163.0",
     "followup-before-restart-0.163.0",
     "large-child",
+    "complete-0.172.0",
+    "parent-interrupt-0.172.0",
+    "interrupt-agent-0.172.0",
+    "followup-completed-0.172.0",
+    "followup-interrupted-0.172.0",
+    "followup-unloaded-0.172.0",
+    "evict-0.172.0",
 ];
+
+/// The final row state of each child, in thread-id order, measured on
+/// 0.172.0 (30 November 2026) and checked against the capture summaries.
+const ENDINGS_0_172: &[(&str, &[&str])] = &[
+    ("complete-0.172.0", &["Completed"]),
+    ("parent-interrupt-0.172.0", &["Completed"]),
+    ("interrupt-agent-0.172.0", &["Cancelled"]),
+    ("followup-completed-0.172.0", &["Completed"]),
+    ("followup-interrupted-0.172.0", &["Completed"]),
+    (
+        "followup-unloaded-0.172.0",
+        &["Completed", "Completed", "Completed", "Completed"],
+    ),
+    (
+        "evict-0.172.0",
+        &["Completed", "Completed", "Completed", "Completed"],
+    ),
+];
+
+#[test]
+fn codex_0_172_endings_settle_each_child_row_as_measured() {
+    for (name, expected) in ENDINGS_0_172 {
+        let records = codex_fixture(name);
+        let owner = owner_thread(&records);
+        let r = codex_replay(&records, &owner);
+        let states: Vec<&str> = r.children.values().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(&states, expected, "{name}");
+    }
+}
 
 #[test]
 fn every_captured_codex_case_keys_each_child_where_the_harness_said_and_nothing_reaches_the_owner()

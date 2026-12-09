@@ -103,7 +103,8 @@ export function writeFixture(stackDir: string, resident: string, name: string, b
 
 /** Keep the helper outside a test file to avoid importing and rerunning its
  * real stacks. Use locator `.tap()` because the SVG-only folder button has no
- * visible text for `Screen.tap`. */
+ * visible text for `Screen.tap`. The locator also checks that the button
+ * receives the event, rejecting controls blocked by another element. */
 export async function openFiles(screen: Screen): Promise<void> {
   await screen.waitForSelector('[data-open-files]');
   await screen.page.locator('[data-open-files]').first().tap();

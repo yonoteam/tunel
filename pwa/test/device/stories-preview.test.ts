@@ -13,9 +13,10 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import type { Frame } from 'playwright';
-import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
+import { deviceStory, deviceReady, teardownLiveDeviceStory, HOME_SCREEN, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 import { PDF_PAGE_HEIGHT, PDF_PAGE_WIDTH, pdfFixture } from '../helpers/pdf-fixture.js';
+import { openFiles } from './reader-fixtures.js';
 
 afterEach(async () => {
   await teardownLiveDeviceStory();
@@ -47,14 +48,6 @@ function seed(stackDir: string, resident: string, files: Record<string, string>)
 }
 
 
-// Use a locator tap because the folder button has only an SVG glyph,
-// whereas `Screen.tap` selects visible text.
-async function openFiles(screen: Screen): Promise<void> {
-  await screen.waitForSelector('[data-open-files]');
-  await screen.page.locator('[data-open-files]').first().tap();
-  await screen.waitForSelector('[data-files-shell]');
-}
-
 // Record the app's fetches of a preview capability, and any download: a
 // download would mean the view had been handed to the engine's own viewer.
 function watchPreviewRequests(screen: Screen): string[] {
@@ -85,7 +78,7 @@ function getPreview(url: string): Promise<{ status: number; contentType: string;
 }
 
 
-runIf('a page under a PDF name is never shown: the screen says nothing came back', async () => {
+runIf('a page under a PDF name is never shown: the screen explains why', async () => {
   await deviceStory('preview-pdf-only', async (stack, screen) => {
     await stack.startResident('alpha');
     seed(stack.dir, 'alpha', { 'notreally.pdf': PAGE_WITH_A_SCRIPT });
@@ -100,11 +93,10 @@ runIf('a page under a PDF name is never shown: the screen says nothing came back
     await screen.waitForText('notreally.pdf');
     await screen.page.locator('[data-entry="notreally.pdf"] .rowhit').tap();
 
-    // A non-PDF file produces no token and no preview-specific refusal.
-    // Wait for the app's preview deadline to produce the unanswered state.
-    await screen.waitForSelector('[data-preview-state="unanswered"]', 30000);
+    await screen.waitForSelector('[data-preview-state="refused"]');
+    expect(await screen.page.locator('[data-preview-status]').textContent())
+      .toBe('This file could not be shown as a document.');
 
-    // Verify that the page neither renders nor runs on the app origin.
     expect(requested, 'no token was minted, so nothing may be asked for').toEqual([]);
     expect(await screen.page.locator('iframe').count(), 'a page is never framed').toBe(0);
     expect(await screen.page.locator('[data-scripts-switch]').count()).toBe(0);
@@ -118,7 +110,6 @@ runIf('a page under a PDF name is never shown: the screen says nothing came back
     await screen.assertNoOverflow();
     await screen.shot('preview-pdf-only');
 
-    // Check the Back target at every supported test width.
     for (const width of [320, 375, 390, 414]) {
       await screen.resize(width, 896);
       const b = await screen.box('[data-preview-back]');
@@ -220,7 +211,6 @@ async function pages(f: Frame): Promise<{ screen: number; scrollY: number; end: 
 const onScreen = (p: Drawn, screen: number) => p.bottom > 0 && p.top < screen;
 const live = (ps: readonly Drawn[]) => ps.filter((p) => p.canvas !== null).length;
 
-/** Every page on the frame's screen has a canvas with ink. */
 async function visibleDrawn(screen: Screen, f: Frame, what: string): Promise<Awaited<ReturnType<typeof pages>>> {
   let last: Awaited<ReturnType<typeof pages>> | null = null;
   await screen.waitFor(async () => {
@@ -233,12 +223,6 @@ async function visibleDrawn(screen: Screen, f: Frame, what: string): Promise<Awa
 
 const PAGES = 40;
 
-// The Home Screen app's 414x896 from the context's creation. The iPhone 11
-// preset is 715px tall, and a resize was measured to report `innerHeight`
-// 896 while fixed layout and screenshots stayed at 715 (see
-// `stories-launch-wheel.test.ts`). The iPhone XR preset is 414x896 at 3x.
-const HOME_SCREEN = { device: 'iPhone XR' };
-
 runIf('a forty-page PDF is drawn in the app: ink near the screen, the last page by scrolling, bounded canvases, zoom', async () => {
   await deviceStory('preview-pdf', async (stack, screen) => {
     await stack.startResident('delta');
@@ -250,9 +234,23 @@ runIf('a forty-page PDF is drawn in the app: ink near the screen, the last page 
     await screen.tap('delta');
     await openFiles(screen);
     await screen.waitForText('paper.pdf');
+    // Hold the document back so the wait before the first page can be seen.
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await screen.page.route('**/preview/**', async (route) => { await held; await route.continue(); });
     await screen.page.locator('[data-entry="paper.pdf"] .rowhit').tap();
 
     const f = await viewer(screen);
+    await screen.waitForSelector('[data-pdf-loading]');
+    const box = await screen.page.locator('[data-pdf-loading]').boundingBox();
+    const body = await screen.page.locator('.preview-body').boundingBox();
+    expect(Math.abs((box!.x + box!.width / 2) - (body!.x + body!.width / 2)), 'the word is centred across the area').toBeLessThan(2);
+    expect(Math.abs((box!.y + box!.height / 2) - (body!.y + body!.height / 2)), 'and down it').toBeLessThan(2);
+    await screen.shot('preview-pdf-loading', { fullPage: false });
+    expect(await screen.page.locator('.pathglyph').innerText()).toBe('~/');
+    expect(await screen.count('[data-preview-size]')).toBe(0);
+    release();
+    await screen.waitFor(async () => (await screen.count('[data-pdf-loading]')) === 0, 'the word goes once the first pages are drawn');
     expect(await screen.page.locator('iframe[data-pdf-frame]').getAttribute('sandbox')).toBe('allow-scripts');
     // Laid out: every page has its place before any is drawn.
     await screen.waitFor(async () => (await pages(f)).pages.length === PAGES, `${PAGES} pages laid out`);
@@ -265,7 +263,6 @@ runIf('a forty-page PDF is drawn in the app: ink near the screen, the last page 
       .toBeCloseTo(((414 - 16) * PDF_PAGE_HEIGHT) / PDF_PAGE_WIDTH, 0);
     const rasterAt1 = first.pages[0]!.canvas!.width;
     expect(Math.abs(rasterAt1 - Math.floor((414 - 16) * dpr))).toBeLessThanOrEqual(1);
-    // The app fetched the capability itself, once, and nothing was downloaded.
     expect(requested.filter((u) => u.includes('/preview/'))).toHaveLength(1);
     expect(screen.page.url()).not.toContain('/preview/');
 
@@ -380,7 +377,6 @@ runIf('a .tex file opens on its PDF in the app, and App off shows its source', a
     const bar = await screen.box('[data-editor-screen] > .filesnav');
     expect(bar.x + bar.width - (sw.x + sw.width), 'the switch ends at the bar\u2019s right').toBeLessThan(24);
     expect(await screen.page.locator('[data-edit-bar]').isVisible(), 'no bottom bar over the PDF').toBe(false);
-    // The frame fills the screen below the path field.
     const body = await screen.box('[data-file-body]');
     const frame = await screen.box('iframe[data-pdf-frame]');
     expect(Math.round(frame.height)).toBe(Math.round(body.height));

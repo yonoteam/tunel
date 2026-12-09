@@ -2,9 +2,10 @@
 //! stop gate. Stops, resumes, handoffs, forgets, exits, shim loss and pending
 //! mark drains share that gate, so work inside it delays remote Stop.
 //!
-//! The store's `range` reads a whole channel. Even with channel eviction,
-//! scanning under the gate makes stop latency depend on retained trace size.
-//! Seed and verify a substantial channel, then count whole-channel reads
+//! A read of the store parses a whole channel whenever the channel has no
+//! current offset index, as after a restart or an eviction. Even with channel
+//! eviction, such a scan under the gate makes stop latency depend on retained
+//! trace size. Seed and verify a substantial channel, then count store reads
 //! with `range_reads` across each gate-holding operation. Require zero.
 //! History and tail requests intentionally read ranges outside this gate
 //! and are not exercised in these measurements.

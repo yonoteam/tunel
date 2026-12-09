@@ -23,7 +23,6 @@ impl Drop for Daemon {
     }
 }
 
-/// Fails at once if the daemon exits before every socket in `paths` exists.
 pub(crate) fn wait_for_sockets(daemon: &mut Daemon, paths: &[&Path]) {
     wait_past(
         PROCESS_START,

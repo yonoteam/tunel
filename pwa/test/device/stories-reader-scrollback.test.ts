@@ -2,7 +2,8 @@
 // run long reader stories concurrently. See `stories-reader.test.ts` for
 // simulator limits and `reader-fixtures.ts` for shared fixtures.
 import { test, expect, afterEach } from 'vitest';
-import { deviceStory, deviceReady, teardownLiveDeviceStory } from './screen.js';
+import { deviceStory, deviceReady, HOME_SCREEN, teardownLiveDeviceStory } from './screen.js';
+import { assertEarlierSpacerSwap } from './history-spacer-proof.js';
 import { deviceCanRun } from './prerequisites.js';
 import { SCROLLER, EDIT_MAX_BYTES, proseFixture, seed, openInReader, settled, watchRail, railTouches,
   moveReader, directReaderMoves } from './reader-fixtures.js';
@@ -112,4 +113,20 @@ runIf('scrolling back up leaves the text where it was', async () => {
     await screen.assertNoOverflow();
     await screen.shot('reader-stable');
   });
+}, 180_000);
+
+runIf('a file opened by the rail prepends through the shared spacer without a scroll write', async () => {
+  await deviceStory('file-reader-spacer', async (stack, screen) => {
+    await stack.startResident('reader');
+    seed(stack.dir, 'reader', { 'notes.md': proseFixture(EDIT_MAX_BYTES + 128 * 1024) });
+    await openInReader(screen, 'reader', 'notes.md');
+    const rail = screen.page.locator('[data-reader-rail] [role="slider"]');
+    await rail.press('End');
+    const first = screen.page.locator('[data-reader-window]').first();
+    await expect.poll(async () => Number(await first.getAttribute('data-reader-window'))).toBeGreaterThan(100_000);
+    await first.waitFor();
+    await settled(screen);
+    expect((await assertEarlierSpacerSwap(screen, SCROLLER, 'data-reader-window')).added).toBeGreaterThan(0);
+    await screen.shot('file-reader-prepend', { fullPage: false });
+  }, {}, HOME_SCREEN);
 }, 180_000);

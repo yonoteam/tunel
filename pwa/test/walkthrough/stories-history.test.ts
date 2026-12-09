@@ -8,6 +8,7 @@ import path from 'node:path';
 import { binariesBuilt } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
+import { added, demand, keys } from './history-demand.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
@@ -63,8 +64,9 @@ runIf('a quiet conversation opened while the tunnel restarts shows its history',
       () => second.screen().includes('record-600'), RECONNECT_MS);
 
     expect(opens, 'the conversation was opened once and never reopened').toBe(1);
-    expect(second.all('.gapmark').length, 'one marker accounts for what the tail left behind').toBe(1);
-    expect(second.$('[data-expand-some]'), 'the marker offers an earlier page').toBeTruthy();
+    const opening = keys(second);
+    demand(second);
+    expect(await added(second, opening)).toBe(100);
 
     // Read the relay log after screen delivery establishes that its line
     // has been written.

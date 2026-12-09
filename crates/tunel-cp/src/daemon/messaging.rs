@@ -33,7 +33,7 @@ pub(super) struct Messaging {
     projection: Mutex<()>,
 }
 
-/// The held coordinator admission gate. The only way to obtain one is
+/// The only way to obtain one is
 /// [`Messaging::admit`]. Journal appends and outcome transitions, and
 /// exchange reservations, commits and participant removal, take it as a
 /// parameter.
@@ -43,7 +43,7 @@ pub(super) struct AdmissionGuard<'a> {
     _held: MutexGuard<'a, ()>,
 }
 
-/// The held message projection gate. The only way to obtain one is
+/// The only way to obtain one is
 /// [`Messaging::project`]. Projection receipts and the functions that project
 /// while the caller owns this gate take it as a parameter.
 pub(super) struct MessageProjectionGuard<'a> {
@@ -52,11 +52,11 @@ pub(super) struct MessageProjectionGuard<'a> {
     _held: MutexGuard<'a, ()>,
 }
 
-/// A guard over the locked exchange registry. It exposes only the operations
+/// It exposes only the operations
 /// the daemon performs on exchanges.
 pub(super) struct ExchangeLocked<'a>(MutexGuard<'a, ExchangeRegistry>);
 
-/// A guard over the locked message journal. It exposes only the operations
+/// It exposes only the operations
 /// the daemon performs on coordinator messages.
 pub(super) struct JournalLocked<'a>(MutexGuard<'a, MessageJournal>);
 
@@ -164,6 +164,14 @@ impl JournalLocked<'_> {
 
     pub(super) fn participant_is_retired(&self, participant_id: &str) -> anyhow::Result<bool> {
         self.0.participant_is_retired(participant_id)
+    }
+
+    pub(super) fn mark_dispatch_started(
+        &mut self,
+        _admission: &AdmissionGuard<'_>,
+        message_id: &str,
+    ) -> anyhow::Result<()> {
+        self.0.mark_dispatch_started(message_id)
     }
 
     pub(super) fn transition_outcome(

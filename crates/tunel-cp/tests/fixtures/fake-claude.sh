@@ -46,8 +46,7 @@ for arg in "$@"; do
   fi
 done
 
-# Answers this shim's own `get_context_usage` poll, when opted into — see the
-# header. Field names and shape are measured, not guessed.
+# Field names and shape are measured, not guessed.
 respond_context_usage() {
     local line="$1" request_id
     request_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
@@ -93,7 +92,6 @@ while IFS= read -r -t 2 line; do
     # and must not be echoed back as one, or a poll that lands between two
     # real messages reorders what this fixture reports seeing.
     case "$line" in
-        # Matched as two independent substrings, never as one ordered glob.
         # The shim builds this line with `serde_json::json!`, and this workspace
         # does not enable serde_json's `preserve_order`, so its object map is a
         # `BTreeMap` and the keys come out **alphabetically**: `request`,
@@ -113,6 +111,14 @@ while IFS= read -r -t 2 line; do
             if [ "${FAKE_CLAUDE_CONTEXT_POLLS:-}" = "1" ]; then
                 respond_context_usage "$line"
             fi
+            continue
+            ;;
+        # The catalogue request (`launch_models/claude.rs`), answered with
+        # Claude 2.1.332's measured catalogue. The control plane sends it on
+        # the launch wheel's short start, and a resident's shim sends it at
+        # spawn, after its first context poll and before any message.
+        *'"subtype":"list_models"'*)
+            cat "$(dirname "$0")/claude-catalog-2.1.332.json"
             continue
             ;;
         *'"type":"control_request"'*) continue ;;

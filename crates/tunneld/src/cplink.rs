@@ -1,4 +1,5 @@
 use crate::app::App;
+use proto::cgroup::cgroup_names_unit;
 use proto::link::{CpToTun, TunToCp};
 use proto::payload::ServerPayload as _;
 use proto::update::UPDATE;
@@ -30,7 +31,7 @@ pub async fn run_unix(
     // Retain failed writes and retry before dequeuing new messages,
     // preserving delivery order across control-plane restarts.
     let mut pending: Option<TunToCp> = None;
-    loop {
+    'accept: loop {
         let Ok((stream, _)) = listener.accept().await else {
             return;
         };
@@ -66,10 +67,19 @@ pub async fn run_unix(
         tracing::info!("control plane connected");
         let (read_half, mut write_half) = stream.into_split();
 
+        // Snapshot before the retained write: that ask was not yet written,
+        // and sending it now must not replay it twice on this connection.
+        let replay = app.answers.written_unanswered().await;
         if let Some(msg) = pending.take() {
             if write_cp_msg(&mut write_half, &msg).await.is_err() {
                 pending = Some(msg);
-                continue; // still can't write; wait for another connection
+                continue;
+            }
+            app.answers.mark_written(&msg).await;
+        }
+        for msg in replay {
+            if write_cp_msg(&mut write_half, &msg).await.is_err() {
+                continue 'accept;
             }
         }
 
@@ -93,6 +103,7 @@ pub async fn run_unix(
                         pending = Some(msg);
                         break;
                     }
+                    app.answers.mark_written(&msg).await;
                 }
             }
         }
@@ -193,11 +204,18 @@ async fn handle_cp(app: &Arc<App>, msg: CpToTun) {
                 return;
             }
             // Do not let a slow or full device queue block all control-link processing.
-            let Some(tx) = answer_route(app, &device_id, ask).await else {
+            let Some((tx, rid)) = answer_route(app, &device_id, ask).await else {
                 tracing::info!(%device_id, ask, channel, "answer found no connection; dropped");
                 return;
             };
-            if tx.try_send(ServerMsg::History { channel, frames }).is_err() {
+            if tx
+                .try_send(ServerMsg::History {
+                    channel,
+                    frames,
+                    rid,
+                })
+                .is_err()
+            {
                 tracing::warn!(%device_id, "direct channel full or closed; dropping History");
             }
         }
@@ -228,7 +246,7 @@ async fn handle_cp(app: &Arc<App>, msg: CpToTun) {
                 return;
             }
             let tx = if ask != 0 {
-                let Some(asker) = app.answers.take_ask(&device_id, ask).await else {
+                let Some((asker, _)) = app.answers.take_ask(&device_id, ask).await else {
                     tracing::info!(%device_id, ask, channel, "answer found no connection; dropped");
                     return;
                 };
@@ -316,6 +334,7 @@ async fn handle_cp(app: &Arc<App>, msg: CpToTun) {
             name,
             port,
             started,
+            manifest,
         } => {
             let Some(origin) = proto::app::app_origin(&app.tunel_origin, port) else {
                 note_cp_link_refusal(app);
@@ -361,6 +380,7 @@ async fn handle_cp(app: &Arc<App>, msg: CpToTun) {
                 name,
                 origin,
                 started,
+                manifest,
                 nonce: nonce.clone(),
             };
             send_to_opener(
@@ -406,9 +426,10 @@ async fn handle_cp(app: &Arc<App>, msg: CpToTun) {
             device_id,
             model_id,
             kind,
+            name,
         } => {
             // No channel-forgery check is needed: `Notify` has no channel field.
-            tokio::spawn(notify_from_cp(app.clone(), device_id, model_id, kind));
+            tokio::spawn(notify_from_cp(app.clone(), device_id, model_id, kind, name));
         }
     }
 }
@@ -437,19 +458,8 @@ async fn send_to_opener<B: proto::payload::ServerPayload>(
         tracing::warn!(%device_id, conn, asker = asker.conn, kind, "app answer named another connection; dropped");
         return;
     }
-    let frame = proto::frame::Frame {
-        v: proto::frame::PROTO_V,
-        channel: "control".to_string(),
-        model_id: (!model_id.is_empty()).then(|| model_id.to_string()),
-        seq: 0,
-        ts: proto::frame::now_ms(),
-        kind: kind.to_string(),
-        content_type: "application/json".to_string(),
-        body: Some(body.to_body()),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    };
+    let model_id = (!model_id.is_empty()).then(|| model_id.to_string());
+    let frame = proto::frame::Frame::unsequenced("control", kind, model_id, Some(body.to_body()));
     if asker.tx.try_send(ServerMsg::Frame { frame }).is_err() {
         tracing::warn!(%device_id, conn, kind, "direct channel full or closed; dropping app answer");
     }
@@ -497,18 +507,6 @@ pub(crate) fn peer_cred(stream: &tokio::net::UnixStream) -> std::io::Result<Peer
     Ok(PeerCred {
         pid: cred.pid,
         uid: cred.uid,
-    })
-}
-
-/// The parser matches a whole slash-separated segment of each cgroup path. The
-/// daemons intentionally run under separate system accounts. Copy
-/// `tunel_cp::launcher::cgroup_names_unit` here to avoid coupling this crate to
-/// the whole control-plane crate for this small parser. Fix drift by
-/// resynchronizing the copy rather than adding that dependency.
-fn cgroup_names_unit(cgroup: &str, unit: &str) -> bool {
-    cgroup.lines().any(|line| {
-        let path = line.rsplit_once(':').map_or(line, |(_, path)| path);
-        path.split('/').any(|segment| segment == unit)
     })
 }
 
@@ -565,7 +563,7 @@ pub fn read_proc_cgroup(pid: i32) -> std::io::Result<String> {
 ///
 /// Await queue capacity on this separate relay task. A tail exceeding
 /// the direct queue's capacity would otherwise silently lose frames.
-/// Stop when the device's channel closes. Keep this function callable
+/// Keep this function callable
 /// and awaitable independently for tests.
 #[doc(hidden)]
 pub async fn relay_tail(
@@ -602,17 +600,22 @@ pub async fn relay_tail(
 /// Route named asks to the requesting connection. If that route is gone,
 /// drop the reply instead of sending to another connection of the device.
 /// Only legacy replies without an ask use the device's newest connection.
-async fn answer_route(app: &App, device_id: &str, ask: u64) -> Option<mpsc::Sender<ServerMsg>> {
+async fn answer_route(
+    app: &App,
+    device_id: &str,
+    ask: u64,
+) -> Option<(mpsc::Sender<ServerMsg>, Option<u64>)> {
     if ask != 0 {
         return app
             .answers
             .take_ask(device_id, ask)
             .await
-            .map(|asker| asker.tx);
+            .map(|(asker, rid)| (asker.tx, rid));
     }
     // Release the direct-map lock before any send so a slow client cannot
     // block access to the other routes.
-    app.direct.lock().await.get(device_id).cloned()
+    let tx = app.direct.lock().await.get(device_id).cloned()?;
+    Some((tx, None))
 }
 
 /// The function keeps direct answers out of stored traces and broadcasts.
@@ -749,19 +752,13 @@ fn preview_ready_frame(
         nonce: nonce.map(str::to_string),
     };
     body.check().ok()?;
-    Some(proto::frame::Frame {
-        v: proto::frame::PROTO_V,
-        channel: "control".to_string(),
-        model_id: (!model_id.is_empty()).then(|| model_id.to_string()),
-        seq: 0,
-        ts: proto::frame::now_ms(),
-        kind: proto::payload::PREVIEW_READY.to_string(),
-        content_type: "application/json".to_string(),
-        body: Some(body.to_body()),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    })
+    let model_id = (!model_id.is_empty()).then(|| model_id.to_string());
+    Some(proto::frame::Frame::unsequenced(
+        "control",
+        proto::payload::PREVIEW_READY,
+        model_id,
+        Some(body.to_body()),
+    ))
 }
 
 /// Map the same-typed device and model ids into named `NotifyScope`
@@ -773,6 +770,7 @@ pub async fn notify_from_cp(
     device_id: Option<String>,
     model_id: Option<String>,
     kind: proto::push::NotifyKind,
+    name: Option<String>,
 ) {
     crate::push::dispatch(
         &app,
@@ -781,9 +779,10 @@ pub async fn notify_from_cp(
             model_id,
         },
         &kind,
+        name.as_deref(),
     )
     .await;
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

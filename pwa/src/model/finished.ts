@@ -47,8 +47,6 @@ export interface FinishedChange {
   readonly asks: readonly FinishedAsk[];
 }
 
-/** Activity-map rows override fetched copies with the same id and keep
- * map order. Append fetched-only rows in stable insertion order. */
 export function rowsUnion(
   mapRows: readonly ActivityRow[], fetched: FinishedState | ReadonlyMap<string, ActivityRow>,
 ): ActivityRow[] {

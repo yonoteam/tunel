@@ -39,7 +39,7 @@ fn parse(payload: &serde_json::Value) -> Result<SignedAction, proto::action::Act
 /// a visible omission in one diff.
 #[test]
 fn all_lists_every_kind_once() {
-    const EVERY: [CommandKind; 30] = [
+    const EVERY: [CommandKind; 32] = [
         CommandKind::DictateBegin,
         CommandKind::Stop,
         CommandKind::ApprovalResponse,
@@ -70,6 +70,8 @@ fn all_lists_every_kind_once() {
         CommandKind::Notify,
         CommandKind::DeployCommit,
         CommandKind::WriteFile,
+        CommandKind::DeployDecline,
+        CommandKind::Diagnostics,
     ];
     fn position(kind: CommandKind) -> usize {
         match kind {
@@ -103,6 +105,8 @@ fn all_lists_every_kind_once() {
             CommandKind::Notify => 27,
             CommandKind::DeployCommit => 28,
             CommandKind::WriteFile => 29,
+            CommandKind::DeployDecline => 30,
+            CommandKind::Diagnostics => 31,
         }
     }
     for (i, kind) in EVERY.into_iter().enumerate() {
@@ -139,7 +143,6 @@ fn every_kind_round_trips_its_wire_word() {
     assert_eq!(CommandKind::from_wire(""), None);
 }
 
-/// Each kind that also has a named wire constant uses the same word.
 #[test]
 fn the_wire_words_match_the_named_constants() {
     for (kind, word) in [
@@ -226,7 +229,6 @@ fn every_signed_kind_names_an_action_this_server_has() {
 }
 
 /// `SIGNED_ACTION_WORDS` is a hand copy used by test targets in three crates.
-/// This test fails when it and the table differ in either direction.
 #[test]
 fn the_shared_signed_action_words_are_the_tables() {
     let table: BTreeSet<&str> = CommandKind::ALL
@@ -335,8 +337,6 @@ fn the_direct_answers_are_routed_as_today() {
     assert_eq!(to_waiters, [CommandKind::UsageLimits]);
 }
 
-/// A deploy, an enrolment, a root approval and a revoke never reach the
-/// control plane, and only the kinds that go there are forwarded to it.
 #[test]
 fn the_updater_and_revoke_paths_never_reach_the_control_plane() {
     for kind in CommandKind::ALL {
@@ -344,7 +344,8 @@ fn the_updater_and_revoke_paths_never_reach_the_control_plane() {
             CommandKind::DeployResponse
             | CommandKind::DeployEnroll
             | CommandKind::RootResponse
-            | CommandKind::DeployCommit => Route::Updater,
+            | CommandKind::DeployCommit
+            | CommandKind::DeployDecline => Route::Updater,
             CommandKind::RevokeDevice => Route::WgHelper,
             CommandKind::DictateBegin => Route::Dictation,
             CommandKind::OpenApp => Route::AppOpen,
@@ -454,7 +455,6 @@ fn admit_refuses_a_replay() {
         admit(NonceRule::Optional, DEVICE, &preview, &log, now),
         Err(RefusalReason::Replayed)
     );
-    // A second log opened over the same file still refuses it.
     drop(log);
     let reopened = log_in(&dir);
     assert_eq!(
@@ -476,7 +476,6 @@ fn an_optional_empty_nonce_is_admitted_spending_nothing() {
             );
         }
     }
-    // An optional nonce does not skip the freshness check.
     let stale = preview_with(None, now - 2 * FRESHNESS_WINDOW_MS);
     assert_eq!(
         admit(NonceRule::Optional, DEVICE, &stale, &log, now),

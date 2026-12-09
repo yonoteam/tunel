@@ -4,7 +4,7 @@
 # Source builds require a C compiler, `perl` and `make` because the vendored
 # OpenSSL feature of `web-push` builds OpenSSL through openssl-sys. On
 # Debian/Ubuntu, install build-essential and perl. Source builds also need
-# cargo and Node.js >= 20 / npm for the PWA. Privileged setup needs
+# cargo and Node.js >= 22.19 / npm for the PWA. Privileged setup needs
 # wireguard-tools (wg-quick) and systemd.
 #
 # Usage:
@@ -111,8 +111,7 @@ WG_SUBNET_BASE="${WG_ADDR%.*}"
 PREVIEW_SOCKET="$PREFIX/state/preview.sock"
 
 # Install tunel-cp in the operator's user manager so resident launch/stop
-# requires no extra authorisation. Under sudo, default to the invoking user.
-# For unprivileged dry runs, default to the current user. Validate the name
+# requires no extra authorisation. Validate the name
 # before provisioning or rendering: it is written into the updater's unit,
 # and a bad value could otherwise fail only at the first phone deploy.
 # Check that the account exists in the privileged block.
@@ -258,7 +257,6 @@ if [ ! -x "$TUNEL_SANDBOX_BIN" ]; then
     exit 1
 fi
 
-# Preserve the installed identity unless REPROVISION is requested.
 # The command `tunneld provision` overwrites the prefix's identity files, but
 # without REPROVISION an existing wg0.conf retains its PrivateKey. Regenerating
 # only the prefix would make tunneld.toml and enrolment QRs advertise a key
@@ -400,7 +398,7 @@ esac
 [ -z "$CLAUDE_BIN" ] || echo "-- harness binary: $CLAUDE_BIN"
 
 # Resolve Codex for the same systemd PATH constraint as Claude Code.
-# Either harness is sufficient. If one is absent, keep its shipped default.
+# If one is absent, keep its shipped default.
 # A bare Codex name can cause immediate exit after a successful unit launch.
 if [ -z "${CODEX_BIN:-}" ]; then
     _op="${OPERATOR:-}"
@@ -476,7 +474,6 @@ fi
 WG_HELPER_OK=1
 RELOGIN_NEEDED=0
 if [ -z "${DRY_RUN:-}" ]; then
-    # Require a real operator account for the control plane and residents.
     # Root was refused before provisioning: it would run models as root using
     # /root/.claude, without the operator's credentials or resume transcripts.
     if ! id "$OPERATOR" >/dev/null 2>&1; then
@@ -495,7 +492,6 @@ if [ -z "${DRY_RUN:-}" ]; then
 
     # GNU install rejects identical source/destination inodes. Reinstalling from
     # an already-installed TUNNELD_BIN would therefore abort under set -e.
-    # For identical inodes, reapply the mode without copying.
     install_bin() {
         if [ ! -x "$1" ]; then
             echo "error: $1 not found or not executable" >&2
@@ -549,14 +545,14 @@ if [ -z "${DRY_RUN:-}" ]; then
     # listing the directory.
     install -d -m 710 -o tunneld -g tunel-link "$PREFIX/state"
 
-    # The daemon must read these private keys. Keep them owner-only.
+    # The daemon must read these private keys.
     for key in tls.key vapid.pem; do
         if [ -f "$PREFIX/$key" ]; then
             chown tunneld:tunneld "$PREFIX/$key"
             chmod 600 "$PREFIX/$key"
         fi
     done
-    # Only root needs CA signing and wg-quick keys. Deny the daemon access.
+    # Only root needs CA signing and wg-quick keys.
     for key in ca.key wg_server.key; do
         if [ -f "$PREFIX/$key" ]; then
             chown root:root "$PREFIX/$key"
@@ -689,7 +685,7 @@ EOF
 
     echo "-- installing the control plane user unit for $OPERATOR"
     OPERATOR_UNIT_DIR="$OPERATOR_HOME/.config/systemd/user"
-    # Create missing directories without changing existing modes. Running
+    # Running
     # install -d on an existing ~/.config would widen a common 0700 directory
     # to 0755 as an unrelated side effect of installing this unit.
     for d in "$OPERATOR_HOME/.config" "$OPERATOR_HOME/.config/systemd" "$OPERATOR_UNIT_DIR"; do

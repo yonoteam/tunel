@@ -1,6 +1,9 @@
-/* Tokens follow the OS colour scheme. The app has no theme toggle or
+/* The app has no theme toggle or
  * data-theme override. */
 :root{
+  /* Text-to-edge spacing of every red, yellow and grey message: the one the
+   * "Nothing removed. Busy. Try again." message always had. */
+  --msg-pad:11px 12px;
   --ground:#E7EAE5; --surface:#FFFFFF; --surface-2:#F3F5F1; --surface-3:#EAEEE9;
   --ink:#101A19; --ink-2:#3D4B49; --muted:#697A76;
   --line:#D6DCD6; --line-2:#C2CBC3;
@@ -13,6 +16,10 @@
   --scrim:rgba(16,26,25,.42);
   --sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* Every slider that spans the screen sits this far from both screen
+   * edges: the Send slider's left edge. Sliders inside a card keep the
+   * card's own inset. */
+  --slider-edge:14px;
 }
 @media (prefers-color-scheme:dark){
   :root{
@@ -85,8 +92,33 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .btn--accent-outline{border-color:var(--accent-line);color:var(--accent);background:transparent;}
 .btn--tall{min-height:58px;flex-direction:column;gap:1px;padding:9px 18px;}
 .btn--tall small{font-family:var(--mono);font-size:11.5px;opacity:.82;font-weight:400;}
-.btn[disabled]{opacity:.42;cursor:not-allowed;}
+.btn[disabled],.btn[aria-disabled="true"]{opacity:.42;cursor:not-allowed;}
 .btn--sm{min-height:44px;padding:0 14px;font-size:14px;border-radius:11px;}
+
+/* One text button: Edit, Done, Rename, Cancel, Check again and a header's
+ * Remove. Borderless 12px semibold text on a 44px target. `is-halt` is the
+ * red one, for a Remove that starts a removal. */
+.btn--text{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  min-width:44px;height:44px;padding:0 6px;border:0;border-radius:10px;background:none;
+  font-size:12px;font-weight:650;color:var(--accent);
+}
+.btn--text.is-halt{color:var(--halt);}
+.btn--text[hidden]{display:none;}
+.btn--text:disabled{opacity:.42;cursor:not-allowed;}
+/* One square icon button: the gear, the bell, Undo, Files and the context
+ * ring. The glyph's size and colour belong to each use. */
+.icon-btn{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  width:44px;height:44px;border-radius:11px;
+}
+/* The header's Files and reopen-last-file buttons. */
+.files-btn{margin-right:6px;color:var(--accent);}
+/* The context ring, pushed to the header's right end before Files. */
+.ctx-gauge{margin-left:auto;margin-right:2px;color:var(--accent);}
+.session-link-slot{display:inline-flex;flex:none;margin-left:auto;}
+.session-link-slot[hidden]{display:none;}
+.session-link-slot:not([hidden]) + .ctx-slot .ctx-gauge{margin-left:0;}
 
 /* Keep the prototype's text back link while providing a 44px target. It
  * is the folder picker's only exit during loading and the session's exit. */
@@ -122,12 +154,12 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .session-column > .trace-tail{flex:1 1 auto;min-height:0;}
 .session-column > .spawned-pane{flex:1 1 auto;min-height:0;overflow-y:auto;padding:12px 16px;}
 .session-pane-switch{display:flex;gap:3px;margin:6px 12px 12px;padding:3px;border:1px solid var(--line);border-radius:12px;background:var(--surface-3);}
-.session-pane-tab{flex:1 1 50%;border:0;border-radius:9px;background:transparent;color:var(--muted);font-size:14px;font-weight:600;}
+.session-pane-tab{flex:1 1 50%;min-height:44px;border:0;border-radius:9px;background:transparent;color:var(--muted);font-size:14px;font-weight:600;}
 .session-pane-tab[aria-selected="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px #0001;}
-/* Delegation status uses an eyebrow label to distinguish it from the
- * message bubbles in the child pane and the parent's folded link. */
-.native-activity{display:flex;flex-direction:column;gap:6px;margin:6px 0;}
-.native-delegation .eyebrow{margin:6px 0 4px;}
+/* A record bubble with what belongs to it below: a delegated task's prompt
+ * and result, or the links to the sub-agents it names. */
+.record-with-links{display:flex;flex-direction:column;align-items:flex-start;gap:6px;}
+.record-with-links > .record-bubble{align-self:stretch;}
 /* Before a child's name arrives, its label can be `native-` followed by
  * 64 unbroken hex digits. Wrap the label and grow the button vertically
  * so it stays within the phone while retaining a 44px target. */
@@ -159,7 +191,11 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 .native-unattributed-record summary{cursor:pointer;min-height:44px;padding:10px 12px;box-sizing:border-box;}
 .native-unattributed-record pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto;}
 .native-attribution-diagnostic,.native-read-only,.native-scope-copy,.native-owner-limitation,.native-cancel-status,.native-stop-caveat{padding:8px 12px;color:var(--muted);}
+/* The read-only line's relay action reads as part of the sentence, with a
+ * 44px target. */
+.native-read-only .relay-link{display:inline-flex;align-items:center;min-height:44px;padding:0 4px;color:var(--accent);font-weight:600;background:none;border:0;}
 .native-actionbar{display:flex;flex-direction:column;gap:8px;}
+.native-actionbar > .slider{margin-inline:var(--slider-edge);}
 
 /* Keep the session exit visible throughout a long conversation. */
 .session-top{
@@ -175,8 +211,6 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
  * uses a zero-basis `flex:1` title and does not shrink its back button. */
 .session-top .back-btn{flex:none;}
 .session-trailing-actions{display:flex;align-items:center;gap:0;flex:none;}
-.spawned-edit-button,.home-edit-button{display:inline-flex;align-items:center;justify-content:center;border-radius:10px;font-size:12px;font-weight:650;color:var(--accent);}
-.spawned-edit-button[hidden],.home-edit-button[hidden]{display:none;}
 .session-remove-slot{display:contents;}
 /* Shorten the session title before other header content. Wrapping it
  * would increase the fixed bar's height. */
@@ -189,20 +223,17 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
  * no-wrap and ellipsis to the inner text as well, so shortening is visible.
  * Both `min-width:0` rules allow unbroken folder names to shrink below their
  * min-content width. Keep the chevron fixed in size so it remains recognisable.
- * Its 44px target, like Files, is set inline for `assertTargets` to measure
- * even if the stylesheet is stale. */
-.session-top h2 .title-btn{min-width:0;max-width:100%;}
+ * Its 44px target comes from this rule, in the stylesheet the service worker
+ * caches with the script. */
+.session-top h2 .title-btn{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;min-height:44px;}
 .session-top h2 .title-text{
   min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
-/* Style the `now` label like the sheet's hints. Preserve the harness's
- * reported model value in its original case and weight to avoid implying
- * that it matches an offered model. */
+/* Style the `now` label like the sheet's hints. The value is the wheel's
+ * name for the running model, or the harness's reported id verbatim when no
+ * offered model matches it, so it keeps the wheel's monospace. */
 .sheet .model-now-label{text-transform:uppercase;letter-spacing:.1em;font-size:11px;}
 .sheet .model-now{color:var(--ink);font-family:var(--mono);}
-/* Show a tick only for an exact offered/reported string match. The
- * model-sheet.ts comparison excludes harnesses whose strings cannot match. */
-.sheet .model-tick{color:var(--accent);font-weight:700;}
 
 /* The context path is shortened to two components by `shortDir`, but an
  * unbroken folder name can still overflow. Wrap anywhere to preserve the
@@ -214,39 +245,14 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 /* Use neutral styling for launch outcomes after the folder browser closes,
  * since the notice can report success or failure. */
 .launch-notice{
-  margin:0 16px 12px;padding:10px 13px;border-radius:12px;
+  margin:0 16px 12px;padding:var(--msg-pad);border-radius:12px;
   background:var(--surface-3);color:var(--ink-2);font-size:13.5px;line-height:1.4;
 }
 .sectionhead{
   display:flex;align-items:baseline;gap:8px;padding:18px 16px 7px;
 }
 .sectionhead .count{font-family:var(--mono);font-size:12px;color:var(--muted);}
-.rows{display:flex;flex-direction:column;gap:1px;background:var(--line);border-block:1px solid var(--line);}
-.row{
-  position:relative;display:flex;align-items:center;gap:12px;width:100%;text-align:left;
-  min-height:78px;padding:12px 14px 12px 17px;background:var(--surface);
-}
-@media (hover: hover){
-  .row:hover{background:var(--surface-3);}
-}
-.row::before{content:'';position:absolute;left:0;top:0;bottom:0;width:4px;background:transparent;z-index:2;}
-/* Make the full row tappable while keeping Remove as a sibling button.
- * Nested buttons are invalid. */
 .rowhit{position:absolute;inset:0;z-index:0;}
-.row > .main,.row > .chev{position:relative;z-index:1;pointer-events:none;}
-/* Position these controls above `.rowhit`. Otherwise its positioned
- * z-index 0 target covers in-flow buttons and prevents taps reaching them. */
-.row > .remove,.row > .bell{position:relative;z-index:1;}
-.row.is-running::before{background:var(--live);}
-.row.is-flagged::before{background:var(--warn);}
-.row .main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
-.row .name{font-size:16.5px;font-weight:500;letter-spacing:-.005em;}
-.row .path{
-  font-family:var(--mono);font-size:11.5px;color:var(--muted);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-}
-.row .meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12.5px;color:var(--ink-2);margin-top:3px;}
-.row .chev{color:var(--line-2);}
 .statepill{
   display:inline-flex;align-items:center;gap:5px;padding:2px 8px 2px 6px;border-radius:999px;
   font-size:11.5px;font-weight:500;letter-spacing:.01em;
@@ -254,53 +260,12 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 }
 .statepill.is-live{background:var(--live-soft);color:var(--live);}
 .statepill.is-warn{background:var(--warn-soft);color:var(--warn);}
-/* Distinguish requests awaiting the operator from computation in progress.
- * Keep the lifecycle state pill as well: waiting does not replace that state. */
-.pending-badge{
-  display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;
-  font-size:11.5px;font-weight:600;letter-spacing:.01em;
-  background:var(--warn-soft);color:var(--warn);
-}
 .sep{color:var(--line-2);}
-.idtag{font-family:var(--mono);font-size:11px;color:var(--muted);}
 .reasonline{
-  display:flex;gap:7px;align-items:flex-start;margin-top:6px;padding:7px 9px;border-radius:9px;
+  display:flex;gap:7px;align-items:flex-start;margin-top:6px;padding:var(--msg-pad);border-radius:9px;
   background:var(--warn-soft);color:var(--warn);font-size:12.5px;line-height:1.35;
 }
 .reasonline svg{margin-top:2px;}
-/* Dim cached rows after link loss so their historical state cannot be
- * interpreted as a current status report. */
-.rows.is-stale{opacity:.6;}
-.row .summary{
-  font-size:13.5px;line-height:1.35;color:var(--ink-2);margin-top:3px;
-  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
-}
-
-/* Enforce edit-mode visibility even when the row already contains Remove. */
-.row .remove{
-  display:none;align-items:center;justify-content:center;gap:6px;flex:none;
-  min-width:44px;min-height:44px;padding:0 12px;border-radius:11px;
-  background:var(--halt-soft);color:var(--halt);font-size:13.5px;font-weight:500;
-}
-.rows.is-editing .row .remove{display:inline-flex;}
-/* A disabled removal also changes its label from Remove to Stop first,
- * so refusal is identifiable without colour. */
-.row .remove[disabled]{background:var(--surface-3);color:var(--muted);cursor:not-allowed;}
-
-/* Keep notification state visible in both list modes. The 44px square is
- * the target, while the 20px font size sizes only the `svg.i` glyph. */
-.row .bell{
-  display:inline-flex;align-items:center;justify-content:center;flex:none;
-  width:44px;height:44px;border-radius:11px;font-size:20px;color:var(--muted);
-}
-/* Use a filled bell for on and an outline for off so state remains
- * identifiable without the background tint. */
-.row .bell[data-bell="on"]{color:var(--accent);background:var(--accent-soft);}
-@media (hover: hover){
-  .row .bell:hover{background:var(--surface-3);}
-  .row .bell[data-bell="on"]:hover{background:var(--accent-soft);filter:brightness(.98);}
-}
-.row .bell[disabled]{opacity:.42;cursor:not-allowed;}
 svg.i.is-filled{fill:currentColor;}
 
 /* Fix the confirmation sheet so it cannot scroll away from the affected
@@ -326,17 +291,6 @@ svg.i.is-filled{fill:currentColor;}
 /* Align alert errors with the notification rows they describe. */
 .statusbanner[data-alerts-blocked]{margin:10px 16px 2px;}
 
-.banner{
-  display:flex;gap:10px;align-items:flex-start;margin:14px 16px 0;padding:12px 13px;
-  border-radius:13px;background:var(--accent-soft);border:1px solid var(--accent-line);
-  font-size:13.5px;line-height:1.4;color:var(--ink);
-}
-.banner.is-warn{background:var(--warn-soft);border-color:var(--warn);color:var(--warn);}
-.banner .b-main{flex:1;}
-.banner strong{font-weight:700;}
-.banner .b-act{color:var(--accent);font-weight:700;font-size:13.5px;white-space:nowrap;
-  min-height:44px;padding:0 6px;border-radius:9px;align-self:center;}
-.banner.is-warn .b-act{color:var(--warn);}
 
 .empty{
   margin:auto;padding:40px 34px;text-align:center;display:flex;flex-direction:column;
@@ -365,19 +319,13 @@ svg.i.is-filled{fill:currentColor;}
 .crumb[aria-current="page"]{color:var(--ink);font-weight:700;background:var(--surface-3);}
 .crumbs .slash{color:var(--line-2);font-family:var(--mono);font-size:13px;}
 
-/* An absolute path may have no spaces. Keep it on one shortened line
- * rather than wrapping at the inherited body text size. */
-.browse-path{
-  font-family:var(--mono);font-size:12.5px;color:var(--muted);
-  padding:7px 14px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-}
 /* Use halt tokens to distinguish server refusals from ordinary body text. */
 .browse-error{
-  margin:10px 14px 0;padding:9px 11px;border-radius:10px;
+  margin:10px 14px 0;padding:var(--msg-pad);border-radius:10px;
   background:var(--halt-soft);color:var(--halt);font-size:13px;line-height:1.4;
 }
 .browse-notice{
-  margin:10px 14px 0;padding:9px 11px;border-radius:10px;
+  margin:10px 14px 0;padding:var(--msg-pad);border-radius:10px;
   background:var(--accent-soft);color:var(--ink);font-size:13px;line-height:1.4;
   /* Refusals can contain unbroken paths. Wrap them so the end of the
    * message remains readable, as in trace detail. */
@@ -417,7 +365,10 @@ svg.i.is-filled{fill:currentColor;}
 /* Keep the linked indicator's row at touch-target height even though the
  * ordinary linked state displays only a dot. */
 .workspaces-link.is-linked{min-height:44px;padding:0 6px;border:0;background:none;}
-.workspace-settings{display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;border-radius:11px;font-size:21px;color:var(--ink-2);}
+.workspaces-link.is-recording .dot{background:var(--halt);animation:diagnostics-blink 1.4s ease-in-out infinite;}
+@keyframes diagnostics-blink{50%{opacity:.3;}}
+@media (prefers-reduced-motion:reduce){.workspaces-link.is-recording .dot{animation:none;}}
+.workspace-settings{font-size:21px;color:var(--ink-2);}
 .workspaces-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:8px;}
 .workspaces-toolbar h1{margin:0;font-size:23px;letter-spacing:-.03em;}
 .workspace-list{display:flex;flex-direction:column;gap:10px;}
@@ -453,12 +404,12 @@ svg.i.is-filled{fill:currentColor;}
  * for a lighter active or inactive dot. */
 .status-dot{position:relative;display:inline-block;flex:none;width:10px;height:10px;border-radius:50%;background:var(--muted);}
 .status-dot.is-active{background:var(--live);}
-.status-dot.is-inactive{background:var(--halt);}
+.status-dot.is-failed{background:var(--halt);}
+.status-dot.is-finished{background:var(--muted);}
 .status-dot.is-unknown{background:transparent;border:2px solid var(--muted);}
 .bulk-confirmation{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px;border:1px solid var(--halt);border-radius:12px;background:var(--halt-soft);}
 .bulk-confirmation p{flex:1 1 100%;margin:0;font-size:13px;}
-.bulk-removal-status{margin:0;padding:9px 11px;border-radius:10px;background:var(--surface-2);color:var(--ink-2);font-size:12.5px;line-height:1.4;}
-.bulk-removal-controls .btn--danger{border:1px solid var(--halt);color:var(--halt);}
+.bulk-removal-status{margin:0;padding:var(--msg-pad);border-radius:10px;background:var(--surface-2);color:var(--ink-2);font-size:12.5px;line-height:1.4;}
 .workspace-label{display:block;width:max-content;max-width:100%;text-align:left;font-size:17px;line-height:1.35;font-weight:650;letter-spacing:-.02em;overflow-wrap:anywhere;}
 .workspace-heading h2.workspace-label{margin:0;display:flex;align-items:center;}
 .workspace-indicators{display:flex;gap:6px;flex-wrap:wrap;}
@@ -489,13 +440,40 @@ svg.i.is-filled{fill:currentColor;}
 .is-selecting .workspace-resident-main .resident-name{min-height:0;flex:none;max-width:100%;}
 .is-selecting .workspace-resident-main .resident-meta{flex:none;text-align:left;}
 .resident-blocked{color:var(--warn);}
+/* A resident's reason replaces its meta line, tinted: the whole card when
+ * the workspace holds only that resident, else only its own entry. */
+.workspace-card.has-reason{background:var(--warn-soft);border-color:color-mix(in srgb,var(--warn) 28%,transparent);}
+.workspace-resident.has-reason{background:var(--warn-soft);border-radius:11px;border-top-color:transparent;padding:5px 8px;}
+.resident-meta.is-reason{color:var(--warn);}
+.resident-meta.is-reason > .meta-part:first-child{white-space:normal;}
+/* A reason this build has no sentence for keeps the meta line as a
+ * disclosure's message. The disclosure takes the meta line's place and type
+ * size, so its wrapped words are spaced like any meta line. Its triangle is
+ * set in the line of text, so the triangle and the words stay
+ * one group: right-aligned beside the name like every meta line, wrapped
+ * lines included, and left-aligned under the name in Edit. */
+.workspace-resident-main > details.unfold{flex:1 1 0;min-width:min-content;font-size:12px;line-height:1.35;}
+.workspace-resident-main > details.unfold .unfold-row{display:block;text-align:right;}
+.workspace-resident-main > details.unfold .tri{display:inline-block;vertical-align:-2px;margin:0 6px 0 0;}
+.workspace-resident-main > details.unfold .unfold-msg,
+.workspace-resident-main > details.unfold .unfold-msg .resident-meta{display:inline;}
+.is-selecting .workspace-resident-main > details.unfold{flex:none;}
+.is-selecting .workspace-resident-main > details.unfold .unfold-row{text-align:left;}
+/* A card passes taps through everything but its controls to its own open
+ * target. The row's disclosure is a control too, or a tap on it opens the
+ * resident. */
+.workspace-resident-main > details.unfold > summary{pointer-events:auto;}
+/* The disclosure's target reaches above its line. Where it sits under the
+ * name (in Edit, or when a long name wraps the row), the name stays on top
+ * and takes its own taps. */
+.workspace-resident-main:has(> details.unfold) > .resident-name{position:relative;z-index:1;pointer-events:auto;}
 /* The New resident (+) button needs squarer corners. Keep its shape in CSS,
  * without an inline override, so the device gate measures the shipped
  * 44px box and 8px corners. */
 .workspace-new{display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;padding:0;min-height:44px;border-radius:8px;}
 .workspace-new .i{width:22px;height:22px;stroke-width:2.4;}
 .workspace-empty{margin:0;text-align:center;color:var(--muted);font-size:14px;}
-.workspace-resident .bell{display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;border-radius:11px;font-size:20px;color:var(--muted);}
+.workspace-resident .bell{font-size:20px;color:var(--muted);}
 .workspace-resident .bell[data-bell="on"]{color:var(--accent);background:var(--accent-soft);}
 @media (hover: hover){.workspace-resident .bell:hover{background:var(--surface-3);}.workspace-resident .bell[data-bell="on"]:hover{background:var(--accent-soft);filter:brightness(.98);}}
 .workspace-resident .bell[disabled]{opacity:.42;cursor:not-allowed;}
@@ -504,9 +482,6 @@ svg.i.is-filled{fill:currentColor;}
 .launch-dock{gap:4px;}
 .launch-heading{display:flex;align-items:center;gap:8px;min-height:44px;}
 .launch-heading h3{flex:1;margin:0;font-size:14px;}
-.launch-help{flex:none;width:44px;height:44px;border:1px solid var(--line-2);border-radius:50%;font-size:20px;font-weight:700;color:var(--ink-2);}
-.launch-help[aria-expanded="true"]{color:var(--accent);border-color:var(--accent);}
-.launch-help-content{padding:8px 10px;border-left:2px solid var(--line-2);color:var(--muted);font-size:12px;line-height:1.4;}
 .launch-field-label{display:flex;flex-direction:column;gap:3px;color:var(--ink-2);font-size:12px;font-weight:600;}
 .launch-field-label input{box-sizing:border-box;width:100%;min-width:0;min-height:44px;padding:8px 12px;border:1.5px solid var(--line-2);border-radius:11px;background:var(--surface-2);font:16px var(--mono);color:var(--ink);}
 .launch-field-label input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
@@ -593,11 +568,6 @@ svg.i.is-filled{fill:currentColor;}
 .tline.is-coordinator{align-self:flex-start;max-width:84%;}
 .tline.is-coordinator .tbubble{background:var(--coord-soft);color:var(--coord-ink);border-color:var(--coord-line);border-bottom-left-radius:5px;}
 .coordinator-delivery{font-size:11.5px;line-height:1.35;color:var(--muted);}
-.grant-envelope summary{min-height:44px;padding:8px 0;color:var(--muted);font-size:12px;}
-.grant-envelope pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 var(--mono);color:var(--ink-2);}
-.grant-status{display:flex;flex-direction:column;gap:5px;padding:8px 12px;border-left:2px solid var(--line-2);}
-.grant-status-copy{font-size:13px;line-height:1.45;color:var(--ink-2);overflow-wrap:anywhere;}
-.grant-status-reason{font:12px/1.45 var(--mono);color:var(--muted);overflow-wrap:anywhere;}
 .writegrant-details{display:flex;flex-direction:column;gap:12px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);}
 .writegrant-fact,.writegrant-list,.writegrant-warnings{display:flex;flex-direction:column;gap:4px;min-width:0;}
 .writegrant-value,.writegrant-details li{font-size:13px;line-height:1.45;color:var(--ink-2);overflow-wrap:anywhere;}
@@ -605,8 +575,8 @@ svg.i.is-filled{fill:currentColor;}
 .writegrant-details code{font:12px/1.45 var(--mono);overflow-wrap:anywhere;}
 .writegrant-warnings{border-left:2px solid var(--warn);padding-left:10px;}
 .writegrant-warnings li{padding:2px 0;}
-/* Keep withheld or unrecognised-record notes legible but visually distinct
- * from model statements, using the trace's informational styling. */
+/* An approval's footnote (a typed reply, an unsaved rule) is legible but
+ * distinct from model statements. */
 .tline.is-note .tbubble{color:var(--muted);font-style:italic;}
 /* A failed-delivery bubble represents a device send the control plane
  * could not deliver, rather than a resident trace record. Use a dashed halt
@@ -619,6 +589,12 @@ svg.i.is-filled{fill:currentColor;}
   font-family:var(--sans);
 }
 .chat-fail .i{width:13px;height:13px;flex:none;}
+/* The conversation's own records (an unanswered question, a rule that was
+ * not saved) are grey and carry no icon and no dismissal. */
+.chat-record{
+  display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;
+  font-family:var(--sans);
+}
 /* A missing receipt leaves delivery uncertain, so use a muted note rather
  * than failure styling. Match the failure row's size and placement, with
  * a dismiss control in the same grey. */
@@ -635,30 +611,81 @@ details.tool{
    * but rendered as blank grey hairlines between messages. */
   flex-shrink:0;
 }
-details.tool summary{
+details.tool > summary{
   display:block;cursor:pointer;list-style:none;
 }
-details.tool summary::-webkit-details-marker{display:none;}
+details.tool > summary::-webkit-details-marker{display:none;}
 /* Apply flex and target height to the inner row. Styling `<summary>`
  * itself as flex made WebKit render invisible children in a hairline strip
  * on iOS, while taps still reached the summary. */
-details.tool summary .toolrow{
+details.tool > summary .toolrow{
   display:flex;align-items:center;gap:8px;padding:10px 12px;
   font-family:var(--mono);font-size:12.5px;color:var(--ink-2);
   min-height:44px;box-sizing:border-box;
 }
-details.tool summary .tri{transition:transform .15s;color:var(--muted);}
-details.tool[open] summary .tri{transform:rotate(90deg);}
-details.tool summary .toolname{color:var(--accent);font-weight:700;}
+/* Scoped to the card's own summary: a disclosure inside an open card (the
+ * write access card's heading and status) keeps its own triangle state and
+ * colour. */
+details.tool > summary .tri{transition:transform .15s;color:var(--muted);}
+details.tool[open] > summary .tri{transform:rotate(90deg);}
+details.tool > summary .toolname{color:var(--accent);font-weight:700;}
 details.tool pre{
   margin:0;padding:0 12px 12px;font-family:var(--mono);font-size:12px;line-height:1.5;
   color:var(--ink-2);white-space:pre-wrap;word-break:break-word;
+}
+/* The one disclosure (`unfold` in views/parts.ts). Same mechanics as
+ * `details.tool`: the summary is not flex (WebKit's hairline bug) and the
+ * 44px target sits on the inner row. No background anywhere, so the opened
+ * text lies on the message's own background. */
+details.unfold{display:block;min-width:0;flex-shrink:0;}
+details.unfold > summary{display:block;list-style:none;cursor:pointer;}
+details.unfold > summary::-webkit-details-marker{display:none;}
+details.unfold .unfold-row{display:flex;align-items:flex-start;gap:6px;min-height:44px;box-sizing:border-box;padding:12px 0;}
+details.unfold .tri{flex:none;width:14px;height:14px;margin-top:2px;transition:transform .15s;}
+details.unfold[open] .tri{transform:rotate(90deg);}
+details.unfold .unfold-text{padding:0 0 10px 20px;font-family:var(--mono);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;font-style:normal;-webkit-user-select:text;user-select:text;}
+/* What the harness and the computer say in the conversation (`recordBubble`
+ * in views/parts.ts): the tool row's box and words, "<title>: <preview>",
+ * with the time at the right. Only a bubble with details is a disclosure;
+ * its ▸ sits before the title and its text opens on the bubble's own
+ * background. The row is block, not flex, so a long preview wraps under the
+ * title the way the drawings show, and the time floats right. */
+.record-bubble{
+  border:1px solid var(--line);border-radius:12px;background:var(--surface);
+  flex-shrink:0;min-width:0;
+}
+details.unfold.record-bubble .unfold-row,.record-bubble .record-row{
+  display:block;min-height:44px;box-sizing:border-box;padding:12px;
+  font-family:var(--mono);font-size:12.5px;line-height:1.5;color:var(--ink-2);
+  overflow-wrap:anywhere;text-align:left;font-style:normal;
+}
+/* The ▸ floats, so the words are one block beside it and a second line
+ * runs under it, as in the drawings. */
+details.unfold.record-bubble .tri{float:left;margin:3px 8px 0 0;color:var(--muted);}
+.record-bubble .unfold-msg{display:block;}
+.record-bubble .record-title{color:var(--accent);font-weight:700;}
+.record-bubble .record-time{float:right;margin-left:8px;color:var(--muted);font-size:11.5px;}
+details.unfold.record-bubble .unfold-text{padding:0 12px 12px;color:var(--ink-2);}
+/* In a red or yellow message a closed disclosure keeps the message's own
+ * spacing: the row's vertical padding makes the 44px target and an equal
+ * negative margin takes it back out of the layout, the way the dismiss
+ * button does. The padding is what one line lacks of 45px (`lh`): 44px
+ * came out a fraction short in WebKit's layout units. An engine without
+ * `lh` keeps the fixed fallback above it. */
+.statusbanner details.unfold .unfold-row,
+.chat-fail details.unfold .unfold-row,
+.browse-error details.unfold .unfold-row,
+.browse-notice details.unfold .unfold-row,
+[data-devices-error] details.unfold .unfold-row,
+.workspace-resident details.unfold .unfold-row{
+  min-height:0;padding:13px 0;margin:-13px 0;
+  padding:max(0px, calc((45px - 1lh) / 2)) 0;margin:min(0px, calc((1lh - 45px) / 2)) 0;
 }
 /* Keep approval controls within the trace's tool-disclosure layout so the
  * blocked conversation remains readable. An accent border distinguishes
  * the request awaiting the operator from ordinary tool records. */
 details.tool.approval{border-color:var(--accent-line);border-width:1.5px;}
-details.tool.approval summary .toolname{color:var(--accent);}
+details.tool.approval > summary .toolname{color:var(--accent);}
 /* Allow the tool-input summary to shrink below an unbroken URL, artifact
  * id or base64 value, or it pushes the timestamp off screen. Shortening is
  * safe because the full input remains in the initially open disclosure. */
@@ -706,34 +733,6 @@ details.tool.approval summary .toolname{color:var(--accent);}
 /* The card supplies spacing, so remove the banner's screen-gutter margins. */
 .approval-body .statusbanner{margin:0;}
 
-.tresult{
-  font-family:var(--mono);font-size:12px;color:var(--muted);padding:7px 12px;
-  border-left:2px solid var(--line-2);
-}
-/* Share geometry for gap and lifecycle separators, but retain distinct
- * classes. Tests and the target harness use `.gapmark` to detect missing
- * records. Applying it to lifecycle marks would produce false gap reports. */
-.gapmark, .lifemark-line{display:flex;align-items:center;gap:10px;}
-.gapmark .rule, .lifemark-line .rule{flex:1;height:1px;background:var(--line-2);}
-.gapmark{padding:2px 2px;}
-/* Present lifecycle events as conversation divisions, rather than speaker
- * bubbles. Filled and hollow dots distinguish live and ended states by
- * shape as well as colour, matching state pills. */
-.lifemark{display:flex;flex-direction:column;gap:4px;padding:2px 2px;}
-.lifemark .dot{width:7px;height:7px;}
-/* A lost state means termination is unconfirmed and requires checking the
- * machine. Use halt colour for that warning. Ordinary intentional stops
- * should not appear to be alarms. */
-.lifemark.is-lost .dot{border-color:var(--halt);}
-.lifemark.is-lost .eyebrow{color:var(--halt);}
-/* Style the lifecycle explanation, including server reasons for unrequested
- * transitions, as information rather than a model statement. Use
- * `overflow-wrap:anywhere` to reduce min-content width for unbroken text,
- * which `break-word` alone does not reduce. */
-.lifemark-said{
-  font-size:12.5px;line-height:1.45;color:var(--muted);font-style:italic;
-  padding:0 26px;text-align:center;overflow-wrap:anywhere;
-}
 /* Imported records come from the harness transcript after keyboard use,
  * rather than direct tunnel capture. Dim them and mark them with
  * `data-imported` to distinguish their weaker provenance for people and tests.
@@ -746,13 +745,9 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .native-claude-history{display:flex;flex-direction:column;gap:8px;align-self:stretch;min-width:0;}
 .native-claude-history [data-claude-history-source] summary{min-height:44px;padding:8px 0;color:var(--muted);font-size:12px;}
 .native-claude-history [data-claude-history-source] pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 var(--mono);color:var(--ink-2);}
-.gapmark button{
-  font-size:12.5px;color:var(--accent);font-weight:500;min-height:44px;padding:0 14px;
-  border:1px solid var(--accent-line);border-radius:999px;background:var(--surface);
-}
 
 .statusbanner{
-  display:flex;gap:10px;align-items:flex-start;margin:0 14px 4px;padding:11px 12px;border-radius:13px;
+  display:flex;gap:10px;align-items:flex-start;margin:0 14px 4px;padding:var(--msg-pad);border-radius:13px;
   font-size:13.5px;line-height:1.4;
 }
 .statusbanner.is-pending{background:var(--surface-3);color:var(--ink-2);}
@@ -762,7 +757,7 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .statusbanner strong{display:block;font-weight:700;}
 
 .haltbar{
-  flex:none;display:flex;gap:9px;padding:10px 14px;background:var(--surface);
+  flex:none;display:flex;gap:9px;padding:10px var(--slider-edge);background:var(--surface);
   border-top:1px solid var(--line);
 }
 .haltbar .btn{flex:1;}
@@ -771,7 +766,7 @@ details.tool.approval summary .toolname{color:var(--accent);}
  * for the composer. */
 .composer{
   flex:none;display:flex;flex-direction:column;align-items:stretch;gap:9px;
-  padding:10px 14px;background:var(--surface);border-top:1px solid var(--line);
+  padding:10px var(--slider-edge);background:var(--surface);border-top:1px solid var(--line);
 }
 .composer .field{flex:none;border-radius:22px;}
 /* Keep textarea text at least 16px to prevent iOS focus zoom, which
@@ -856,6 +851,7 @@ details.tool.approval summary .toolname{color:var(--accent);}
  * `aria-disabled` with a visible disabled state so an ignored gesture
  * has an apparent reason. */
 .slider.is-disabled{opacity:.42;cursor:not-allowed;}
+.slider[hidden]{display:none;}
 
 /* The viewport uses cover mode, so content needs clearance from the home
  * indicator and notch. Put bottom clearance on the final stop/status slot
@@ -915,7 +911,7 @@ details.tool.approval summary .toolname{color:var(--accent);}
   padding:9px 4px 18px 10px;
 }
 .reader .text{
-  font-family:var(--mono);font-size:13px;line-height:1.6;color:var(--ink-2);
+  font-family:var(--mono);font-size:calc(13px * var(--text-zoom, 1));line-height:1.6;color:var(--ink-2);
 }
 /* While the rail targets a different window, dim the current file text
  * rather than blanking it. */
@@ -932,7 +928,7 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .rline .lt{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;}
 .reader-wait{padding:20px 6px;color:var(--muted);font-size:14px;}
 .reader-refusal{padding:14px;}
-.reader-refusal .banner{margin:0;}
+.reader-refusal .statusbanner{margin:0;}
 .reader-note{
   margin:9px 2px 0;font-size:13px;color:var(--muted);line-height:1.45;
 }
@@ -982,33 +978,32 @@ details.tool.approval summary .toolname{color:var(--accent);}
 }
 .deploycard-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}
 .deploycard-expires{font-family:var(--mono);font-size:12px;color:var(--muted);flex:none;}
-.deploycard-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:13.5px;}
-.deploycard-label{color:var(--muted);flex:none;}
-/* Keep the full hash readable. Its 64 unbroken hex characters need
- * `overflow-wrap:anywhere` to fit within the card. */
-.deploycard-hash{display:flex;flex-direction:column;align-items:flex-end;gap:2px;min-width:0;}
-.deploycard-hash-short{font-family:var(--mono);font-weight:700;font-size:14px;}
-.deploycard-hash-full{
-  font-family:var(--mono);font-size:11px;color:var(--muted);
-  overflow-wrap:anywhere;text-align:right;
-}
-.deploycard-targets{display:flex;flex-direction:column;gap:4px;}
-.deploycard-target{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--ink-2);}
-.deploycard-target-size{font-family:var(--mono);color:var(--muted);flex:none;}
-.deploycard-provenance{font-size:12.5px;color:var(--ink-2);overflow-wrap:anywhere;}
 .deploycard-claimed{
   padding:9px 11px;border-radius:11px;background:var(--surface-3);
   display:flex;flex-direction:column;gap:3px;font-size:13px;
 }
-.deploycard-commit,.deploycard-claimed-summary{
+.deploycard-claimed-summary{
   font-family:var(--mono);font-size:12px;color:var(--ink-2);overflow-wrap:anywhere;
 }
 .deploycard-fine{margin:0;font-size:11.5px;line-height:1.4;color:var(--muted);}
 .deploycard-approve{display:flex;flex-direction:column;gap:8px;}
 /* Space and centre PIN digits for legibility. The `.field` input rule
  * already sets the 16px minimum that prevents iOS focus zoom. */
-.deploycard-pin-field input{font-family:var(--mono);letter-spacing:.2em;text-align:center;}
-.deploycard-pin-error{color:var(--halt);font-size:12.5px;}
+.deploycard-pin-field input,.deployenroll-pin-field input{font-family:var(--mono);letter-spacing:.2em;text-align:center;}
+/* The PIN box: once the approve slider is slid it takes the slider's place,
+ * with its confirm arrow inside. */
+.pin-box{position:relative;}
+.pin-box[hidden]{display:none;}
+.pin-box input{flex:1;padding-right:56px;}
+.pin-go{
+  position:absolute;right:4px;top:50%;transform:translateY(-50%);
+  display:flex;align-items:center;justify-content:center;width:44px;height:44px;
+  border:0;border-radius:10px;background:var(--accent);color:var(--accent-ink);
+}
+.pin-go .i{width:20px;height:20px;stroke-width:2.2;}
+.pin-go:disabled{cursor:not-allowed;}
+/* The red decline slider sits a little apart from the approve controls. */
+.approval-decline{margin-top:10px;}
 .deploycard-verifying{color:var(--muted);font-size:12.5px;}
 /* Keep the entire approved command readable in the root card. Monospace
  * separates it from surrounding text, and wrapping unbroken arguments
@@ -1030,8 +1025,30 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .deployenroll{display:flex;flex-direction:column;align-items:stretch;gap:6px;}
 /* Separate Settings groups so a heading does not appear attached to the
  * previous group's last sentence. */
-.settings-screen .setgrp{border-top:1px solid var(--line);padding:16px 16px 20px;}
+.settings-screen{--setgrp-pad:16px;}
+.settings-screen .setgrp{border-top:1px solid var(--line);padding:16px var(--setgrp-pad) 20px;}
+/* A device's remove slider spans the screen like every other slider, so it
+ * reaches past the group's padding to the common slider edge. */
+.settings-screen .setgrp .slider{margin-inline:calc(var(--slider-edge) - var(--setgrp-pad));}
 .settings-screen .setgrp:first-of-type{border-top:0;}
+.settings-screen .session-top h2{font-weight:600;}
+.setgrp-head,.help-text.setgrp-help{margin-bottom:8px;}
+.kv{display:flex;gap:12px;align-items:baseline;margin-bottom:3px;}
+.kv-key{flex:none;width:66px;font-size:13px;color:var(--muted);}
+.kv-value{flex:1;min-width:0;font-size:14.5px;overflow-wrap:anywhere;}
+.kv-value.is-mono{font-family:var(--mono);font-size:13px;}
+.devrow{padding:10px 0;border-top:1px solid var(--line);}
+.devrow-name{font-size:15px;font-weight:600;overflow-wrap:anywhere;}
+.devrow-note{font-size:12px;color:var(--muted);}
+.enrolled.devrow-note{overflow-wrap:anywhere;}
+.devrow-tail{margin-top:8px;}
+.rename{display:flex;flex-direction:column;gap:8px;}
+.rename-top{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.rename .thisone{font-size:13px;color:var(--muted);}
+.rename-actions{display:flex;justify-content:flex-end;}
+.deploy-key-status{font-size:15px;margin-bottom:6px;}
+.setting-note{font-size:13px;color:var(--muted);}
+.refusals{padding:0.25rem 1rem 0;}
 .settings-screen .session-top{padding:6px 8px 6px 10px;border-bottom:1px solid var(--line);}
 /* Keep white panels the full column width, as required by the operator. */
 .deployenroll-panel{
@@ -1045,12 +1062,8 @@ details.tool.approval summary .toolname{color:var(--accent);}
  * for the same reason. */
 .deployenroll-panel[hidden]{display:none;}
 .deployenroll-intro{margin:0;font-size:12.5px;color:var(--ink-2);line-height:1.4;}
-/* Space and centre PIN digits for legibility. The `.field` rule already
- * provides the 16px minimum that prevents iOS focus zoom. */
-.deployenroll-pin-field input{font-family:var(--mono);letter-spacing:.2em;text-align:center;}
-.deployenroll-mismatch{color:var(--halt);font-size:12.5px;}
+.field-error{color:var(--halt);font-size:12.5px;}
 .deployenroll-buttons{display:flex;gap:8px;justify-content:flex-end;}
-.deployenroll-error{color:var(--halt);font-size:12.5px;}
 .deployenroll-fingerprint{display:flex;flex-direction:column;gap:6px;}
 .deployenroll-fingerprint[hidden]{display:none;}
 .deployenroll-fingerprint p{margin:0;font-size:12.5px;color:var(--ink-2);}
@@ -1069,19 +1082,15 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .pathfield.is-static{
   align-items:center;background:var(--surface-2);
 }
-/* Let the path shrink while keeping the size readable. The `previewPath`
- * function shortens a path's middle, but character limits cannot guarantee
- * fit. Ellipsis clips any remaining overflow without removing the size. */
+/* The `previewPath` function shortens a path's middle, but character limits
+ * cannot guarantee fit. Ellipsis clips any remaining overflow. */
 .pathtext{
   flex:1 1 auto;min-width:0;font-family:var(--mono);font-size:14px;color:var(--ink-2);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
-.pathsize{
-  flex:none;font-family:var(--mono);font-size:14px;color:var(--muted);white-space:nowrap;
-}
 /* Keep room at the bar's end for App, whose `.word-switch` supplies a
  * 44px target. */
-.source-slot{flex:none;padding-right:8px;}
+.source-slot{display:flex;align-items:center;gap:8px;flex:none;padding-right:8px;}
 
 /* Reuse the explorer bar and give the frame the remaining height. The
  * framed app manages its own scrolling. */
@@ -1093,7 +1102,17 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .app-status{margin:auto 14px;}
 /* The preview's document, or its status centred, in the remaining area. */
 .preview-body{
-  flex:1 1 auto;min-height:0;display:flex;background:var(--surface-3);
+  position:relative;flex:1 1 auto;min-height:0;display:flex;background:var(--surface-3);
+}
+.file-body{position:relative;}
+/* The word over the viewer's frame until its first page is drawn. It stands
+ * for the whole area, so it is centred. It takes no taps. */
+.pdf-loading{
+  position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  pointer-events:none;font-size:14px;line-height:1.5;
+  /* As drawn: the screen's own ground and muted ink, covering the viewer's
+   * dark ground until the first page is drawn. */
+  background:var(--surface-3);color:var(--ink-2);
 }
 /* The in-app PDF viewer fills the document area, on the preview screen and
  * as a `.tex` file's App view. Its pages scroll inside the frame. The
@@ -1112,9 +1131,17 @@ details.tool.approval summary .toolname{color:var(--accent);}
 /* Keep dismiss targets at 44px in the banner's colour. Negative margins
  * prevent their height from enlarging short banners. */
 [data-dismiss]{
+  font:inherit;
   margin:-10px -8px -10px auto;flex:none;width:44px;height:44px;
+  margin-block:calc((1lh - 44px) / 2);
   display:inline-flex;align-items:center;justify-content:center;color:inherit;
 }
+/* A text button at the end of a message keeps its 44px target and takes one
+ * line of height, as the dismissal does. */
+.statusbanner > .btn--text{font-size:inherit;margin-block:calc((1lh - 44px) / 2);margin-right:-12px;}
+/* In a message the target ends at the box edge, inside the message's padding. */
+.statusbanner > [data-dismiss],.browse-error > [data-dismiss],.browse-notice > [data-dismiss]{margin-right:-12px;}
+[data-devices-error]{margin:0 0 10px;}
 [data-dismiss] .i{width:14px;height:14px;}
 
 /* Overlay the transparent checkbox on the full label so the word and
@@ -1140,6 +1167,7 @@ details.tool.approval summary .toolname{color:var(--accent);}
  * with a 22px circle, and override hidden display explicitly wherever
  * author display rules would defeat the browser's hidden rule. */
 .setting-switch{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line);}
+.setting-switch[hidden]{display:none;}
 .setting-words{flex:1;min-width:0;}
 .setting-word{font-size:15px;font-weight:600;}
 .setting-sub{font-size:12.5px;color:var(--muted);line-height:1.4;}
@@ -1151,10 +1179,18 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .setting-switch input:checked ~ .scripts-track{background:var(--accent);}
 .setting-switch input:checked ~ .scripts-track .scripts-knob{transform:translateX(18px);}
 .setting-switch input:focus-visible ~ .scripts-track{outline:2px solid var(--accent);outline-offset:2px;}
-.setting-head{display:flex;align-items:center;gap:2px;}
-.setting-help{position:relative;display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;margin:-10px 0;padding:0;border:0;background:none;color:var(--muted);font:600 13px/1 var(--sans);}
-.setting-help::after{content:'';position:absolute;width:22px;height:22px;border:1.5px solid currentColor;border-radius:50%;}
-.setting-help[aria-expanded="true"]{color:var(--accent);}
+/* The one ? (`helpButton`, views/parts.ts): a 22px ring in a 44px target at
+ * the right end of the first row of what it explains. The ring sits inside
+ * the content edge, and the negative block margins keep a short row such as
+ * a section heading at its own height. One style for the text behind it. */
+.help-btn{position:relative;flex:none;display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;margin:-11px 0;padding:0;border:0;background:none;color:var(--muted);font:600 13px/1 var(--sans);}
+.help-btn::after{content:'';position:absolute;width:22px;height:22px;border:1.5px solid currentColor;border-radius:50%;}
+.help-btn[aria-expanded="true"]{color:var(--accent);}
+.help-row{display:flex;align-items:center;gap:8px;}
+.help-row-main{flex:1;min-width:0;}
+.help-text{margin:2px 0 0;font-size:13px;line-height:1.45;color:var(--muted);}
+.help-slot{flex:none;display:flex;}
+.help-text[hidden],.help-slot[hidden]{display:none;}
 
 /* Formatted model bubbles use element structure from `renderMarkdown`
  * in views/markdown.ts. Disable plain-text `pre-wrap` so whitespace
@@ -1206,24 +1242,11 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .limit-row{display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px solid var(--line);min-height:calc(17px + 15px * 1.5 + 2 * 12.5px * 1.4);box-sizing:border-box;}
 .limit-ring{flex:none;display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;}
 .limits-refused{margin-top:6px;}
-.limits-check{display:flex;align-items:center;width:100%;min-height:44px;margin-top:2px;padding:0;border:0;background:none;text-align:left;font:13px/1.4 var(--sans);color:var(--muted);cursor:pointer;}
-.limits-check:disabled{cursor:default;}
-.limits-check .limits-again{color:var(--accent);font-weight:600;}
+.limits-line{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;margin-top:2px;font:13px/1.4 var(--sans);color:var(--muted);}
 
-/* Keep deploy audit details under one disclosure to shorten the card. */
-.deploycard-inventory{font-size:13.5px;color:var(--ink-2);}
-.deploycard-details summary{
-  display:flex;align-items:center;justify-content:space-between;min-height:44px;cursor:pointer;
-  font-size:13px;font-weight:600;color:var(--ink-2);list-style:none;
-}
-.deploycard-details summary::-webkit-details-marker{display:none;}
-.deploycard-details summary::after{content:'›';font-size:20px;line-height:1;transform:rotate(90deg);}
-.deploycard-details[open] summary::after{transform:rotate(-90deg);}
-.deploycard-details[open]{display:flex;flex-direction:column;gap:10px;padding-bottom:4px;}
 .deploycard .statusbanner{margin:0;}
 .deploystatus{display:flex;flex-direction:column;gap:8px;margin:0 14px 12px;}
 .deploycard-cause{margin-top:4px;font-size:12.5px;opacity:.85;overflow-wrap:anywhere;}
-.deploycard-details .deploycard-commit{margin-top:4px;}
 
 /* The operator requires full-column pairing fields and boxes within
  * screen margins, with at least three lines for the computer's text. */
@@ -1270,10 +1293,20 @@ details.tool.approval summary .toolname{color:var(--accent);}
 .file-body > .editor-host .cm-editor{height:100%;}
 .file-body > .md{
   flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;box-sizing:border-box;
-  padding:16px 18px 40px;font-size:16px;line-height:1.5;color:var(--ink);
+  padding:16px 18px 40px;font-size:calc(16px * var(--text-zoom, 1));line-height:1.5;color:var(--ink);
 }
-.file-body > .md h3{font-size:19px;}
-.file-body > .md h4{font-size:16.5px;}
+.file-body > .md h3{font-size:calc(19px * var(--text-zoom, 1));}
+.file-body > .md h4{font-size:calc(16.5px * var(--text-zoom, 1));}
+.file-body .md :is(h1, h2, h5, h6){font-size:calc(15.5px * var(--text-zoom, 1));}
+.file-body .md code{font-size:calc(12.5px * var(--text-zoom, 1));}
+.file-body .md pre code{font-size:calc(12px * var(--text-zoom, 1));}
+.file-body .md table{font-size:calc(13px * var(--text-zoom, 1));}
+/* Two fingers belong to text zoom. Repeated on everything inside, because
+ * the text scrolls in an inner element (and a code block or table in one
+ * further in), and a phone may read the rule only from the touched element
+ * out to the nearest element that scrolls. :where keeps it from outranking
+ * any rule there. */
+:is([data-file-body], [data-reader-scroll]), :where([data-file-body], [data-reader-scroll]) *{touch-action:pan-x pan-y;}
 /* Spaced like the chat's microphone row. No safe-area inset is added: the
  * operator rejected a thicker bar twice. */
 .edit-bar{
@@ -1287,15 +1320,11 @@ details.tool.approval summary .toolname{color:var(--accent);}
   left:calc(50% + 36px);right:14px;top:50%;transform:translateY(-50%);max-height:none;text-align:left;
 }
 .edit-bar[hidden]{display:none;}
-/* Undo sits where the App switch is, and only one of them shows. */
-.undo-btn{
-  flex:none;width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;
-  border:0;border-radius:11px;background:none;color:var(--accent);
-}
+.undo-btn{border:0;background:none;color:var(--accent);}
 .undo-btn .i{width:24px;height:24px;}
 .undo-btn[hidden],.word-switch[hidden]{display:none;}
 .file-line{display:flex;align-items:flex-start;}
-[data-file-lines] > .banner{margin:0;}
+[data-file-lines] > .statusbanner{margin:0;}
 .file-retry{
   display:block;width:100%;min-height:44px;padding:0 3px;border:0;background:none;
   font:inherit;text-align:left;
@@ -1315,5 +1344,6 @@ details.tool.approval summary .toolname{color:var(--accent);}
 @media (orientation:landscape) and (max-height:520px){
   [data-editor-screen] > .pathfield{display:none;}
   .edit-bar{padding:6px 14px;}
-  .edit-bar .dictate-button{flex-basis:40px;width:40px !important;height:40px !important;}
+  .edit-bar .dictate-button{flex-basis:40px;width:40px;height:40px;}
 }
+[data-limit-error-detail]{font-family:var(--mono);font-size:12px;color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere;-webkit-user-select:text;user-select:text;}

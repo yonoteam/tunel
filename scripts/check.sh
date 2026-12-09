@@ -101,7 +101,7 @@ pwa_row=(pwa-typecheck pwa-unit pwa-walkthrough pwa-build pwa-targets pwa-device
 
 # Select only a test file's own gates unless other suites read or import it,
 # avoiding stacks a test-only change cannot affect. For proto vectors, the
-# tunel-cp constants file, shared
+# tunel-cp constants and phone sentences files, shared
 # support, the device screen imported by the walkthrough and the fake harness
 # started by the pairing test, return 1 so `select_for_path` applies its general
 # rules, including `rust_row` and `pwa_row` selections. Also return 1 for tests
@@ -112,6 +112,7 @@ select_for_test_path() {
         crates/*/src/*) return 1 ;;
         crates/proto/tests/* | crates/tunel-cp/tests/fixtures/fake-claude.sh) return 1 ;;
         crates/tunel-cp/tests/constants.json) return 1 ;;
+        crates/tunel-cp/tests/phone-sentences.json) return 1 ;;
         crates/*/tests/*) select_gates cargo-fmt cargo-clippy cargo-test test-waits ;;
         pwa/test/device/*.test.ts) select_gates pwa-typecheck pwa-build pwa-device test-waits ;;
         pwa/test/walkthrough/fixtures/*) return 1 ;;
@@ -123,8 +124,7 @@ select_for_test_path() {
     esac
 }
 
-# Combine every matching rule (`;;&` continues matching). An unmatched path
-# selects every gate.
+# Combine every matching rule (`;;&` continues matching).
 select_for_path() {
     select_for_test_path "$1" && return
     local matched=0

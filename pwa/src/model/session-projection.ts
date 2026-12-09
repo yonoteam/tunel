@@ -1,9 +1,8 @@
 import type { SessionState } from '../views/types.js';
 import type { AppState } from './types.js';
 import { isLive } from '../state.js';
-import { conversationChannel, directChildren, descendants, nativeControls, unidentifiedOwnerOf } from './workspaces.js';
+import { directChildren, descendants, nativeControls, unidentifiedOwnerOf } from './workspaces.js';
 import { canRemoveConversation } from './removal.js';
-import { gapFor } from './trace.js';
 import { pendingHarnessModel, reportedHarnessModel } from './harness-model.js';
 import { rowsUnion, topLevelId } from './finished.js';
 
@@ -56,8 +55,6 @@ export function projectSession(input: SessionProjectionInput): SessionState {
     ...(nativeCancellation !== undefined ? { cancellation: nativeCancellation } : {}),
     owner: trustedOwner ? { id: trustedOwner.id, name: trustedOwner.name, scope: row.execution_scope } : null,
   } : undefined;
-  const openGap = gapFor(trace, conversationChannel(modelId));
-  const nativeGap = gapFor(trace, `native-unattributed/${modelId}`);
   // Use the same reported value for the title and pending-switch decision.
   const reported = reportedHarnessModel(row, trace.harnessModels, modelId);
   const switchingTo = pendingHarnessModel(lifecycle.harnessModelSwitches.get(modelId), reported);
@@ -70,13 +67,12 @@ export function projectSession(input: SessionProjectionInput): SessionState {
     canRemove: row !== undefined && link.connState === 'live' && canRemoveConversation(row, rows),
     removal, bulkRemoval, allModels: rows, bulkConnected: link.connState === 'live',
     stopping: row?.stopping === true, display, frames: input.frames, coordinatorMessages: trace.coordinatorMessages,
-    gap: openGap ? { count: openGap.count } : null,
     stop: lifecycle.stops.get(unidentifiedOf ?? trustedOwner?.id ?? modelId) ?? null,
     resume: isNative ? null : lifecycle.resumes.get(modelId) ?? null,
     chat: chat.chats.get(modelId) ?? null,
     // The view takes a mutable map, so never expose the model's readonly map.
     approvals: new Map(approvals.byModel.get(modelId) ?? []),
-    draft: chat.drafts.get(modelId), stoppedAt: row?.last_activity, dir: row?.dir,
+    draft: chat.drafts.get(modelId), dir: row?.dir,
     harness: row?.harness ?? unidentifiedOwner?.harness, harnessModel: reported,
     ...(row?.provider !== undefined ? { provider: row.provider } : {}),
     ...(switchingTo !== null ? { switchingTo } : {}),
@@ -87,7 +83,6 @@ export function projectSession(input: SessionProjectionInput): SessionState {
     spawnedPaneAvailable: corroboratedIndependent || immediateChildren.length > 0
       || finishedTotal > 0 || hasUnidentified,
     spawnedPane: { children: immediateChildren, unidentified: hasUnidentified,
-      gap: nativeGap ? { count: nativeGap.count } : null,
       finished: { total: finishedTotal, failed: row?.failed_children ?? 0, topId: finishedTop,
         phase: finishedWalk?.phase ?? 'idle', rows: finishedRows,
         ...(finishedWalk?.next !== undefined ? { next: finishedWalk.next } : {}) } },

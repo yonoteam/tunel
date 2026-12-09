@@ -36,7 +36,6 @@ async function thinkThenAnswer(phone: Phone): Promise<void> {
   const rawBefore = phone.all('[data-raw]').map((r) => r.textContent);
   say(phone, 'think-slowly');
   await phone.until('the gears turn while the model thinks', () => gears(phone)?.hidden === false, 20000);
-  // A contentless thinking signal must not add an unrecognised-record row.
   expect(phone.all('[data-raw]').map((r) => r.textContent)).toEqual(rawBefore);
   expect(phone.screen()).not.toContain('thinking_tokens');
   expect(gears(phone)?.getAttribute('aria-label')).toBe('Thinking');

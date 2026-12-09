@@ -17,14 +17,12 @@ import { story } from './story.js';
 import { Phone } from './phone.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { testWindow } from '../helpers/test-window.js';
+import { WHEEL_ROW_PX } from '../../src/views/model-wheel.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-/** Mirror `WHEEL_ROW_PX` in `views/model-wheel.ts`, in pixels. */
-const ROW_PX = 44;
-
-const NOT_OFFERED = 'That model is no longer available. Pick another.';
+const NOT_OFFERED = 'wheel-stale not started: that model is no longer available. Pick another.';
 
 /** Keep helpers local or import a plain module. Importing a test file
  * registers its stories a second time. */
@@ -36,7 +34,6 @@ async function openPicker(phone: Phone, folder: string): Promise<void> {
   phone.typeInto('[data-new-dir]', folder);
 }
 
-/** The helper preserves displayed top-to-bottom order when reading model IDs. */
 function rows(phone: Phone): (string | null)[] {
   return phone.all('[data-wheel-row]').map((b) => b.getAttribute('data-wheel-row'));
 }
@@ -117,20 +114,49 @@ function residentCount(phone: Phone): number {
 }
 
 
-runIf('the Claude Code wheel lists its four models alphabetically, opens on opus, and an untouched launch runs opus', async () => {
+/** Claude 2.1.332's catalogue (`crates/tunel-cp/tests/fixtures/claude-catalog-2.1.332.json`),
+ * as the wheel orders it: by display name. Each row is `[value, display name]`. */
+const CLAUDE_BY_NAME: readonly (readonly [string, string])[] = [
+  ['claude-fable-5', 'Fable 5'],
+  ['claude-fable-5-1', 'Fable 5.1'],
+  ['fable', 'Fable 5.2'],
+  ['claude-haiku-4-5-20251001', 'Haiku 4.5'],
+  ['haiku', 'Haiku 5.5'],
+  ['claude-opus-4-6', 'Opus 4.6'],
+  ['claude-opus-4-7', 'Opus 4.7'],
+  ['claude-opus-4-8', 'Opus 4.8'],
+  ['claude-opus-5', 'Opus 5'],
+  ['opus', 'Opus 5.5'],
+  ['claude-sonnet-4-6', 'Sonnet 4.6'],
+  ['claude-sonnet-5', 'Sonnet 5'],
+  ['sonnet', 'Sonnet 5.5'],
+];
+
+function names(phone: Phone): string[] {
+  return phone.all('[data-wheel-row]').map((b) => (b.textContent ?? '').trim());
+}
+
+function centredName(phone: Phone): string {
+  return (phone.$('[data-wheel-row][data-centred]')?.textContent ?? '').trim();
+}
+
+runIf('the Claude Code wheel shows Claude\'s models by name, opens on Opus 5.5, and an untouched launch runs opus', async () => {
   await story('launch-wheel-claude-default', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
     await openPicker(phone, 'wheel-claude');
     await choose(phone, 'claude-code');
 
-    expect(rows(phone), 'the rows are not the four aliases in alphabetical order')
-      .toEqual(['fable', 'haiku', 'opus', 'sonnet']);
-    // A fresh stack has no recent models and must not draw a recent separator.
+    expect(names(phone), 'the rows are not Claude\'s display names in order')
+      .toEqual(CLAUDE_BY_NAME.map(([, name]) => name));
+    expect(rows(phone), 'a row does not carry its catalogue value')
+      .toEqual(CLAUDE_BY_NAME.map(([value]) => value));
     expect(firstOtherIndex(phone), 'a separator was drawn with no recent model').toBe(-1);
-    // Deliberate choice: Opus is preselected.
+    // Deliberate choice: Claude's default, Opus 5.5, is preselected.
     expect(centred(phone)).toBe('opus');
-    expect(scroller(phone).scrollTop, 'the band is not on opus').toBe(2 * ROW_PX);
+    expect(centredName(phone)).toBe('Opus 5.5');
+    const opusAt = CLAUDE_BY_NAME.findIndex(([value]) => value === 'opus');
+    expect(scroller(phone).scrollTop, 'the band is not on Opus 5.5').toBe(opusAt * WHEEL_ROW_PX);
 
     const modelId = await launch(phone);
     // Check the persisted launch choice: the fake also reports opus without
@@ -145,6 +171,49 @@ runIf('the Claude Code wheel lists its four models alphabetically, opens on opus
 }, 90000);
 
 
+/** The helper refreshes the Claude offer until the newly recorded recent
+ * model appears first. The server can record recency after acknowledgement.
+ * Switch through Codex because selecting the already active Claude row sends
+ * no request. */
+async function chooseClaudeUntilFirst(phone: Phone, first: string): Promise<void> {
+  let asked = false;
+  await phone.until(`the Claude wheel opens with ${first} first`, () => {
+    const drawn = rows(phone);
+    if (drawn[0] === first) return true;
+    if (!asked || drawn.length > 0) {
+      asked = true;
+      phone.tap('[data-harness="codex"]');
+      phone.tap('[data-harness="claude-code"]');
+    }
+    return false;
+  }, 30000);
+}
+
+runIf('the wheel opens on a saved recent, by name, and a launch carries its exact id', async () => {
+  await story('launch-wheel-claude-recent', async (stack) => {
+    const phone = new Phone(stack);
+    await phone.open();
+    await openPicker(phone, 'wheel-claude-recent-one');
+    await choose(phone, 'claude-code');
+    expect(centredName(phone), 'with no recent model the wheel did not open on Opus 5.5').toBe('Opus 5.5');
+
+    phone.tap('[data-wheel-row="claude-opus-4-8"]');
+    await phone.until('Opus 4.8 is in the band', () => centredName(phone) === 'Opus 4.8');
+    const modelId = await launch(phone);
+    expect(registryModel(stack, modelId), 'the launch did not carry the exact id').toBe('claude-opus-4-8');
+
+    phone.tap('[data-back]');
+    await phone.until('the landing is back', () => phone.$('[data-new-resident]'), 10000);
+    await openPicker(phone, 'wheel-claude-recent-two');
+    await chooseClaudeUntilFirst(phone, 'claude-opus-4-8');
+    expect(names(phone)[0], 'the recent model is not first by name').toBe('Opus 4.8');
+    expect(firstOtherIndex(phone), 'the separator is not below the recent model').toBe(1);
+    expect(centred(phone), 'the wheel did not open on the saved recent').toBe('claude-opus-4-8');
+    expect(centredName(phone)).toBe('Opus 4.8');
+  });
+}, 120000);
+
+
 runIf('a Codex model launched, then one switched to, open the wheel next time, newest first', async () => {
   await story('launch-wheel-recent-first', async (stack) => {
     const phone = new Phone(stack);
@@ -156,7 +225,6 @@ runIf('a Codex model launched, then one switched to, open the wheel next time, n
     expect(rows(phone)).toEqual(alphabetical);
     expect(centred(phone), 'the wheel did not open on the first model Codex listed').toBe('gpt-5-fake');
 
-    // A row tap must update the centered selection used by launch.
     phone.tap('[data-wheel-row="kappa-fake"]');
     await phone.until('kappa-fake is in the band', () => centred(phone) === 'kappa-fake');
     const first = await launch(phone);
@@ -178,7 +246,11 @@ runIf('a Codex model launched, then one switched to, open the wheel next time, n
     await phone.until('the session screen is open', () => phone.$('[data-chat]'));
     phone.tap(`[data-model-picker="${first}"]`);
     await phone.until('the model sheet opens', () => phone.$(`[data-model-sheet="${first}"]`), 5000);
-    phone.tap('[data-harness-model="zeta-fake"]');
+    phone.tap('[data-model-sheet] [data-wheel-row="zeta-fake"]');
+    await phone.until('zeta-fake is in the band',
+      () => phone.$('[data-model-sheet] [data-wheel-row][data-centred]')?.getAttribute('data-wheel-row') === 'zeta-fake',
+      5000);
+    phone.tap('[data-model-sheet] [data-model-sheet-switch]');
     await phone.until('the sheet closes', () => phone.$('[data-model-sheet-wrap]') === null, 5000);
     // The switch applies at `turn/start`. Chat processed before the switch
     // misses it, so subsequent attempts send another message.
@@ -219,9 +291,9 @@ runIf('a render while the wheel is turned keeps the same wheel, its position and
     // Move away from initial opus so reconstruction and recentering can
     // be detected by position as well as node identity.
     const wheel = scroller(phone);
-    wheel.scrollTop = 3 * ROW_PX;
+    wheel.scrollTop = 3 * WHEEL_ROW_PX;
     wheel.dispatchEvent(new Event('scroll'));
-    await phone.until('sonnet is in the band', () => centred(phone) === 'sonnet');
+    await phone.until('Haiku 4.5 is in the band', () => centred(phone) === 'claude-haiku-4-5-20251001');
 
     const other = await stack.startResident('other');
     await phone.until('the new resident is on the activity map', () => phone.activityState(other) !== undefined, 20000);
@@ -235,8 +307,8 @@ runIf('a render while the wheel is turned keeps the same wheel, its position and
     await phone.until('a later heartbeat arrives', () => heartbeat() > seen, 10000);
 
     expect(phone.$('[data-model-wheel]'), 'the wheel was rebuilt by a render').toBe(wheel);
-    expect(wheel.scrollTop, 'a render moved the wheel').toBe(3 * ROW_PX);
-    expect(centred(phone), 'a render moved the band').toBe('sonnet');
+    expect(wheel.scrollTop, 'a render moved the wheel').toBe(3 * WHEEL_ROW_PX);
+    expect(centred(phone), 'a render moved the band').toBe('claude-haiku-4-5-20251001');
   });
 }, 90000);
 

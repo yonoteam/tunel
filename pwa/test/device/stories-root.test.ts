@@ -48,10 +48,10 @@ runIf('the root card is approved with the slide and the deploy PIN at iPhone met
     await screen.assertTextInsideItsBox('[data-root-command]');
     await screen.assertTextInsideItsBox('[data-root-cwd]');
     expect(await screen.page.locator('[data-root-command]').first().innerText()).toContain('"echo a\\u202eb"');
-    expect(await screen.page.locator('[data-root-title]').first().innerText()).toBe('A session asks to run as root');
+    expect(await screen.page.locator('[data-root-title]').first().innerText()).toBe('A resident asks to run as root');
 
-    const decline = await screen.box('[data-root-decline]');
-    expect(decline.height, 'Decline is a finger target').toBeGreaterThanOrEqual(44);
+    const decline = await screen.box('[data-root-decline] [data-slider-knob]');
+    expect(decline.height, 'the decline knob is a finger target').toBeGreaterThanOrEqual(44);
     const knob = await screen.box('[data-root-slide] [data-slider-knob]');
     expect(knob.height, 'the root slide knob is a finger target').toBeGreaterThanOrEqual(44);
     expect(knob.width, 'the root slide knob is a finger target').toBeGreaterThanOrEqual(44);
@@ -81,7 +81,9 @@ runIf('the root card is approved with the slide and the deploy PIN at iPhone met
       .toBeGreaterThanOrEqual(16);
     await screen.type('[data-root-pin]', '4242');
     await screen.shot('root-card-armed');
-    await screen.tap('Confirm PIN and run');
+    const go = await screen.box('[data-root-submit]');
+    expect(go.height, 'the confirm arrow is a finger target').toBeGreaterThanOrEqual(44);
+    await screen.page.touchscreen.tap(go.x + go.width / 2, go.y + go.height / 2);
 
     await screen.waitForSelector('[data-root-result="ran"]', 30_000);
     expect(await screen.text()).toContain('Ran as root. Exit status 0.');

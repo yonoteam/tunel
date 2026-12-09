@@ -27,8 +27,8 @@ use super::{StartFailure, HARNESS_NOT_RUNNABLE};
 /// Builds the `harness_failed` trace record for a harness that could not be
 /// executed at all, followed by the `Exited` message that ends the unit.
 ///
-/// The record names the binary under `harness_bin`, the key the launch spec,
-/// the shim's flag and Claude's record also use. A `claude_bin` key would make
+/// The record names the binary under `harness_bin`, the key the launch spec
+/// and the shim's flag also use. A `claude_bin` key would make
 /// a Codex resident's failure read `claude_bin: /usr/bin/codex`, naming a
 /// setting that does not exist for Codex. The operator's config keys remain
 /// `claude_bin` and `codex_bin`, one per harness: the record names the program

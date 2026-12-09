@@ -22,3 +22,4 @@ pub mod wg_enroll;
 pub mod ws;
 
 pub use app::{serve, App, Served};
+pub mod deploy_decline;

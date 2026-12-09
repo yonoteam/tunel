@@ -15,7 +15,6 @@ pub fn lock_path(conf: &Path) -> PathBuf {
     proto::lockfile::sibling(conf, ".lock")
 }
 
-/// The returned guard holds the exclusive writer lock until it is dropped.
 pub fn hold(conf: &Path) -> anyhow::Result<proto::lockfile::FileLock> {
     proto::lockfile::exclusive(&lock_path(conf), true)
 }

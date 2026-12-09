@@ -561,6 +561,12 @@ fn claude_correlated_echo_acceptance_requires_an_allowlisted_exact_version() {
     assert!(!mcp::claude_correlated_echo_acceptance_enabled(Some(
         "2.1.312-nightly"
     )));
+    assert!(mcp::claude_correlated_echo_acceptance_enabled(Some(
+        "2.1.332"
+    )));
+    assert!(!mcp::claude_correlated_echo_acceptance_enabled(Some(
+        "2.1.331"
+    )));
 }
 
 #[test]

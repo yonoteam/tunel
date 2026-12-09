@@ -144,8 +144,7 @@ impl Cp {
         let persisted = self.registry.with(|registry| {
             Ok(registry.batch_native_startup_projection(|registry| {
                 // Projects parents before children, whatever the order of the
-                // hashed child keys. A pass that projects nothing ends the
-                // loop.
+                // hashed child keys.
                 while !pending.is_empty() {
                     let before = pending.len();
                     let mut waiting = Vec::new();
@@ -309,9 +308,6 @@ impl Cp {
         Ok(())
     }
 
-    /// Appends one harness record to the named child's channel when the key
-    /// is bound and not retired, and to the owner's unidentified channel
-    /// otherwise.
     pub(super) fn on_native_record(
         &self,
         owner: &str,
@@ -385,7 +381,7 @@ impl Cp {
     /// (no record states how it ended), and its messages are appended to its
     /// own conversation with the harness's timestamps. An agent that already
     /// has a binding is skipped, because its live records are already on its
-    /// channel. At most `MAX_BACKFILL_CHILDREN` are imported. An unreadable
+    /// channel. An unreadable
     /// file is logged or skipped and never fails the pick-up.
     pub(super) fn backfill_claude_children(
         &self,
@@ -613,7 +609,6 @@ impl Cp {
     }
 }
 
-/// Maps a reported state to the lifecycle event for a binding in `current`.
 /// A child the harness reports running again after it settled is a follow-up
 /// in the same conversation, so it gets a new generation, not a second row.
 fn lifecycle_event(

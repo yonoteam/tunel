@@ -175,7 +175,6 @@ impl Inner {
     }
 }
 
-/// All clones share the same pairing state.
 #[derive(Clone, Default)]
 pub struct PairingSessions {
     inner: Arc<Mutex<Inner>>,
@@ -263,7 +262,6 @@ fn canonical(ip: IpAddr) -> IpAddr {
     ip.to_canonical()
 }
 
-/// Only hosts 2 through 254 in the configured `/24` are device addresses.
 /// Exclude the network, server and broadcast addresses.
 pub fn is_device_address(ip: IpAddr, subnet_base: &str) -> bool {
     let text = canonical(ip).to_string();
@@ -277,8 +275,6 @@ pub fn is_device_address(ip: IpAddr, subnet_base: &str) -> bool {
 }
 
 impl PairingSessions {
-    /// Refuse while an unpaired, unexpired session is open. Replace a paired
-    /// or expired session.
     pub fn open(
         &self,
         peer: IpAddr,
@@ -329,7 +325,6 @@ impl PairingSessions {
 
     /// Capture the session generation when a connection begins and pass it
     /// back to [`Self::submit`], preventing admission into a later session.
-    /// Return `None` when no session is open.
     pub fn generation(&self, now: Instant) -> Option<u64> {
         let mut inner = lock(&self.inner);
         inner.expire(now);

@@ -4,7 +4,7 @@
 import { test, expect, describe } from 'vitest';
 import { initialState, apply } from '../../src/model/app-model.js';
 import { harnessModelEvent, initialLifecycle } from '../../src/model/lifecycle.js';
-import { pendingHarnessModel } from '../../src/model/harness-model.js';
+import { pendingHarnessModel, expireModelSwitch } from '../../src/model/harness-model.js';
 import type { ConnEvent } from '../../src/conn.js';
 import type { AppState } from '../../src/model/types.js';
 
@@ -88,5 +88,24 @@ describe('and what it is for', () => {
     const sw = s.lifecycle.harnessModelSwitches.get('m1');
     expect(pendingHarnessModel(sw, 'claude-opus-5')).toBe('sonnet');
     expect(pendingHarnessModel(sw, 'claude-sonnet-5')).toBeNull();
+  });
+});
+
+describe('expiring a switch outcome', () => {
+  const busy = (modelId: string, nonce: string) =>
+    ({ ...ev('acknowledged', { result: 'busy' }), modelId, nonce });
+
+  test('removes the outcome carrying that nonce', () => {
+    let s = harnessModelEvent(initialLifecycle, busy('m1', 'a'), undefined);
+    s = expireModelSwitch(s, 'a');
+    expect(s.harnessModelSwitches.has('m1')).toBe(false);
+  });
+
+  test('a newer switch keeps its outcome when an older timer fires', () => {
+    let s = harnessModelEvent(initialLifecycle, busy('m1', 'a'), undefined);
+    s = harnessModelEvent(s, { ...ev('pending'), nonce: 'b' }, undefined);
+    const after = expireModelSwitch(s, 'a');
+    expect(after).toBe(s);
+    expect(after.harnessModelSwitches.get('m1')?.nonce).toBe('b');
   });
 });

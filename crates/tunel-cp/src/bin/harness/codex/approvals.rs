@@ -95,6 +95,16 @@ const ACCEPT: &str = "accept";
 /// expiry and a decline reach the server as the same word, which is why
 /// `EXPIRY_CORRECTION` exists.
 const DECLINE: &str = "decline";
+/// The decision word that refuses and also interrupts the turn.
+const CANCEL: &str = "cancel";
+
+/// The `kind` of a command approval that an administrator's managed rule
+/// holds for a person.
+///
+/// Codex accepts only a one-time decision for it: `accept`, `decline` or
+/// `cancel`, never `acceptForSession` or an amendment. It is sent only to a
+/// client that declared `requiredHumanApproval` at `initialize`.
+const HUMAN_COMMAND: &str = "humanCommand";
 
 /// Whether this is Codex's measured approval wrapper around a call to the
 /// private Tunel MCP bridge, rather than an MCP server's own elicitation.
@@ -156,6 +166,46 @@ const EXPIRY_CORRECTION: &str = "[tunel] The decline you just received was autom
 struct Outstanding {
     id: Value,
     method: String,
+    /// Present only for a managed checkpoint, whose replies are restricted.
+    human: Option<HumanCheckpoint>,
+}
+
+/// A command approval of kind `humanCommand`, and the decision words the
+/// server listed for it in `availableDecisions`.
+#[derive(Debug, Clone, PartialEq)]
+struct HumanCheckpoint {
+    available: Vec<String>,
+}
+
+impl HumanCheckpoint {
+    fn of(method: &str, params: &Value) -> Option<Self> {
+        if method != COMMAND_APPROVAL || params["kind"] != HUMAN_COMMAND {
+            return None;
+        }
+        let available = params["availableDecisions"]
+            .as_array()
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self { available })
+    }
+
+    /// The refusal word: `decline` when the server offers it, otherwise
+    /// `cancel` when that is offered. A server that lists neither, or no list
+    /// at all, gets `decline`, the word its schema always accepts here.
+    fn refusal(&self) -> &'static str {
+        let offers = |word: &str| self.available.iter().any(|w| w == word);
+        if !offers(DECLINE) && offers(CANCEL) {
+            CANCEL
+        } else {
+            DECLINE
+        }
+    }
 }
 
 /// tunel's id for a request, derived from the protocol's id and prefixed with
@@ -197,8 +247,6 @@ fn text(params: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Only the named fields, and only those the server sent.
-///
 /// A projection rather than the params as they arrived, because the card is
 /// the screen on which a person grants authority, and it should show only
 /// fields chosen for it. `threadId` and `turnId` are deliberately dropped:
@@ -292,6 +340,13 @@ pub fn to_card(epoch: &str, id: &Value, method: &str, params: &Value) -> Option<
     match method {
         COMMAND_APPROVAL => {
             let input = projected(params, &["command", "cwd", "commandActions"]);
+            // A managed checkpoint takes only a one-time decision, so its card
+            // offers Allow and Decline and no session scope.
+            let suggestions = if HumanCheckpoint::of(method, params).is_some() {
+                Vec::new()
+            } else {
+                vec![json!(SESSION_OFFER)]
+            };
             Some(ApprovalRequest {
                 request_id,
                 tool_use_id,
@@ -302,7 +357,7 @@ pub fn to_card(epoch: &str, id: &Value, method: &str, params: &Value) -> Option<
                 card: ApprovalCard::Permission {
                     input: input.clone(),
                 },
-                suggestions: vec![json!(SESSION_OFFER)],
+                suggestions,
                 input,
             })
         }
@@ -385,10 +440,21 @@ pub fn to_card(epoch: &str, id: &Value, method: &str, params: &Value) -> Option<
 /// Every question accepts typed words (`is_other`), because the answer goes
 /// back as an ordinary message that can hold any text, and a question sent
 /// with `options: null` has nothing to tap.
+///
+/// A message moderation withheld (`display.mode` `hide` or `block`) raises no
+/// card: its questions are part of the withheld answer, and a card would show
+/// them. `show`, or no `display`, leaves the message as it was sent.
 fn async_question_card(epoch: &str, item: &Value) -> Option<ApprovalRequest> {
     if item.get("type").and_then(Value::as_str) != Some("agentMessage")
         || item.get("delivery").and_then(Value::as_str) != Some("async")
     {
+        return None;
+    }
+    if matches!(
+        item.pointer("/moderation/display/mode")
+            .and_then(Value::as_str),
+        Some("hide" | "block")
+    ) {
         return None;
     }
     let id = present(item, "id")?;
@@ -613,9 +679,6 @@ struct Undeliverable {
     question: Option<usize>,
 }
 
-/// Files one string under the question at `at`, or records that it could not
-/// be filed.
-///
 /// A question with no `id` has no slot in this response, and no other address
 /// exists. The answer is dropped rather than filed under another question's
 /// id.
@@ -665,9 +728,22 @@ fn to_reply_reporting(
     method: &str,
     decision: &Decision,
     input: &Value,
+    human: Option<&HumanCheckpoint>,
 ) -> (Value, Vec<Undeliverable>) {
     let mut undeliverable = Vec::new();
     let value = match method {
+        // A managed checkpoint refuses `acceptForSession`, so every allow is
+        // the one-time `accept`, including a session offer returned by a
+        // device that drew an older card.
+        COMMAND_APPROVAL if human.is_some() => {
+            let word = match decision {
+                Decision::Allow { .. } => ACCEPT,
+                Decision::Declined | Decision::Expired | Decision::Answer { .. } => {
+                    human.map_or(DECLINE, HumanCheckpoint::refusal)
+                }
+            };
+            json!({ "decision": word })
+        }
         COMMAND_APPROVAL | FILE_CHANGE_APPROVAL => {
             let word = match decision {
                 Decision::Allow {
@@ -741,12 +817,13 @@ impl CodexApprovals {
         }
     }
 
-    fn remember(&self, key: &str, id: &Value, method: &str) {
+    fn remember(&self, key: &str, id: &Value, method: &str, human: Option<HumanCheckpoint>) {
         self.outstanding.lock().expect("outstanding").insert(
             key.to_string(),
             Outstanding {
                 id: id.clone(),
                 method: method.to_string(),
+                human,
             },
         );
     }
@@ -863,7 +940,12 @@ impl Approvals for CodexApprovals {
                 request.description.as_deref().unwrap_or("")
             ));
         }
-        self.remember(&request.request_id, id, method);
+        self.remember(
+            &request.request_id,
+            id,
+            method,
+            HumanCheckpoint::of(method, params),
+        );
         session.emit(ShimToCp::ApprovalRequested {
             model_id: session.model_id(),
             request: Box::new(request),
@@ -874,7 +956,12 @@ impl Approvals for CodexApprovals {
     fn on_notification(&self, session: &Session, method: &str, params: &Value) -> Handled {
         if method == "item/completed" {
             if let Some(request) = async_question_card(&self.epoch, &params["item"]) {
-                self.remember(&request.request_id, &params["item"]["id"], ASYNC_QUESTION);
+                self.remember(
+                    &request.request_id,
+                    &params["item"]["id"],
+                    ASYNC_QUESTION,
+                    None,
+                );
                 session.emit(ShimToCp::ApprovalRequested {
                     model_id: session.model_id(),
                     request: Box::new(request),
@@ -925,7 +1012,12 @@ impl Approvals for CodexApprovals {
         if outstanding.method == ASYNC_QUESTION {
             return self.answer_async_question(session, request_id, decision, input);
         }
-        let (reply, undeliverable) = to_reply_reporting(&outstanding.method, decision, input);
+        let (reply, undeliverable) = to_reply_reporting(
+            &outstanding.method,
+            decision,
+            input,
+            outstanding.human.as_ref(),
+        );
         if !undeliverable.is_empty() {
             // Only the shim can detect that part of the operator's decision had no
             // slot in the response this protocol accepts. The control plane's

@@ -158,7 +158,6 @@ runIf('a question with nothing to tap is answerable with a thumb, in both of its
       'secret-answer-received', 'question-card-secret', true,
     );
 
-    // Adding the secret note must not change the field, font or Send dimensions.
     expect(secret.fieldHeight, 'the secret field is the size the plain one is')
       .toBeCloseTo(plain.fieldHeight, 1);
     expect(secret.fontPx, 'the secret field is the size the plain one is')
@@ -313,7 +312,6 @@ runIf('a card that can be tapped or typed into offers both without crowding eith
       const [rTabs, rSpaces, rField, rSend] = await rects(screen, [tabs, spaces, field, send]);
       assertApart(rTabs!, 'the Tabs option', rSend!, 'Send');
       assertApart(rSpaces!, 'the Spaces option', rSend!, 'Send');
-      // Keep the field below the option row and Send below the field.
       expect(rField!.y, 'the field is drawn above the options it belongs beside')
         .toBeGreaterThanOrEqual(Math.max(rTabs!.y, rSpaces!.y));
       expect(rSend!.y, 'Send is drawn above the field it sends')
@@ -457,6 +455,6 @@ runIf('three questions and the note box under them fit the phone, and the note f
       .toBeGreaterThan(rAnswer!.height);
 
     const said = await screen.text();
-    expect(said, 'the note is in the trace as a note').toContain(`note: ${NOTE}`);
+    expect(said, 'the note is in the trace as a note').toContain(`Note: ${NOTE}`);
   });
 }, 300_000);

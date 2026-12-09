@@ -441,7 +441,7 @@ impl ResidentSafety {
         })
     }
 
-    /// Takes the shared admission leases. Held through lifecycle writes and
+    /// Held through lifecycle writes and
     /// the final launch decision, they keep a replacement daemon from starting
     /// in between. The lock attempt does not block: a waiting startup turns a
     /// new command into the ordinary safety refusal instead of delaying it.

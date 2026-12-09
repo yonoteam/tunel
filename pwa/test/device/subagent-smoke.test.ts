@@ -51,16 +51,15 @@ runIf(`a live ${harness} parent's sub-agents reach the phone apart from it`, asy
     // remaining evidence before its final assertion.
     await screen.waitFor(async () => {
       dots = await rows.locator('[data-status-dot]').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-status-dot')));
-      return dots.length >= 2 && dots.every((d) => d === 'inactive');
+      return dots.length >= 2 && dots.every((d) => d === 'finished');
     }, 'two finished child rows', 240_000).catch(() => {});
     seen.children = dots.length;
     seen.dots = dots;
     seen.unidentified = await page.locator('[data-spawned-unidentified]').count();
     if (dots.length !== 2) findings.push(`expected two child rows, saw ${dots.length}`);
-    if (!dots.every((d) => d === 'inactive')) findings.push(`children not all finished: ${dots.join(',')}`);
+    if (!dots.every((d) => d === 'finished')) findings.push(`children not all finished: ${dots.join(',')}`);
     await screen.shot('spawned-pane');
 
-    // Check child reply channels separately from the parent's channel.
     const parentText = channelText(stack.dir, `trace/${ownerId}`);
     const ids = await rows.evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-spawned-child')!));
     for (const [index, id] of ids.entries()) {
@@ -74,7 +73,7 @@ runIf(`a live ${harness} parent's sub-agents reach the phone apart from it`, asy
       // Unrecognized records render as raw JSON and can indicate a changed
       // harness protocol.
       const raw = await page.locator('[data-tail] [data-raw]').count();
-      if (raw > 0) findings.push(`${id}: ${raw} unrecognised record(s) on screen`);
+      if (raw > 0) findings.push(`${id}: ${raw} unknown record(s) on screen`);
       await page.locator('[data-back]').tap();
       await page.locator('[data-session-pane="spawned"][aria-selected="true"]').waitFor();
     }

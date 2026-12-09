@@ -110,6 +110,7 @@ pub const FILE_LISTING: &str = "file_listing";
 pub const FILE_WINDOW: &str = "file_window";
 pub const FOUND_TRANSCRIPT: &str = "found_transcript";
 pub const PREVIEW_READY: &str = "preview_ready";
+pub const PREVIEW_REFUSED: &str = "preview_refused";
 pub const COMPACT_ACK: &str = "compact_ack";
 pub const HARNESS_MODEL_ACK: &str = "harness_model_ack";
 /// Request, device to control plane, on `control`, signed: list the models one
@@ -158,13 +159,11 @@ pub enum PayloadError {
         expected: &'static [&'static str],
         part: Option<u32>,
     },
-    /// The frame carries a different kind's body.
     #[error("a {expected:?} body cannot be read from a {actual:?} frame")]
     WrongKind {
         expected: &'static [&'static str],
         actual: String,
     },
-    /// The frame carries no body at all.
     #[error("a {expected:?} frame carried no body")]
     NoBody { expected: &'static [&'static str] },
     /// A field was absent where required, or present with the wrong type.
@@ -203,7 +202,7 @@ pub trait ServerPayload: Serialize + Sized + for<'de> Deserialize<'de> {
     const KINDS: &'static [&'static str];
 
     /// Field checks `serde` cannot express, such as emptiness, which concerns
-    /// a value rather than a type. The default checks nothing.
+    /// a value rather than a type.
     fn check(&self) -> Result<(), PayloadError> {
         Ok(())
     }
@@ -366,7 +365,7 @@ pub struct ChatAck {
     #[serde(default)]
     pub model_id: String,
     pub nonce: String,
-    /// Whether the message was delivered. Absent reads as not delivered, the
+    /// Absent reads as not delivered, the
     /// safe default: a message the device wrongly shows as delivered is text
     /// the operator has lost.
     #[serde(default)]
@@ -433,6 +432,18 @@ pub struct Entry {
     pub modified: u64,
 }
 
+/// Closed refusal words for choosing a launch folder. Error prose remains on
+/// the wire for older clients and for details unknown to a newer client.
+pub mod browse_refusal {
+    pub const OUTSIDE: &str = "outside";
+    pub const MISSING: &str = "missing";
+    pub const NOT_A_FOLDER: &str = "not_a_folder";
+    pub const UNREADABLE: &str = "unreadable";
+    pub const NOT_SET_UP: &str = "not_set_up";
+    pub const BUSY: &str = "busy";
+    pub const ALL: &[&str] = &[OUTSIDE, MISSING, NOT_A_FOLDER, UNREADABLE, NOT_SET_UP, BUSY];
+}
+
 /// One directory as shown to a device choosing where to launch, and, on the
 /// same kind, the answer to a failed browse.
 ///
@@ -473,6 +484,13 @@ pub struct Listing {
         skip_serializing_if = "Option::is_none"
     )]
     pub error: Option<String>,
+    /// A refusal word. Absent on success and from older servers.
+    #[serde(
+        default,
+        deserialize_with = "absent_or_typed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<String>,
     /// The browse this answers. A device that sent no nonce receives none: an
     /// invented one would match no request the device made.
     #[serde(
@@ -508,7 +526,7 @@ impl ServerPayload for Heartbeat {
     const KINDS: &'static [&'static str] = &[HEARTBEAT];
 }
 
-/// The maximum length of a native task label. A label is one short path
+/// A label is one short path
 /// component, not a path or free text.
 pub const MAX_NATIVE_TASK_LABEL_BYTES: usize = 64;
 
@@ -786,15 +804,33 @@ pub struct ModelRow {
     /// from the current value would be a guess shown as a fact about what the
     /// operator is paying for.
     ///
-    /// Fixed for a resident's lifetime, so it never changes the map's bytes.
+    /// May change once in a resident's lifetime: from the fallback the shim
+    /// offers at spawn to the catalogue its harness answers with, when the
+    /// harness answers one. Otherwise it never changes the map's bytes.
     /// Absent means not reported, and a model switch is then refused rather
     /// than guessed: a resident that offered no list can be sent no model.
+    ///
+    /// Kept beside [`ModelRow::harness_model_entries`], in the same order,
+    /// because the control plane checks a switch against these ids and a
+    /// phone older than the entries reads only this list.
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
         skip_serializing_if = "Option::is_none"
     )]
     pub harness_models: Option<Vec<String>>,
+    /// The same offered models as [`ModelRow::harness_models`], each with the
+    /// name its harness gives it, so the sheet can show a name and send the
+    /// id.
+    ///
+    /// Absent when the resident reported none, which a shim started before
+    /// this field existed never does. The phone then shows the ids.
+    #[serde(
+        default,
+        deserialize_with = "absent_or_typed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub harness_model_entries: Option<Vec<HarnessModelEntry>>,
     /// Whether a stop for this resident is in progress.
     ///
     /// **Derived for display, and deliberately not another lifecycle state.**
@@ -827,6 +863,23 @@ pub struct ModelRow {
         skip_serializing_if = "Option::is_none"
     )]
     pub stopping_note: Option<String>,
+}
+
+/// One model a resident offers: the id a switch sends, and the name to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModelEntry {
+    /// What a switch sends, as in [`ModelRow::harness_models`].
+    pub id: String,
+    /// The harness's own name for the model.
+    pub label: String,
+    /// The model id `id` runs, when the harness says. Omitted rather than
+    /// written as `null` when it does not.
+    #[serde(
+        default,
+        deserialize_with = "absent_or_typed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolved: Option<String>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1240,8 +1293,6 @@ impl LaunchRefusal {
     }
 }
 
-/// A resident's harness ended.
-///
 /// `model_id` may be absent, unlike the correlation tokens on the acks. The
 /// frame's envelope also names the session, so this copy is a convenience
 /// rather than the key the record is filed under, and the module's rule
@@ -1361,8 +1412,6 @@ impl Refused {
         }
     }
 
-    /// The same refusal with the refused command's nonce, if
-    /// [`crate::link::carried_nonce`] accepts it. Any other value is dropped.
     pub fn carrying(self, nonce: Option<&str>) -> Self {
         Self {
             nonce: nonce.and_then(crate::link::carried_nonce),
@@ -1620,7 +1669,6 @@ pub struct PreviewReady {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeFileMetadata>,
     pub token: String,
-    /// The preview kind is always `pdf`. No other value is accepted.
     pub kind: String,
     #[serde(
         default,
@@ -1628,6 +1676,23 @@ pub struct PreviewReady {
         skip_serializing_if = "Option::is_none"
     )]
     pub nonce: Option<String>,
+}
+
+/// A preview failed before minting a capability. The nonce identifies the
+/// requesting connection and the pending file on that phone. Unknown reason
+/// words remain readable so a newer server can use the client's fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewRefused {
+    pub nonce: String,
+    pub reason: String,
+}
+
+impl ServerPayload for PreviewRefused {
+    const KINDS: &'static [&'static str] = &[PREVIEW_REFUSED];
+
+    fn check(&self) -> Result<(), PayloadError> {
+        non_empty("nonce", &self.nonce)
+    }
 }
 
 /// The one kind a preview is served as.
@@ -1909,6 +1974,12 @@ pub struct AppReady {
     pub name: String,
     pub origin: String,
     pub started: bool,
+    #[serde(
+        default,
+        deserialize_with = "absent_or_typed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub manifest: Option<bool>,
     #[serde(
         default,
         deserialize_with = "absent_or_typed",
@@ -2207,9 +2278,7 @@ pub struct ResolvedPath {
 }
 
 impl ResolvedPath {
-    /// Whether an answer may carry `path`: a non-empty relative path with no
-    /// `..` segment, at most [`MAX_RESOLVED_PATH_BYTES`] long, with no control
-    /// character. The writer answers `null` for anything else.
+    /// The writer answers `null` for anything else.
     pub fn is_carriable(path: &str) -> bool {
         !path.is_empty()
             && path.len() <= MAX_RESOLVED_PATH_BYTES

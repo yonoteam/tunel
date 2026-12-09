@@ -582,7 +582,7 @@ fn an_envelope_with_no_payload_string_is_refused() {
 // the same error type, so each payload gets one class whichever process reads
 // it.
 
-/// Each class, paired with the payload shape that produces it. A reason is
+/// A reason is
 /// read back from a durable trace long after the event, so a payload recorded
 /// under the wrong class describes a fault that did not happen.
 #[test]
@@ -654,7 +654,6 @@ fn an_unreadable_mode_is_a_wrong_type_and_never_an_unknown_action() {
              read, not a command it does not have"
         );
     }
-    // The same message, where the action is the unknown variant.
     let err = refused(serde_json::json!({"action": "pause", "nonce": "n"}));
     assert!(err.to_string().starts_with("unknown variant"), "{err}");
     assert_eq!(err.reason(), RefusalReason::UnknownAction);
@@ -749,8 +748,6 @@ fn a_launch_naming_an_unknown_provider_still_parses() {
     }
 }
 
-// ----------------------------------------------------------------- preview
-
 #[test]
 fn a_preview_names_the_file_it_wants_shown() {
     let a: SignedAction = serde_json::from_str(
@@ -816,9 +813,6 @@ fn an_old_signed_preview_with_scripts_true_is_accepted() {
         .expect("a preview that names no flag");
 }
 
-// ---------------------------------------------------------------------------
-// Compacting a resident's conversation.
-
 #[test]
 fn a_compact_action_round_trips_under_its_own_wire_word() {
     let action = SignedAction::Compact(Compact {
@@ -877,9 +871,6 @@ fn compact_names_itself_and_no_other_action_names_it() {
         "compact"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Choosing which model a resident's harness runs.
 
 #[test]
 fn a_set_harness_model_action_round_trips_under_its_own_wire_word() {
@@ -1118,8 +1109,6 @@ fn launch_models_reads_its_row_nonce_and_stamp() {
     };
     assert_eq!(ask.harness, proto::harness::Harness::Codex);
     assert_eq!(ask.provider.as_deref(), Some("ollama"));
-    // Serializing the parsed action reproduces a payload that parses to the
-    // same value.
     let again = serde_json::to_string(&action).unwrap();
     assert_eq!(SignedAction::from_payload_str(&again).unwrap(), action);
 }
@@ -1242,9 +1231,6 @@ fn write_file_refuses_a_part_past_its_count_and_a_badly_shaped_id_or_hash() {
     absent.as_object_mut().unwrap().remove("base_sha256");
     assert_eq!(refused(absent).reason(), RefusalReason::MissingField);
 }
-
-// ---------------------------------------------------------------------------
-// The nonce every signed action but `preview` must carry.
 
 /// An empty nonce spends nothing, so a command carrying one would pass both
 /// daemons' single-use checks and could be replayed for the whole freshness

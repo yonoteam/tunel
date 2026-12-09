@@ -3,8 +3,8 @@
 // The jsdom walkthrough checks integration but reports zero geometry and does
 // not implement pointer capture.
 //
-// The stories check the card summary and serial at first reading and the full
-// hash after opening details. Slide-then-PIN approval must take pointer
+// The stories check the card summary at first reading, and the target count,
+// serial and full hash after opening the summary line's disclosure. Slide-then-PIN approval must take pointer
 // capture before authorizing a root install, and enrolment must start closed.
 // Author `display:flex` rules on `.deployenroll-panel` and
 // `.deployenroll-fingerprint` can override the UA `[hidden]{display:none}`
@@ -103,37 +103,40 @@ for (const [label, story, device] of [
     // the first-reading fields with details closed so DOM presence alone cannot
     // pass.
     const viewport = screen.page.viewportSize()!;
-    for (const selector of ['[data-deploy-claimed-summary]', '[data-deploy-inventory]', '[data-deploy-serial-value]',
-      '[data-deploy-consequence]']) {
+    for (const selector of ['[data-deploy-claimed-summary]', '[data-deploy-consequence]']) {
       const box = await screen.box(selector);
       expect(box.x, `${selector} sits inside the phone`).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width, `${selector} sits inside the phone`).toBeLessThanOrEqual(viewport.width + 0.5);
     }
     await screen.assertTextInsideItsBox('[data-deploy-claimed]');
     await screen.assertTextInsideItsBox('[data-deploy-consequence]');
-    expect(await screen.text()).toContain(String(serial));
     // The fake updater omits `watchdog`, reproducing a server without automatic
     // rollback.
     expect(await screen.page.locator('[data-deploy-consequence]').first().innerText())
-      .toBe('Restarts Tunel. No automatic rollback on this server.');
-    expect(await screen.page.locator('[data-deploy-inventory]').first().innerText()).toMatch(/^\d+ targets? · /);
+      .toBe('Restarts Tunel. No automatic rollback on this computer.');
     expect(await screen.page.locator('[data-deploy-unverified]').count()).toBe(0);
     
     expect(await screen.page.locator('[data-deploy-details]').first().evaluate((d) => (d as HTMLDetailsElement).open),
-      'the details start closed').toBe(false);
-    expect(await screen.page.locator('[data-deploy-hash-full]').first().isVisible(),
-      'the hash is not drawn while the details are closed').toBe(false);
+      'the facts start closed').toBe(false);
+    const FACTS = '[data-deploy-details] [data-unfold-text]';
+    expect(await screen.page.locator(FACTS).first().isVisible(),
+      'the hash and target count are not drawn while the facts are closed').toBe(false);
     await screen.shot('card-on-list');
     await screen.page.locator('[data-deploy-details] summary').first().tap();
-    const hashBox = await screen.box('[data-deploy-hash-full]');
-    expect(hashBox.x + hashBox.width, 'the hash sits inside the phone').toBeLessThanOrEqual(viewport.width + 0.5);
+    // The full hash, the target count and the serial are lines of the opened
+    // facts, written as text for the resident.
+    const facts = (await screen.page.locator(FACTS).first().innerText()).split('\n');
+    expect(facts.find((l) => l.startsWith('Bundle ')), 'quarantine\'s own full hash, not a placeholder')
+      .toMatch(/^Bundle [0-9a-f]{64}$/);
+    expect(facts.find((l) => l.startsWith('Total '))).toMatch(/^Total \d+ targets? · /);
+    expect(facts).toContain(`Serial ${serial}`);
+    expect(facts).toContain('cafefeed000');
+    const factsBox = await screen.box(FACTS);
+    expect(factsBox.x + factsBox.width, 'the facts sit inside the phone').toBeLessThanOrEqual(viewport.width + 0.5);
     await screen.assertNoOverflow();
-    await screen.assertTextInsideItsBox('[data-deploy-hash-full]');
+    await screen.assertTextInsideItsBox(FACTS);
     const summaryBox = await screen.box('[data-deploy-details] summary');
     expect(summaryBox.height, 'the disclosure is a finger target').toBeGreaterThanOrEqual(44);
-    const fullHash = await screen.page.locator('[data-deploy-hash-full]').first().innerText();
-    expect(fullHash, 'quarantine\'s own full hash, not a placeholder').toMatch(/^[0-9a-f]{64}$/);
-    expect(await screen.page.locator('[data-deploy-claimed-commit]').first().innerText()).toContain('cafefeed000');
     await screen.shot('card-details-open');
   }, {}, device ? { device } : {});
 }, 60_000);
@@ -171,9 +174,6 @@ runIf('the deploy-enrolment panel starts closed, not merely emptied', async () =
     await screen.shot('masthead-open');
   });
 }, 60_000);
-
-// The root-install slider must take pointer capture, then submit an approval
-// accepted by the fake updater’s independent Ed25519 verifier.
 
 runIf('the deploy slide takes real pointer capture, and a real approval installs', async () => {
   await deviceStory('deploy-approve-gesture', async (stack, screen) => {
@@ -213,14 +213,18 @@ runIf('the deploy slide takes real pointer capture, and a real approval installs
     expect(parseFloat(fontSize), 'the deploy PIN field must not zoom iOS').toBeGreaterThanOrEqual(16);
 
     await screen.type('[data-deploy-pin]', '4242');
-    await screen.tap('Confirm PIN and install');
+    // The confirm arrow sits inside the PIN box and is a finger target.
+    const go = await screen.box('[data-deploy-submit]');
+    expect(go.height, 'the confirm arrow is a finger target').toBeGreaterThanOrEqual(44);
+    expect(go.width, 'the confirm arrow is a finger target').toBeGreaterThanOrEqual(44);
+    await screen.page.touchscreen.tap(go.x + go.width / 2, go.y + go.height / 2);
 
     // The fake updater reports installed only after Node’s `crypto.verify` accepts
     // the signature sent through the real link. That verifier is independent of
     // the device’s noble implementation and production’s Rust ed25519-dalek. See
     // `fixtures/fake-updater.mjs`.
     await screen.waitForSelector('[data-deploy-result="installed"]', 30_000);
-    expect(await screen.text()).toContain('Update installed');
+    expect(await screen.text()).toContain('Deploy installed');
     await screen.assertNoOverflow();
     await screen.shot('card-approved');
   });
@@ -337,7 +341,7 @@ for (const [label, suffix, device] of [
     await screen.reload();
     await openSettingsAtKey(screen);
 
-    await screen.waitForText('The key is not on the server yet.');
+    await screen.waitForText('The key is not on the computer yet.');
     await fullWidth(screen, GROUP, ['[data-deploy-enroll-toggle]', PANEL]);
     await fullWidth(screen, PANEL, ['[data-deploy-enroll-resend]']);
     await screen.assertNoOverflow();

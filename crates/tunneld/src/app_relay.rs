@@ -52,7 +52,7 @@ pub struct AppRelays {
 
 impl AppRelays {
     /// The relay uses the HTTPS listener's certificate on the allowed app
-    /// ports. It admits peers in `<subnet_base>.0/24` and loopback.
+    /// ports.
     pub fn new(
         bind: IpAddr,
         cert_pem: &[u8],
@@ -115,8 +115,6 @@ impl AppRelays {
         self
     }
 
-    /// Repeated calls for a held port succeed. Refuse ports outside the app
-    /// range and failed binds as `PortUnavailable`.
     pub async fn ensure(&self, port: u16) -> Result<(), AppRefusal> {
         if !self.ports.contains(&port) {
             tracing::error!(
@@ -153,8 +151,7 @@ impl AppRelays {
     }
 
     /// Releasing a port drops relayed connections, so they cannot reach a
-    /// different app that later binds its loopback port. Releasing an unheld
-    /// port has no effect.
+    /// different app that later binds its loopback port.
     pub fn release(&self, port: u16) {
         let Some(task) = self.held.lock().unwrap().remove(&port) else {
             return;
@@ -240,6 +237,8 @@ async fn relay(
     acceptor: Arc<openssl::ssl::SslAcceptor>,
     handshake_timeout: Duration,
 ) {
+    // Large app responses span several TLS records; Nagle would hold the tail.
+    let _ = tcp.set_nodelay(true);
     let ssl = match openssl::ssl::Ssl::new(acceptor.context()) {
         Ok(ssl) => ssl,
         Err(err) => {
@@ -278,7 +277,6 @@ fn parse_subnet_base(subnet_base: &str) -> Option<[u8; 3]> {
     octets.next().is_none().then_some(base)
 }
 
-/// Interpret IPv4-mapped IPv6 addresses as IPv4 for the peer check.
 fn peer_in_subnet_or_loopback(ip: IpAddr, subnet: Option<[u8; 3]>) -> bool {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),

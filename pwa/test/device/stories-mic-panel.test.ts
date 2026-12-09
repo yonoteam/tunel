@@ -3,7 +3,7 @@
 // is confirmed in simulator (WebKit, iPhone metrics). The corresponding iOS
 // permission-sheet sequence is inferred, because the real sheet requires a phone.
 import { afterEach, expect, test } from 'vitest';
-import { ACTION_TIMEOUT, deviceReady, deviceStory, teardownLiveDeviceStory, type Screen } from './screen.js';
+import { ACTION_TIMEOUT, deviceReady, deviceStory, teardownLiveDeviceStory, IPHONE_11_KEYBOARD, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 import { installDeviceDictationMedia } from './fake-dictation-media.js';
 import { RELOCK_FRAMES } from '../../src/views/session.js';
@@ -14,10 +14,6 @@ import { RELOCK_FRAMES } from '../../src/views/session.js';
 afterEach(async () => { await teardownLiveDeviceStory(); });
 const required = process.env.TUNEL_REQUIRE_DEVICE === '1';
 const runIf = test.runIf(deviceCanRun(deviceReady(), required));
-
-// Use the iPhone 11 portrait keyboard height including its suggestion bar,
-// as in `viewport.test.ts`.
-const IPHONE_11_KEYBOARD = 336;
 
 // Allow focus, blur and settle relock callbacks to finish.
 const DRAINED = RELOCK_FRAMES + 2;
@@ -70,7 +66,6 @@ for (const answer of ['grant', 'deny'] as const) {
       await stack.startResident('alpha');
       await keyboardUpMicTapped(screen, 'alpha');
 
-      // Simulate dismissal without a viewport event.
       await screen.dropKeyboardSilently();
       await screen.frames(DRAINED);
       const shifted = await placement(screen);

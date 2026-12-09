@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from tunel_asr.backend import BackendCapabilities, DecodeContext, Hypothesis, Segment
-from tunel_asr.session import ProgressiveSession
+from tunel_asr.session import ProgressiveSession, join_overlap
 from tunel_asr.worker import WorkerCrashed, WorkerSupervisor
 
 
@@ -110,6 +110,29 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(session.stabilize(a, 2000), "alpha beta")
         self.assertEqual(session.stabilize(b, 2400), "alpha better")
         self.assertEqual(session.stable_text, "alpha")
+
+    def test_a_segment_straddling_the_boundary_does_not_repeat_stable_words(self):
+        # Whisper segments span several words. A later decode that starts in
+        # the overlap returns one segment holding words already stable and new
+        # ones; the stable words appear once.
+        session = ProgressiveSession(ControlledWorker(), lambda event: None, overlap_ms=1000)
+        a = Hypothesis(" one two three. Four five", (Segment(0, 2000, " one two three."),
+                                                    Segment(2000, 3900, " Four five")))
+        b = Hypothesis(" one two three. Four five six", (Segment(0, 2000, " one two three."),
+                                                        Segment(2000, 4500, " Four five six")))
+        session.stabilize(a, 4000)
+        self.assertEqual(session.stabilize(b, 5000), " one two three. Four five six")
+        self.assertEqual(session.stable_text, " one two three.")
+        # The next decode starts 1000ms before the 2000ms boundary.
+        c = Hypothesis(" three, four five six seven", (Segment(1000, 5200, " three, four five six seven"),))
+        self.assertEqual(session.stabilize(c, 5400), " one two three. four five six seven")
+
+    def test_join_overlap_keeps_text_that_does_not_repeat(self):
+        self.assertEqual(join_overlap(" alpha beta", " gamma"), " alpha beta gamma")
+        self.assertEqual(join_overlap(" alpha beta", " Beta, gamma"), " alpha beta gamma")
+        self.assertEqual(join_overlap("", " gamma"), " gamma")
+        self.assertEqual(join_overlap(" alpha", ""), " alpha")
+        self.assertEqual(join_overlap(" alpha beta", " beta"), " alpha beta")
 
     def test_later_partial_uses_stable_boundary_overlap_and_returns_whole_span(self):
         worker = ScriptedWorker([

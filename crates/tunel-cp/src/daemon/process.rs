@@ -25,7 +25,7 @@ extern "C" fn on_stop_signal(_sig: libc::c_int) {
     wake_stop_wait();
 }
 
-/// Writes one byte to the self-pipe, if the pipe exists. It is
+/// It is
 /// async-signal-safe, so the signal handler and ordinary code both call it.
 fn wake_stop_wait() {
     let fd = STOP_WRITE_FD.load(Ordering::SeqCst);
@@ -52,9 +52,6 @@ impl Drop for WakeOnDrop {
     }
 }
 
-/// Installs SIGTERM and SIGINT handlers that write to a self-pipe, and returns
-/// the pipe's reading end.
-///
 /// The daemon uses a self-pipe rather than an async runtime's signal support
 /// because `tunel-cp` starts no async runtime at all. Starting one only to
 /// receive a signal would put a scheduler under a daemon built from threads.
@@ -106,7 +103,7 @@ pub(super) fn wait_for_stop_signal(read_fd: libc::c_int) {
     }
 }
 
-/// Takes an exclusive `flock` on the `.pid` file beside the socket. The socket
+/// The socket
 /// path cannot prove ownership, because an `AF_UNIX` path can be unlinked
 /// while a daemon still listens on it. The kernel releases the `flock` when
 /// its holder exits, so a held lock means a live daemon and an unlocked file
@@ -169,8 +166,7 @@ pub(super) fn bind_adapter_socket(path: &Path) -> anyhow::Result<UnixListener> {
 }
 
 /// Returns the daemon's account name and home directory, which hold resident
-/// credentials and transcripts. `USER` and `HOME` are used when both are set
-/// and `HOME` is absolute.
+/// credentials and transcripts.
 pub(super) fn invoking_user() -> anyhow::Result<(String, PathBuf)> {
     let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
     let home = std::env::var("HOME")

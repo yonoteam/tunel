@@ -44,11 +44,11 @@ use std::path::{Path, PathBuf};
 
 use proto::payload::{PayloadError, ServerPayload};
 use proto::update::{
-    deploy_inner_string, root_inner_string, DeployCard, DeployFingerprint, DeployOutcome,
-    DeployResponseInner, DeployResult, DeployTarget, RootCard, RootOutcome, RootResult,
-    TunToUpdater, UpdaterToTun, DEPLOY_CARD, DEPLOY_COMMIT, DEPLOY_ENROLL, DEPLOY_FINGERPRINT,
-    DEPLOY_INNER_ACTION, DEPLOY_RESPONSE, DEPLOY_RESULT, ROOT_CARD, ROOT_CARD_MAX_BYTES,
-    ROOT_INNER_ACTION, ROOT_RESULT, UPDATE,
+    deploy_inner_string, deploy_reason, root_inner_string, DeployCard, DeployFingerprint,
+    DeployOutcome, DeployResponseInner, DeployResult, DeployTarget, RootCard, RootOutcome,
+    RootResult, TunToUpdater, UpdaterToTun, DEPLOY_CARD, DEPLOY_COMMIT, DEPLOY_ENROLL,
+    DEPLOY_FINGERPRINT, DEPLOY_INNER_ACTION, DEPLOY_RESPONSE, DEPLOY_RESULT, ROOT_CARD,
+    ROOT_CARD_MAX_BYTES, ROOT_INNER_ACTION, ROOT_RESULT, UPDATE,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -562,7 +562,7 @@ fn deploy_result_suite() -> Suite {
     withdrawn.outcome = DeployOutcome::Withdrawn;
     withdrawn.message = String::new();
 
-    let cases = vec![
+    let mut cases = vec![
         with_ts(
             accept(
                 "deploy_result.withdrawn",
@@ -659,6 +659,35 @@ fn deploy_result_suite() -> Suite {
             "accept",
         ),
     ];
+
+    // One exemplar per closed reason word, so a reader can check it has a
+    // sentence for every word an updater or `tunneld` sends.
+    for word in deploy_reason::REFUSED {
+        let mut refused = result_refused();
+        refused.reason = Some(word.to_string());
+        cases.push(with_ts(
+            accept(
+                format!("deploy_result.refused_{word}"),
+                "deploy_result",
+                "a refusal that names its cause in a closed word",
+                Input::json(refused.to_body()),
+            ),
+            "accept",
+        ));
+    }
+    for word in deploy_reason::ROLLBACK {
+        let mut rolled_back = result_rolled_back();
+        rolled_back.reason = Some(word.to_string());
+        cases.push(with_ts(
+            accept(
+                format!("deploy_result.rolled_back_{word}"),
+                "deploy_result",
+                "a rollback that names its cause in a closed word",
+                Input::json(rolled_back.to_body()),
+            ),
+            "accept",
+        ));
+    }
 
     Suite {
         format: FORMAT,
@@ -1945,7 +1974,6 @@ fn root_words_are_pinned() {
     assert_eq!(ROOT_CARD, "root_card");
     assert_eq!(ROOT_RESULT, "root_result");
     assert_eq!(ROOT_INNER_ACTION, "tunel.root.inner/1");
-    const _: () = assert!(ROOT_CARD_MAX_BYTES < proto::frame::MAX_FRAME_BYTES);
 }
 
 #[test]

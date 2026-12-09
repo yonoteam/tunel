@@ -149,7 +149,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::io::AsRawFd as _;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -173,10 +172,10 @@ use crate::store::{StagedMeta, Store};
 /// approval.
 pub const STAGE_EXPIRY_MS: u64 = 15 * 60 * 1000;
 
-/// [`StageConfig::default`]'s sweep interval. It is far below the 15-minute
-/// expiry, so an expired stage that has not been cleared blocks a new one
-/// for at most 30 seconds.
+/// [`StageConfig::default`]'s sweep interval. An expired stage that has not
+/// been cleared blocks a new one for at most this long.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const _: () = assert!(SWEEP_INTERVAL.as_millis() < STAGE_EXPIRY_MS as u128);
 
 /// [`StageConfig::default`]'s per-I/O-call timeout. See the module doc's
 /// "Bounding a connection" section.
@@ -186,8 +185,6 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// doc's "Bounding a connection" section.
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(30);
 
-/// [`StageConfig::default`]'s cap on connections handled at once.
-///
 /// The normal workload is one stager at a time, and a second slot lets a
 /// `cancel` reach the daemon without waiting behind an upload. Each admitted
 /// connection can hold a scratch file of up to
@@ -212,9 +209,9 @@ pub const MAX_ROOT_HEADER_BYTES: u64 = 32 * 1024;
 /// A scratch file older than this when [`serve_stage_with_config_and_gate`]
 /// starts is a leftover from a previous run, not one a current connection is
 /// writing: no connection can keep a scratch file open past
-/// [`StageConfig::connection_deadline`], and this is ten times the default
-/// deadline.
-const SCRATCH_STALE_AGE: Duration = Duration::from_secs(300);
+/// [`StageConfig::connection_deadline`].
+pub(crate) const SCRATCH_STALE_AGE: Duration =
+    Duration::from_secs(10 * CONNECTION_DEADLINE.as_secs());
 
 const SCRATCH_PREFIX: &str = "tunel-updated-stage-";
 const SCRATCH_SUFFIX: &str = ".incoming";
@@ -297,8 +294,7 @@ impl StageAck {
     }
 }
 
-/// The timing and concurrency settings [`serve_stage_with_config_and_gate`]
-/// runs with. [`Default`] gives the production values. A test uses much
+/// [`Default`] gives the production values. A test uses much
 /// shorter durations to drive the real sweep task and the real connection
 /// cap. Every field is `pub`, as [`sweep_expired_stage`] is, because an
 /// integration test cannot reach a crate-private item.
@@ -309,7 +305,7 @@ pub struct StageConfig {
     pub connection_deadline: Duration,
     pub max_concurrent_connections: usize,
     /// How long a newly recorded stage stays pending before the sweep clears it,
-    /// in milliseconds. [`StageConfig::default`] uses [`STAGE_EXPIRY_MS`]. A test
+    /// in milliseconds. A test
     /// shortens it, with `sweep_interval`, to send a real stage through the real
     /// sweep task without waiting fifteen minutes.
     pub stage_expiry_ms: u64,
@@ -349,8 +345,7 @@ impl Default for StageConfig {
 /// the stage metadata between the bundle's move and the metadata's removal,
 /// and the consumed bundle would be reported as an internal error.
 ///
-/// `gate` is locked with poisoning recovered
-/// (`unwrap_or_else(|e| e.into_inner())`), never `.expect(..)`. The worst a
+/// `gate` is locked with poisoning recovered, never `.expect(..)`. The worst a
 /// panic during an update can do to the guarded data is lose the in-memory
 /// monotonic deadline, which the next sweep seeds again from the wall clock
 /// once. A poisoned gate would instead make every later stage, cancel and
@@ -497,9 +492,6 @@ pub async fn serve_stage_with_config_and_gate(
     }
 }
 
-/// Clears the pending stage if its `expires_at` is at or before `now_ms`.
-/// Returns whether it cleared a stage.
-///
 /// This is a stateless wall-clock check, not what
 /// [`serve_stage_with_config_and_gate`]'s background loop runs. The loop runs
 /// [`sweep_due`], which uses a monotonic deadline once a stage is known
@@ -525,7 +517,7 @@ pub fn sweep_expired_stage(store: &Store, now_ms: u64) -> anyhow::Result<bool> {
 /// restart that finds a stage on disk, or when the pending stage has
 /// changed), and then only to seed the monotonic deadline once.
 fn sweep_due(shared: &Shared) -> anyhow::Result<bool> {
-    let mut state = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = crate::lock_recover(&shared.gate);
     let Some(meta) = shared.store.pending() else {
         state.deadline = None;
         return Ok(false);
@@ -541,19 +533,19 @@ fn sweep_due(shared: &Shared) -> anyhow::Result<bool> {
         state.deadline = Some((meta.request_id.clone(), instant));
         return Ok(false);
     }
-    // Held around `clear_pending` only, not the whole function (see
-    // `Shared::cross_socket_gate` for the race with `card.sock`'s
-    // `consume_pending`).
-    let _cross_guard = shared
-        .cross_socket_gate
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let serial = shared.store.peek_next_serial().unwrap_or(0);
-    shared.store.clear_pending()?;
-    drop(_cross_guard);
+    let (serial, cleared) = with_cross_gate(shared, || {
+        let serial = shared.store.peek_next_serial().unwrap_or(0);
+        (serial, shared.store.clear_pending())
+    });
+    cleared?;
     state.deadline = None;
     publish_withdrawn(shared, &meta.request_id, serial);
     Ok(true)
+}
+
+fn with_cross_gate<T>(shared: &Shared, f: impl FnOnce() -> T) -> T {
+    let _guard = crate::lock_recover(&shared.cross_socket_gate);
+    f()
 }
 
 /// Tells every connected phone that the staged build `request_id` was
@@ -686,7 +678,7 @@ fn handle_connection_blocking(
     Ok(())
 }
 
-/// Reads and discards `reader` until end of stream or `deadline`. The call
+/// The call
 /// site in [`handle_connection_blocking`] says why. Two bounds apply:
 /// `deadline`, checked before each read, and the read timeout already set on
 /// the stream, so a caller that stops sending mid-upload cannot hold the
@@ -719,8 +711,7 @@ fn write_line(writer: &mut impl Write, value: &impl Serialize) -> anyhow::Result
 /// Reads the header line under [`MAX_ROOT_HEADER_BYTES`] and `deadline`,
 /// bounded with [`Read::take`] as `bundle::read_capped` bounds `meta.json`.
 /// A caller that never sends a newline is refused, and the bytes buffered
-/// are capped whatever the caller sends. A `stage` or `cancel` header longer
-/// than [`MAX_HEADER_BYTES`] is refused after parsing. The line is collected
+/// are capped whatever the caller sends. The line is collected
 /// as a `Vec<u8>` and decoded as UTF-8 once complete. Converting each byte
 /// to a `char` (`byte as char`, Latin-1) would corrupt every non-ASCII byte
 /// and report the result as invalid JSON, which misstates the error.
@@ -749,8 +740,7 @@ fn read_header<R: BufRead>(reader: &mut R, deadline: Instant) -> anyhow::Result<
         .map_err(|e| anyhow::anyhow!("header line is not valid UTF-8: {e}"))?;
     let header: StageHeader = serde_json::from_str(text.trim())
         .map_err(|e| anyhow::anyhow!("header line is not valid JSON: {e}"))?;
-    // Only `root` carries an argument list. The other verbs keep the smaller
-    // cap.
+    // Only `root` carries an argument list.
     if header.verb != "root" && len > MAX_HEADER_BYTES {
         anyhow::bail!("header line exceeds {MAX_HEADER_BYTES} bytes");
     }
@@ -823,11 +813,6 @@ impl RootAck {
 /// then held (outside the connection deadline, without its semaphore
 /// permit) until the phone answers, the card expires, or the caller hangs
 /// up.
-///
-/// `permit` is taken out of the `Option` and released only once the request
-/// is registered.
-/// Every refusal leaves it with the caller. The returned `bool` says whether
-/// the request was registered.
 fn handle_root(
     shared: &Shared,
     header: StageHeader,
@@ -843,8 +828,6 @@ fn handle_root(
     }
 }
 
-/// Checks and registers a `root` request. A refusal is returned as the
-/// answer line.
 fn register_root(
     shared: &Shared,
     header: StageHeader,
@@ -1009,7 +992,7 @@ fn do_stage(
     };
 
     let commit = {
-        let mut state = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = crate::lock_recover(&shared.gate);
         let result = shared.store.record_stage(meta.clone(), &scratch_path);
         if result.is_ok() {
             state.deadline = Some((
@@ -1051,20 +1034,25 @@ fn stage_refusal(err: BundleError) -> anyhow::Error {
 /// `cancel` with nothing pending does nothing, whatever `request_id` was
 /// supplied, because there is no card to protect.
 fn handle_cancel(shared: &Shared, request_id: Option<&str>) -> StageAck {
-    let mut state = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = crate::lock_recover(&shared.gate);
     let Some(meta) = shared.store.pending() else {
         return StageAck::cancelled(false);
     };
     match request_id {
         Some(id) if id == meta.request_id => {
-            // Held around `clear_pending` only (see `Shared::cross_socket_gate`).
-            let _cross_guard = shared
-                .cross_socket_gate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let serial = shared.store.peek_next_serial().unwrap_or(0);
-            let result = shared.store.clear_pending();
-            drop(_cross_guard);
+            let cleared = with_cross_gate(shared, || {
+                // An approval can consume the stage while this cancel waits for
+                // the install gate. Clearing an empty stage is not a cancellation.
+                let pending = shared.store.pending();
+                if !pending.is_some_and(|pending| pending.request_id == id) {
+                    return None;
+                }
+                let serial = shared.store.peek_next_serial().unwrap_or(0);
+                Some((serial, shared.store.clear_pending()))
+            });
+            let Some((serial, result)) = cleared else {
+                return StageAck::cancelled(false);
+            };
             match result {
                 Ok(()) => {
                     state.deadline = None;
@@ -1090,7 +1078,7 @@ fn handle_cancel(shared: &Shared, request_id: Option<&str>) -> StageAck {
 /// source, because the security of this value depends on its randomness and
 /// the OS source is available directly.
 fn mint_request_id() -> String {
-    let mut raw = [0u8; 16];
+    let mut raw = [0u8; crate::verify::REQUEST_ID_HEX_LEN / 2];
     rand::rngs::OsRng.fill_bytes(&mut raw);
     hex::encode(raw)
 }
@@ -1111,8 +1099,7 @@ fn scratch_path() -> anyhow::Result<PathBuf> {
     )))
 }
 
-/// Removes every `tunel-updated-stage-*.incoming` scratch file older than
-/// [`SCRATCH_STALE_AGE`] from the system temp directory. Called once when
+/// Called once when
 /// [`serve_stage_with_config_and_gate`] starts, never on a timer (module doc,
 /// "Bounding a connection": nothing else removes these files). The age check
 /// matters because a newer file can belong to a connection still being
@@ -1136,16 +1123,7 @@ pub fn sweep_stale_scratch_files() {
             continue;
         }
         let path = entry.path();
-        let is_stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .and_then(|modified| {
-                modified
-                    .elapsed()
-                    .map_err(|e| io::Error::other(e.to_string()))
-            })
-            .is_ok_and(|age| age >= SCRATCH_STALE_AGE);
-        if !is_stale {
+        if !crate::store::older_than(&path, SCRATCH_STALE_AGE) {
             continue;
         }
         match fs::remove_file(&path) {
@@ -1204,34 +1182,15 @@ struct PeerIdentity {
 /// path and never an error, so a caller cannot treat a missing identity as a
 /// reason to refuse the connection.
 fn read_peer_identity(stream: &StdUnixStream) -> PeerIdentity {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream` owns the descriptor, which outlives this call. `cred`
-    // is a `ucred` and `len` is exactly its size, as in
-    // `crates/tunel-cp/src/launcher.rs`'s `Peer::of`, which this duplicates
-    // rather than imports (see the module doc).
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(cred).cast::<libc::c_void>(),
-            &mut len,
-        )
-    };
-    if rc != 0 || cred.pid <= 0 {
-        return PeerIdentity {
+    match crate::admin::peer_cred(stream) {
+        Some(cred) if cred.pid > 0 => PeerIdentity {
+            pid: Some(cred.pid),
+            uid: Some(cred.uid),
+        },
+        _ => PeerIdentity {
             pid: None,
             uid: None,
-        };
-    }
-    PeerIdentity {
-        pid: Some(cred.pid),
-        uid: Some(cred.uid),
+        },
     }
 }
 
@@ -1521,7 +1480,6 @@ mod tests {
             .store
             .record_stage(stage_meta("req-1", 1), &bytes_path)
             .unwrap();
-        // A monotonic deadline an hour away, which `sweep_due` must follow.
         shared.gate.lock().unwrap().deadline = Some((
             "req-1".to_string(),
             Instant::now() + Duration::from_secs(3600),

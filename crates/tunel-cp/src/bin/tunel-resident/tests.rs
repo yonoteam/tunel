@@ -35,8 +35,6 @@ fn accept(listener: &std::os::unix::net::UnixListener, what: &str) -> UnixStream
     stream
 }
 
-/// Reads `want` messages from one connection, in order.
-///
 /// It reads line by line rather than to end of stream, because the shim keeps
 /// its end open and a read to EOF would never return. The read timeout makes a
 /// missing message fail the test instead of blocking it.
@@ -757,7 +755,6 @@ fn a_disk_notice_reconnect_replays_the_lost_outcome_without_writing_harness_inpu
         barrier_input["message"]["content"][0]["text"], "disk-notice-reader-barrier",
         "the Pending duplicate reached the harness before the reader barrier"
     );
-    // The delayed terminal outcome must be sent on the current connection.
     link.send(&outcome);
     assert_eq!(read_message(&mut second).unwrap(), outcome);
     // The control plane also loses this confirmation, so an identical resend
@@ -1717,6 +1714,18 @@ fn a_reported_model(model_id: &str) -> ShimToCp {
         model_id: model_id.into(),
         harness_model: Some("claude-opus-5".into()),
         available: vec!["opus".into(), "sonnet".into()],
+        entries: vec![
+            proto::payload::HarnessModelEntry {
+                id: "opus".into(),
+                label: "Opus 5.5".into(),
+                resolved: Some("claude-opus-5-5".into()),
+            },
+            proto::payload::HarnessModelEntry {
+                id: "sonnet".into(),
+                label: "Sonnet 5.5".into(),
+                resolved: Some("claude-sonnet-5-5".into()),
+            },
+        ],
     }
 }
 
@@ -1749,7 +1758,6 @@ fn a_reconnect_re_states_the_model_the_control_plane_forgot() {
     ]);
     let mut link = Link::new(&args, None);
 
-    // The first connection carries `Hello` and then the state, once.
     link.send(&a_reported_model("tunel-abcd"));
     let first = accept(&listener, "the first connection");
     let opening = lines_from(first.try_clone().unwrap(), 2);
@@ -2042,7 +2050,6 @@ fn a_codex_resident_can_put_a_question_to_the_operator() {
         !format!("{seen:?}").contains("unknown_server_request"),
         "the shim refused a question it is meant to carry: {seen:?}"
     );
-    // The answer returns through the sink the link holds.
     sink.deliver(&CpToShim::ApprovalDecided {
         request_id: asked.request_id.clone(),
         decision: tunel_cp::approval::Decision::Allow { suggestion: None },
@@ -2096,7 +2103,7 @@ fn a_codex_resident_with_a_tool_allowlist_records_no_note_about_it() {
 
 #[test]
 fn a_shim_launched_as_claude_is_still_a_claude_shim() {
-    // Checks the Claude arm. The argv `--print --output-format stream-json` is
+    // The argv `--print --output-format stream-json` is
     // Claude's argv only, and given it the fixture exits instead of running
     // the Codex protocol.
     let bin = concat!(

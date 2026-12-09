@@ -15,8 +15,8 @@ runIf('low disk stays visible through activity updates, permits a cleanup reside
     const phone = new Phone(stack);
     await phone.open();
     await phone.until('the persistent warning arrives from the disk observer', () => phone.$('[data-disk-warning]'));
-    expect(phone.screen()).toContain('15.0 GiB');
-    expect(phone.screen()).toContain('15.0%');
+    expect(phone.$('[data-disk-warning] summary')?.textContent).toBe('Low disk space. Avoid large writes.');
+    expect(phone.$('[data-disk-warning] [data-unfold-text]')?.textContent).toContain('free: 15.0 GiB of 100.0 GiB (15.0%)');
     phone.tap('[data-new-resident]');
     await phone.until('the folder picker opens during the warning', () => phone.$('[data-launch-here]'));
     phone.typeInto('[data-resident-name]', 'cleanup');
@@ -31,7 +31,7 @@ runIf('low disk stays visible through activity updates, permits a cleanup reside
     await phone.until('the warning survives navigation', () => phone.$('[data-disk-warning]'));
     expect(phone.all('[data-disk-warning]')).toHaveLength(1);
     writeFileSync(path.join(stack.dir, 'disk-stats.json'), capacity(16));
-    await phone.until('a later activity map updates rather than duplicates the warning', () => phone.$('[data-disk-warning]')?.textContent?.includes('16.0 GiB'));
+    await phone.until('a later activity map updates rather than duplicates the warning', () => phone.$('[data-disk-warning] [data-unfold-text]')?.textContent?.includes('free: 16.0 GiB'));
     expect(phone.all('[data-disk-warning]')).toHaveLength(1);
     writeFileSync(path.join(stack.dir, 'disk-stats.json'), capacity(30));
     await phone.until('a later sampled activity map clears the warning', () => !phone.$('[data-disk-warning]'));
@@ -53,21 +53,25 @@ runIf('disk emergency stops every resident, refuses a start, and re-admits clean
     await phone.until('the resident starts while warned', () => phone.$('[data-chat]'));
     phone.tap('[data-back]');
     writeFileSync(path.join(stack.dir, 'disk-stats.json'), capacity(10));
-    const reason = 'Tunel stopped this resident because a writable filesystem reached its emergency reserve.';
-    await phone.until('the stopped row carries the fixed emergency explanation', () => phone.screen().includes(reason));
-    expect(phone.$('[data-disk-warning]')?.textContent).toContain('10.0 GiB');
-    expect(phone.$('[data-disk-warning]')?.textContent).toContain('10.0%');
+    await phone.until('the stopped row says the disk stopped it', () =>
+      phone.$('[data-resident-reason]')?.textContent === 'Stopped because the disk is almost full.');
+    expect(phone.screen()).not.toContain('emergency reserve.');
+    expect(phone.$('[data-disk-warning] [data-unfold-text]')?.textContent).toContain('free: 10.0 GiB of 100.0 GiB (10.0%)');
+    const card = phone.$('[data-resident-reason]')!.closest('[data-workspace]')!;
+    expect(phone.$('[data-disk-warning]')!.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     phone.tap('[data-new-resident]');
     await phone.until('the emergency launch picker opens', () => phone.$('[data-launch-here]'));
     phone.typeInto('[data-resident-name]', 'cleanup-after-emergency');
     phone.typeInto('[data-new-dir]', 'cleanup-after-emergency');
     phone.tap('[data-harness="claude-code"]');
     phone.tap('[data-create-launch]');
-    await phone.until('the emergency launch refusal is visible', () => phone.screen().includes('A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.'));
+    await phone.until('the emergency launch refusal is visible',
+      () => phone.$('[data-browse-notice]')?.textContent === 'cleanup-after-emergency not started: the disk is almost full. Free space, then try again.');
+    expect(phone.screen()).not.toContain('emergency reserve');
     writeFileSync(path.join(stack.dir, 'disk-stats.json'), capacity(11));
     // Return to the list to observe the coordinator's later sampled warning.
     phone.tap('[data-close-browser]');
-    await phone.until('capacity rises above reserve but remains warned', () => phone.$('[data-disk-warning]')?.textContent?.includes('11.0 GiB'));
+    await phone.until('capacity rises above reserve but remains warned', () => phone.$('[data-disk-warning] [data-unfold-text]')?.textContent?.includes('free: 11.0 GiB'));
     phone.tap('[data-new-resident]');
     await phone.until('cleanup can be requested again', () => phone.$('[data-launch-here]'));
     phone.typeInto('[data-resident-name]', 'cleanup-after-emergency');

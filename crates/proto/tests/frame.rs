@@ -1,4 +1,4 @@
-use proto::frame::{decode, encode, Frame, PROTO_V};
+use proto::frame::{decode, encode, now_ms, Frame, PROTO_V};
 
 fn sample() -> Frame {
     Frame {
@@ -41,4 +41,34 @@ fn tolerates_unknown_fields() {
     let mut v = serde_json::to_value(sample()).unwrap();
     v["future_field"] = serde_json::json!("x");
     assert_eq!(decode(&serde_json::to_vec(&v).unwrap()).unwrap(), sample());
+}
+
+#[test]
+fn an_unsequenced_frame_is_the_literal_it_replaced() {
+    let cases = [
+        (None, None),
+        (
+            Some("m1".to_string()),
+            Some(serde_json::json!({"nonce": "n"})),
+        ),
+    ];
+    for (model_id, body) in cases {
+        let before = now_ms();
+        let f = Frame::unsequenced("control", "preview_ready", model_id.clone(), body.clone());
+        assert!(before <= f.ts && f.ts <= now_ms(), "stamped {}", f.ts);
+        let literal = Frame {
+            v: PROTO_V,
+            channel: "control".to_string(),
+            model_id,
+            seq: 0,
+            ts: f.ts,
+            kind: "preview_ready".to_string(),
+            content_type: "application/json".to_string(),
+            body,
+            blob_ref: None,
+            part: None,
+            parts: None,
+        };
+        assert_eq!(encode(&f).unwrap(), encode(&literal).unwrap());
+    }
 }

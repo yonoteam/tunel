@@ -428,7 +428,9 @@ fn failed_grant_outcome_append_does_not_reenter_the_held_lifecycle_claim() {
     let scratch_root = std::path::Path::new("../../tmp/multi-resident-workspaces");
     std::fs::create_dir_all(scratch_root).unwrap();
     let tmp = tempfile::tempdir_in(scratch_root).unwrap();
-    let (operation, _, _, owner) = operation_fixture(tmp.path(), GrantPhase::AwaitingRegistration);
+    let policy_root = tmp.path().canonicalize().unwrap();
+    let (operation, _, _, owner) =
+        operation_fixture(&policy_root, GrantPhase::AwaitingRegistration);
     let grant_id = operation.id.clone();
     let trace_store =
         tunel_cp::store::TraceStore::open(&tmp.path().join("store"), u64::MAX).unwrap();

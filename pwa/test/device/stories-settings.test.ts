@@ -30,7 +30,6 @@ runIf('Weekly limits: both rings beside their names, and a 44px Check again', as
     await screen.assertNoOverflow();
     const button = await screen.box('[data-limits-check]');
     expect(button.height, 'Check again is a 44px target').toBeGreaterThanOrEqual(44);
-    // Keep the ring to the left of its harness name.
     const ring = await screen.box('[data-limit="claude-code"] .limit-ring');
     const name = await screen.box('[data-limit="claude-code"] .setting-word');
     expect(ring.x + ring.width, 'the ring is left of the name').toBeLessThanOrEqual(name.x);
@@ -79,7 +78,6 @@ for (const [label, suffix, device] of [
     await screen.page.locator(devices).first().scrollIntoViewIfNeeded();
 
     const text = await screen.page.locator(devices).first().innerText();
-    expect(text).toContain('Devices paired with this server.');
     expect(text).toContain('This device');
     expect(text).toContain('Last connected 23 August');
     expect(text).toContain('Last connection unknown');
@@ -89,8 +87,8 @@ for (const [label, suffix, device] of [
     expect(await screen.page.locator('[data-rename]').count()).toBe(1);
     const rename = await screen.box('[data-rename]');
     expect(rename.height, 'Rename is a finger target').toBeGreaterThanOrEqual(44);
-    // Use the same button style as Edit on the landing.
-    expect(await screen.page.locator('[data-rename]').first().getAttribute('class')).toBe('home-edit-button');
+    // Use the same button class as Edit on the landing.
+    expect(await screen.page.locator('[data-rename]').first().getAttribute('class')).toBe('btn--text');
     // An author display rule can override `[hidden]`. Check computed display
     // in WebKit, which jsdom cannot establish.
     expect(await screen.computed('[data-rename-editor]', 'display')).toBe('none');

@@ -7,7 +7,7 @@ function pcmSample(value: number): number {
   return clamped < 0 ? Math.round(clamped * 32_768) : Math.round(clamped * 32_767);
 }
 
-/** Stateful streaming linear resampler. Output positions are measured on one
+/** Output positions are measured on one
  * continuous source timeline, so push boundaries cannot move a sample. */
 export class Pcm16Resampler {
   private readonly step: number;

@@ -140,3 +140,24 @@ export function ack(s: ChatState, frame: ChatFrame): ChatState {
   }
   return { ...s, outstanding, chats };
 }
+
+/** The transition drops every chat entry for residents the server confirmed
+ * forgotten: the draft, the delivery line, the latest send's nonce and any
+ * send still awaiting its receipt. An id that came back later would
+ * otherwise show the old half-typed text in a new conversation, ready to be
+ * sent. A late receipt or deadline for a dropped send finds no entry and
+ * changes nothing. */
+export function forgotten(s: ChatState, modelIds: readonly string[]): ChatState {
+  const gone = new Set(modelIds);
+  const named = (id: string) => gone.has(id);
+  const held = [...s.drafts.keys(), ...s.chats.keys(), ...s.latestNonce.keys()].some(named)
+    || [...s.outstanding.values()].some((sent) => named(sent.modelId));
+  if (!held) return s;
+  const without = <V>(m: ReadonlyMap<string, V>) => new Map([...m].filter(([id]) => !named(id)));
+  return {
+    outstanding: new Map([...s.outstanding].filter(([, sent]) => !named(sent.modelId))),
+    latestNonce: without(s.latestNonce),
+    chats: without(s.chats),
+    drafts: without(s.drafts),
+  };
+}

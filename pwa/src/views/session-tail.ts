@@ -1,45 +1,34 @@
-import { el, dismissible } from './parts.js';
+import { HistoryDiagnostics } from '../diagnostics/history.js';
+import { dismissible } from './parts.js';
 import type { Handlers, Harness, ApprovalStatus } from './types.js';
 import type { Frame } from '../wire.js';
-import { isNativeReceipt, toTraceItems, type ApprovalOutcome, type TraceItem } from '../trace.js';
-import { stoppedDivider } from './session-status.js';
-import { conversationChannel } from '../model/workspaces.js';
+import { foldCompactionSummaries, isNativeReceipt, toTraceItems, type ApprovalOutcome, type TraceItem } from '../trace.js';
+import { resolvedRepeatsCard } from './approval.js';
 import { noteMessage } from '../model/path-links.js';
 import {
-  GAP_PAGE, traceRow, chatFailureRow, restageCoordinatorRow, notePathMessages, refreshPathBubbles, type TraceContext, type SessionState,
+  traceRow, chatFailureRow, restageCoordinatorRow, notePathMessages, refreshPathBubbles, type TraceContext, type SessionState,
 } from './session-parts.js';
+import {
+  historyBatch, matchHistoryRows, trimHistoryWindow, type HistoryDirection, type HistoryRow,
+} from '../model/history.js';
+import { HistoryDriver } from '../model/history-driver.js';
+import { readHistoryBatch } from '../model/history-read.js';
+import { ResidentHistorySource } from '../model/resident-history-source.js';
+import { historyReserveNeedsPaint, pinHistoryNewest, observeHistoryWindow, paintHistoryStatus, preservesVisibleHistory, renderHistoryWindow, scheduleHistoryRetry, type HistoryPaint } from './history-window.js';
+import type { Conn } from '../conn.js';
 import { preserveCoordinatorStage } from '../model/trace.js';
 import { DEFAULT_DISPLAY_PREFS, type DisplayPrefs } from '../store.js';
 
-/** The signature holds every input the tail renders. A comparison in
- * `refreshTail` skips row replacement when none changed. Destroying a node
- * between pointer-down and click loses the tap, especially on single-select
- * approval cards that submit immediately. Activity maps must not trigger
- * that replacement unless a rendered input changed.
- *
- * Compare handlers by identity because row and gap listeners capture them.
- * The cache rejects duplicate sequences instead of replacing frames and
- * joins multipart records into new objects before insertion. Compare these
- * immutable frames by identity and order: backfilling a full ring can change
- * its middle without changing its length or last sequence. Approval cards
- * read lifecycle state to determine whether they can be answered and why
- * they cannot. Compare that state and the decision statuses, flattened to
- * a string. Include gap text, chat failures, the rendered stopped divider
- * (which depends on mode and the render clock), harness, coordinator stages,
- * child names, native-child status and display preferences.
- *
- * Keep unsubmitted choices and typed answers on their existing nodes.
- * Including them in the signature would rebuild cards on every selection or
- * keystroke. */
+/** A tail scrolled to within this many pixels of its end counts as pinned. */
+export const EDGE_PX = 8;
+
 interface TailSignature {
   modelId: string;
   h: Handlers;
   frames: readonly Frame[];
-  gapCount: number | null;
   stateWord: string;
   approvals: string;
   chat: string | null;
-  divider: string | null;
   /** Trace frames can precede the activity row that identifies their harness.
    * Include the harness so receiving that row reparses the same frame
    * objects instead of leaving their initial unrecognised rendering on
@@ -77,43 +66,42 @@ function childNamesKey(names: ReadonlyMap<string, string>): string {
  * folding combines only consecutive links to one exact child, never generic
  * list links. The newest item supplies the status and the count records
  * repeats. */
-interface TailRow {
-  item: TraceItem; ts: number; key: string; seqs?: number[];
-  /** Source sequences for a coordinator message, oldest first. See
-   * `foldCoordinatorMessages`. */
-  messageSeqs?: number[];
+interface TailRow extends HistoryRow {
+  item: TraceItem; ts: number;
 }
 
 function seqOf(key: string): number {
   return Number(key.slice(0, key.indexOf(':')));
 }
 
+function combineDelegation(previous: TailRow | undefined, row: TailRow): TailRow | undefined {
+  if (row.item.kind !== 'nativeDelegation' || row.item.childIds.length !== 1
+    || previous?.item.kind !== 'nativeDelegation' || previous.item.childIds.length !== 1
+    || previous.item.childIds[0] !== row.item.childIds[0]) return undefined;
+  const sources = [...previous.sources, ...row.sources];
+  return { ...row, sources, item: { ...row.item, coalesced: sources.length - 1 } };
+}
+
 function coalesceDelegations(rows: TailRow[]): TailRow[] {
   const out: TailRow[] = [];
   for (const row of rows) {
-    const last = out[out.length - 1];
-    if (row.item.kind === 'nativeDelegation' && row.item.childIds.length === 1
-      && last?.item.kind === 'nativeDelegation' && last.item.childIds.length === 1
-      && last.item.childIds[0] === row.item.childIds[0]) {
-      const seqs = [...(last.seqs ?? [seqOf(last.key)]), seqOf(row.key)];
-      out[out.length - 1] = {
-        ...row, seqs, item: { ...row.item, coalesced: seqs.length - 1 },
-      };
-      continue;
-    }
-    out.push(row);
+    const combined = combineDelegation(out.at(-1), row);
+    if (combined) out[out.length - 1] = combined;
+    else out.push(row);
   }
   return out;
+}
+
+function combineCoordinator(first: TailRow, row: TailRow): TailRow {
+  if (first.item.kind !== 'coordinatorMessage' || row.item.kind !== 'coordinatorMessage') return first;
+  const stage = preserveCoordinatorStage(first.item.stage, row.item.stage) ? first.item.stage : row.item.stage;
+  return { ...first, item: { ...first.item, stage }, sources: [...first.sources, ...row.sources] };
 }
 
 /** Delivery-stage records share a `message_id` on every participant's trace.
  * Render one row at the first retained record, with the latest stage under
  * the projection's forward-only rule. Rendering each record would repeat the
- * same message and final label several times.
- *
- * The splice path updates that row in place. Record its source sequences in
- * `MESSAGE_SEQS` so eviction of the first source, while later sources
- * remain, forces a full draw at the new first source's position. */
+ * same message and final label several times. */
 function foldCoordinatorMessages(rows: TailRow[]): TailRow[] {
   const out: TailRow[] = [];
   const at = new Map<string, number>();
@@ -122,37 +110,17 @@ function foldCoordinatorMessages(rows: TailRow[]): TailRow[] {
     const index = at.get(row.item.messageId);
     if (index === undefined) {
       at.set(row.item.messageId, out.length);
-      out.push({ ...row, messageSeqs: [seqOf(row.key)] });
+      out.push(row);
       continue;
     }
-    const first = out[index]!;
-    if (first.item.kind !== 'coordinatorMessage') continue;
-    const stage = preserveCoordinatorStage(first.item.stage, row.item.stage) ? first.item.stage : row.item.stage;
-    out[index] = {
-      ...first, item: { ...first.item, stage }, messageSeqs: [...first.messageSeqs!, seqOf(row.key)],
-    };
+    out[index] = combineCoordinator(out[index]!, row);
   }
   return out;
 }
 
-const MESSAGE_SEQS = 'data-message-seqs';
-
-function messageSeqsOf(row: Element): number[] {
-  const absorbed = row.getAttribute(MESSAGE_SEQS);
-  if (absorbed !== null) return absorbed.split(',').map(Number);
-  return [seqOf(row.getAttribute('data-key') ?? '0:0')];
-}
-
-/** The attribute records the sequences combined into a delegation row so
- * eviction can trim it to the same result as a full draw of the retained
- * frames. */
-const DELEGATION_SEQS = 'data-delegation-seqs';
-
 function drawRow(row: TailRow, ctx: TraceContext): HTMLElement {
-  const node = traceRow(row.item, row.ts, { ...ctx, seq: seqOf(row.key) });
+  const node = traceRow(row.item, row.ts, { ...ctx, seq: seqOf(row.key), rowKey: row.key });
   node.setAttribute('data-key', row.key);
-  if (row.seqs && row.seqs.length > 1) node.setAttribute(DELEGATION_SEQS, row.seqs.join(','));
-  if (row.messageSeqs && row.messageSeqs.length > 1) node.setAttribute(MESSAGE_SEQS, row.messageSeqs.join(','));
   return node;
 }
 
@@ -211,8 +179,8 @@ function conversationItems(frame: Frame, at: number, modelId: string, state: Ses
   return applyCoordinatorProjection(toTraceItems(frame.body, harnessOf(state)), state);
 }
 
-function drawnFrameItems(frame: Frame, at: number, modelId: string, state: SessionState): TraceItem[] {
-  return drawnItems(conversationItems(frame, at, modelId, state), displayOf(state).thinkingAnimation);
+function drawnFrameItems(frame: Frame, at: number, modelId: string, state: SessionState): DrawnEntry[] {
+  return drawnEntries(conversationItems(frame, at, modelId, state), displayOf(state).thinkingAnimation);
 }
 
 /** Resolve thinking signals here, separately from parsing. Claude signals
@@ -225,15 +193,20 @@ function drawnFrameItems(frame: Frame, at: number, modelId: string, state: Sessi
  * turns. Drop wrappers whose contents all disappear, but retain wrappers
  * that were already empty. */
 export function drawnItems(items: readonly TraceItem[], thinkingAnimation: boolean): TraceItem[] {
-  const out: TraceItem[] = [];
-  for (const item of items) {
+  return drawnEntries(items, thinkingAnimation).map(({ item }) => item);
+}
+
+type DrawnEntry = { item: TraceItem; index: number };
+
+export function drawnEntries(items: readonly TraceItem[], thinkingAnimation: boolean): DrawnEntry[] {
+  const out: DrawnEntry[] = [];
+  for (const [index, item] of items.entries()) {
     const drawn = drawnItem(item, thinkingAnimation);
-    if (drawn !== null) { out.push(drawn); continue; }
-    // If the imported record's final item is hidden, transfer its unanswered
-    // mark to the last rendered imported item.
-    const last = out[out.length - 1];
-    if (item.kind === 'imported' && item.unanswered && last?.kind === 'imported') {
-      out[out.length - 1] = { ...last, unanswered: true };
+    if (drawn !== null) { out.push({ item: drawn, index }); continue; }
+    // A hidden final import still marks the last visible import unanswered.
+    const last = out.at(-1);
+    if (item.kind === 'imported' && item.unanswered && last?.item.kind === 'imported') {
+      out[out.length - 1] = { ...last, item: { ...last.item, unanswered: true } };
     }
   }
   return out;
@@ -342,28 +315,6 @@ function applyCoordinatorProjection(items: TraceItem[], state: SessionState): Tr
   });
 }
 
-/** Cache the drawn signature and approval outcomes. Outcomes require parsing
- * the entire trace, whereas splicing must cost only the changed records. An
- * arriving outcome forces a rebuild because it changes an earlier card.
- *
- * Retain `settled` across splices, including evicted request ids. Their
- * cards precede their outcomes and were evicted first, so the extra entries
- * cannot enable controls on those removed cards.
- *
- * Do not replace the map with an empty one. A request re-emitted at a new
- * sequence after its outcome is appended by `TraceCache.append`, which
- * dedups by sequence. Its newly spliced card must remain resolved. Full
- * draws collect outcomes in trace order, retaining the latest outcome for
- * each request. */
-interface DrawnTail {
-  signature: TailSignature;
-  settled: Map<string, ApprovalOutcome>;
-}
-
-/** Associate cached render state with the tail node so sessions rendered into
- * different roots cannot reuse each other's state. */
-const drawnTail = new WeakMap<HTMLElement, DrawnTail>();
-
 /** Sort by request id so map insertion order does not trigger a redraw.
  * Encode the id, state and result with JSON: separator joins could collide
  * when server-supplied text contains the separator. */
@@ -387,19 +338,15 @@ function harnessOf(state: SessionState): Harness {
   return state.harness ?? 'claude-code';
 }
 
-function tailSignature(
-  modelId: string, state: SessionState, h: Handlers, divider: string | null,
-): TailSignature {
+function tailSignature(modelId: string, state: SessionState, h: Handlers): TailSignature {
   return {
     modelId,
     h,
     frames: state.frames,
-    gapCount: state.gap ? state.gap.count : null,
     stateWord: state.stateWord,
     approvals: approvalsKey(state.approvals),
     chat: state.chat
       ? JSON.stringify([state.chat.nonce, state.chat.text, state.chat.reason, state.chat.unknown === true]) : null,
-    divider,
     harness: harnessOf(state),
     coordinatorMessages: coordinatorMessagesKey(state.coordinatorMessages),
     childNames: childNamesKey(childNamesOf(modelId, state)),
@@ -413,553 +360,98 @@ function displayOf(state: SessionState): DisplayPrefs {
   return state.display ?? DEFAULT_DISPLAY_PREFS;
 }
 
-/** A tail change identifies the changed rendered input by field name rather
- * than a boolean. The word `records` stands for any frame-list change. */
-type TailChange =
-  | 'model-id' | 'handlers' | 'gap' | 'state-word'
-  | 'approvals' | 'chat' | 'divider' | 'harness' | 'coordinator-projection' | 'child-names'
-  | 'native-child' | 'format-messages' | 'thinking-animation' | 'records';
-
-/** The full-draw reason is recorded in `data-tail-rebuild` so a failed
- * DOM-identity assertion identifies why the rows were replaced.
- *
- * Report the first condition that prevents splicing, in evaluation order:
- * unsupported frame-list shape, changed rendered input, then `spliceRows`
- * fallback. Concurrent changes may have other causes, but the reason names
- * the branch that selected the rebuild. */
-export type TailRebuildReason =
-  // Frame changes map to a frame-list shape reason through `CHANGE_REASON`,
-  // never directly to `records`.
-  | Exclude<TailChange, 'records'>
-  // No signature exists for this tail node, including after a shell
-  // replacement.
-  | 'first-draw'
-  // The first record arrived after an empty draw.
-  | 'first-record'
-  | 'no-records'
-  // The oldest requested frame is absent from the drawn frame list.
-  | 'records-replaced'
-  // Removing a suffix cannot be expressed as dropping frames from the front.
-  | 'records-shrank'
-  // Backfill changed the retained frame order.
-  | 'records-diverged'
-  // An arriving outcome changes an earlier approval card that splicing does
-  // not revisit.
-  | 'approval-outcome'
-  // Evicting the first of several message records moves the row to the first
-  // retained record.
-  | 'message-row-moved';
-
-/** The mapping requires an explicit rebuild reason for every `TailChange`.
- * A typed `Record` catches a new compared field without a diagnostic mapping. */
-const CHANGE_REASON: Record<TailChange, TailRebuildReason> = {
-  'model-id': 'model-id',
-  handlers: 'handlers',
-  gap: 'gap',
-  'state-word': 'state-word',
-  approvals: 'approvals',
-  chat: 'chat',
-  divider: 'divider',
-  harness: 'harness',
-  'coordinator-projection': 'coordinator-projection',
-  'child-names': 'child-names',
-  'native-child': 'native-child',
-  'format-messages': 'format-messages',
-  'thinking-animation': 'thinking-animation',
-  records: 'records-diverged',
-};
-
-function tailChange(a: TailSignature, b: TailSignature): TailChange | null {
-  if (a.modelId !== b.modelId) return 'model-id';
-  if (a.h !== b.h) return 'handlers';
-  if (a.gapCount !== b.gapCount) return 'gap';
-  if (a.stateWord !== b.stateWord) return 'state-word';
-  if (a.approvals !== b.approvals) return 'approvals';
-  if (a.chat !== b.chat) return 'chat';
-  if (a.divider !== b.divider) return 'divider';
-  if (a.harness !== b.harness) return 'harness';
-  if (a.coordinatorMessages !== b.coordinatorMessages) return 'coordinator-projection';
-  if (a.childNames !== b.childNames) return 'child-names';
-  if (a.nativeChild !== b.nativeChild) return 'native-child';
-  if (a.formatMessages !== b.formatMessages) return 'format-messages';
-  if (a.thinkingAnimation !== b.thinkingAnimation) return 'thinking-animation';
-  if (a.frames.length !== b.frames.length) return 'records';
-  for (let i = 0; i < a.frames.length; i += 1) if (a.frames[i] !== b.frames[i]) return 'records';
-  return null;
-}
-
 function sameTail(a: TailSignature, b: TailSignature): boolean {
-  return tailChange(a, b) === null;
-}
-
-/** The attribute marks the stopped divider and chat failure row so splicing
- * can find the end of the records without calculating child offsets. */
-const TAIL_END = 'data-tail-end';
-
-/** Diagnostics remain on the persistent tail node so tests can read them after
- * row replacement. Count rebuilds, excluding the first draw: `0` with
- * `first-draw` means no rows have yet been destroyed. */
-const TAIL_REBUILD = 'data-tail-rebuild';
-const TAIL_REBUILDS = 'data-tail-rebuilds';
-
-/** Only front eviction and end append are representable. Retained frames must
- * be unchanged and in the same order. */
-interface TailDelta {
-  dropped: readonly Frame[];
-  added: readonly Frame[];
-}
-
-/** Carry the rebuild reason explicitly. Each fallback branch has the
- * information needed to distinguish its cause. */
-type TailPlan = { splice: TailDelta } | { rebuild: TailRebuildReason };
-
-/** A full cache evicts from the front on every append, so splicing must
- * support front removal and end addition even when the frame count is
- * unchanged. A prefix-only check rebuilt a thousand nodes for one arriving
- * record in a long session.
- *
- * All other rendered inputs must match: gap, divider and chat rows are
- * outside the changed ends, and approval cards depend on lifecycle and
- * decision status. Use the shared signature comparison on the retained
- * frames to avoid diverging comparison lists that could splice while leaving
- * outdated rows on screen.
- *
- * Compare immutable cached frames by identity and order. Length, last
- * sequence, or a changed first frame cannot distinguish eviction from
- * backfill. A record inserted into the middle changes retained order and
- * requires a full draw. */
-function tailPlan(drawn: TailSignature, next: TailSignature): TailPlan {
-  const oldest = next.frames[0];
-  if (!oldest) return { rebuild: 'no-records' };
-  // Find the retained prefix by identity. Matching sequence alone could
-  // accept a replacement frame as the object already rendered.
-  let from = 0;
-  while (from < drawn.frames.length && drawn.frames[from] !== oldest) from += 1;
-  if (from === drawn.frames.length) {
-    // Distinguish the first record after an empty draw from replacement of
-    // an existing record list, so diagnostics do not imply a replacement
-    // that did not occur.
-    return { rebuild: drawn.frames.length === 0 ? 'first-record' : 'records-replaced' };
-  }
-  const kept = drawn.frames.slice(from);
-  if (next.frames.length < kept.length) return { rebuild: 'records-shrank' };
-  const change = tailChange(
-    { ...drawn, frames: kept }, { ...next, frames: next.frames.slice(0, kept.length) },
-  );
-  if (change) return { rebuild: CHANGE_REASON[change] };
-  return { splice: { dropped: drawn.frames.slice(0, from), added: next.frames.slice(kept.length) } };
-}
-
-/** Splicing preserves retained row nodes while removing evicted rows and
- * appending new ones. Their disclosure state, selected options, typed answers
- * and active taps belong to those nodes. Full draws can restore values but cannot
- * restore a tap.
- *
- * Return `true` on success or the rebuild reason on fallback. Check approval
- * outcomes and message-row movement before changing nodes: either changes an
- * earlier row that appending cannot update correctly. A missing source for a
- * partly evicted delegation returns `records-diverged` during trimming, so
- * that fallback may follow earlier row removals. The caller must then
- * rebuild. */
-function spliceRows(
-  tail: HTMLElement, delta: TailDelta, drawn: DrawnTail,
-  modelId: string, state: SessionState, h: Handlers,
-): true | TailRebuildReason {
-  const rows: TailRow[] = [];
-  // Added frames are a suffix of `state.frames`, so derive their indices
-  // from the suffix length.
-  const firstAdded = state.frames.length - delta.added.length;
-  for (const [n, f] of delta.added.entries()) {
-    const items = drawnFrameItems(f, firstAdded + n, modelId, state);
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i]!;
-      if (item.kind === 'approvalResolved') return 'approval-outcome';
-      rows.push({ item, ts: f.ts, key: `${f.seq}:${i}` });
-    }
-  }
-  const ctx: TraceContext = {
-    modelId,
-    h,
-    ...(state.pathMessages ? { pathMessages: state.pathMessages } : {}),
-    childNames: childNamesOf(modelId, state),
-    stateWord: state.stateWord,
-    settled: drawn.settled,
-    // Only `approvalResolved` rows consult offered rules. Those rows force a
-    // rebuild before mutation, so this path needs no potentially stale copy.
-    offeredRule: new Set<string>(),
-    ...(state.approvals ? { approvals: state.approvals } : {}),
-    // Retained cards keep choices on their nodes. New cards have no earlier
-    // choices to restore, so no DOM selection snapshot is needed.
-    chosen: new Map(),
-    // Retained answer fields keep their values on their nodes. New cards
-    // need no typed-answer snapshot.
-    typed: new Map(),
-    display: displayOf(state),
-  };
-  // Remove rows by source sequence, not child count: one frame can render
-  // several rows or none. Stop at the first retained row so removal costs
-  // only the evicted prefix. Skip the unkeyed leading gap marker.
-  //
-  // WebKit at iPhone metrics adjusted the scroll offset by exactly the
-  // height of removed rows above the viewport, keeping the retained row
-  // stationary. An extra scroll write would duplicate that adjustment and
-  // can interrupt a gesture. A full rebuild destroys those anchor nodes and
-  // cannot rely on the same adjustment, even if `scrollTop` stays unchanged.
-  const gone = new Set(delta.dropped.map((f) => f.seq));
-  // Check before removal: evicting a message's first record while retaining
-  // later records moves its row downward in a full draw.
-  if (gone.size > 0) {
-    for (const child of Array.from(tail.querySelectorAll(`:scope > [${MESSAGE_SEQS}]`))) {
-      const seqs = messageSeqsOf(child);
-      if (gone.has(seqs[0]!) && seqs.some((seq) => !gone.has(seq))) return 'message-row-moved';
-    }
-  }
-  if (delta.dropped.length > 0) {
-    for (const child of Array.from(tail.children)) {
-      const key = child.getAttribute('data-key');
-      if (key === null) continue;
-      // Trim a partly evicted delegation to the newest retained frame and
-      // count that a full draw would produce. Stop at this retained boundary
-      // row rather than dropping or preserving the whole folded group.
-      const absorbed = child.getAttribute(DELEGATION_SEQS);
-      if (absorbed !== null) {
-        const seqs = absorbed.split(',').map(Number);
-        const kept = seqs.filter((seq) => !gone.has(seq));
-        if (kept.length === seqs.length) break;
-        if (kept.length === 0) { child.remove(); continue; }
-        const newest = kept[kept.length - 1]!;
-        const fAt = state.frames.findIndex((candidate) => candidate.seq === newest);
-        const f = fAt < 0 ? undefined : state.frames[fAt];
-        const items = f ? drawnFrameItems(f, fAt, modelId, state) : [];
-        const at = items.findIndex((item) => item.kind === 'nativeDelegation');
-        if (!f || at < 0) return 'records-diverged';
-        const item = items[at]!;
-        const trimmed: TailRow = {
-          item: { ...item, coalesced: kept.length - 1 } as TraceItem, ts: f.ts, key: `${newest}:${at}`,
-          ...(kept.length > 1 ? { seqs: kept } : {}),
-        };
-        child.replaceWith(drawRow(trimmed, ctx));
-        break;
-      }
-      if (!gone.has(seqOf(key))) break;
-      child.remove();
-    }
-  }
-  // Insert before the stopped divider and chat status. Appending after a
-  // refusal could make a later record look like a reply to an undelivered
-  // message. Query `TAIL_END` instead of calculating child offsets: an
-  // incorrect offset can silently return null and append after those rows.
-  // The `gapmark` class cannot distinguish a closing divider from the
-  // leading gap marker.
-  //
-  // Combine coordinator stages just as `foldCoordinatorMessages` does.
-  // Update an existing or newly batched message row forward in place and
-  // record its source sequences. Look up rows after eviction so a message
-  // whose earlier sources were all removed starts anew at its first retained
-  // record.
-  const drawnMessages = new Map<string, Element>();
-  for (const child of Array.from(tail.querySelectorAll(':scope > [data-coordinator-message]'))) {
-    drawnMessages.set(child.getAttribute('data-coordinator-message')!, child);
-  }
-  const arriving = new Map<string, number>();
-  const kept: TailRow[] = [];
-  for (const row of rows) {
-    if (row.item.kind !== 'coordinatorMessage') { kept.push(row); continue; }
-    const id = row.item.messageId;
-    const onScreen = drawnMessages.get(id);
-    if (onScreen) {
-      const was = onScreen.getAttribute('data-coordinator-stage') ?? '';
-      if (!preserveCoordinatorStage(was, row.item.stage)) restageCoordinatorRow(onScreen, row.item.stage);
-      onScreen.setAttribute(MESSAGE_SEQS, [...messageSeqsOf(onScreen), seqOf(row.key)].join(','));
-      continue;
-    }
-    const index = arriving.get(id);
-    if (index !== undefined) {
-      const first = kept[index]!;
-      if (first.item.kind !== 'coordinatorMessage') continue;
-      const stage = preserveCoordinatorStage(first.item.stage, row.item.stage) ? first.item.stage : row.item.stage;
-      kept[index] = { ...first, item: { ...first.item, stage }, messageSeqs: [...first.messageSeqs!, seqOf(row.key)] };
-      continue;
-    }
-    arriving.set(id, kept.length);
-    kept.push({ ...row, messageSeqs: [seqOf(row.key)] });
-  }
-  const before = tail.querySelector(`:scope > [${TAIL_END}]`);
-  // Insert a fragment once to batch layout work for a burst of records. The
-  // observer still receives the same number of inserted nodes.
-  const batch = document.createDocumentFragment();
-  // Combine consecutive delegation links with the last retained or batched
-  // row so splicing produces the same grouping as a full draw.
-  let lastRow: Element | null = before ? before.previousElementSibling : tail.lastElementChild;
-  for (const next of kept) {
-    let toDraw = next;
-    if (next.item.kind === 'nativeDelegation' && next.item.childIds.length === 1 && lastRow !== null
-      && lastRow.getAttribute('data-delegation-child') === next.item.childIds[0]) {
-      const previous = lastRow.getAttribute(DELEGATION_SEQS)?.split(',').map(Number)
-        ?? [seqOf(lastRow.getAttribute('data-key') ?? '0:0')];
-      const seqs = [...previous, seqOf(next.key)];
-      toDraw = { ...next, seqs, item: { ...next.item, coalesced: seqs.length - 1 } };
-      lastRow.remove();
-    }
-    const row = drawRow(toDraw, ctx);
-    batch.appendChild(row);
-    lastRow = row;
-  }
-  tail.insertBefore(batch, before);
+  if (a.modelId !== b.modelId) return false;
+  if (a.h !== b.h) return false;
+  if (a.stateWord !== b.stateWord) return false;
+  if (a.approvals !== b.approvals) return false;
+  if (a.chat !== b.chat) return false;
+  if (a.harness !== b.harness) return false;
+  if (a.coordinatorMessages !== b.coordinatorMessages) return false;
+  if (a.childNames !== b.childNames) return false;
+  if (a.nativeChild !== b.nativeChild) return false;
+  if (a.formatMessages !== b.formatMessages) return false;
+  if (a.thinkingAnimation !== b.thinkingAnimation) return false;
+  if (a.frames.length !== b.frames.length) return false;
+  for (let i = 0; i < a.frames.length; i += 1) if (a.frames[i] !== b.frames[i]) return false;
   return true;
 }
 
-/** Patch only the count while it remains on the same side of `GAP_PAGE`.
- * Retain the controls and listeners built by `gapMarkerRow`. */
-function patchGapMarker(marker: Element, count: number): void {
-  marker.setAttribute('data-missing', String(count));
-  const all = marker.querySelector('[data-expand-all]');
-  if (all) all.textContent = count > GAP_PAGE ? `Load all ${count}` : `Show ${count} earlier`;
+function projectedRow(frame: Frame, index: number, item: TraceItem): TailRow {
+  const key = `${frame.seq}:${index}`;
+  const logicalId = item.kind === 'coordinatorMessage' ? `message:${item.messageId}`
+    : item.kind === 'approval' ? `approval:${item.requestId}` : undefined;
+  return { item, ts: frame.ts, key, record: `${frame.channel}:${frame.seq}`,
+    sources: [`${frame.channel}:${key}`], ...(logicalId === undefined ? {} : { logicalId }) };
 }
 
-/** Build the leading marker separately so count changes do not require
- * replacing the trace rows. */
-function gapMarkerRow(count: number, modelId: string, h: Handlers): HTMLElement {
-  const marker = el('div', { className: 'gapmark' });
-  // Expose the missing-record count for pagination checks.
-  marker.setAttribute('data-missing', String(count));
-  marker.appendChild(el('span', { className: 'rule' }));
-  // Describe missing records without attributing them to an outage: an
-  // initial tail subscription also omits older records. Above one page,
-  // offer both another page and the whole gap, labelled with their
-  // respective counts.
-  if (count > GAP_PAGE) {
-    const some = el('button', {}, `Load ${GAP_PAGE} more`);
-    some.setAttribute('data-expand-some', '');
-    some.addEventListener('click', () => h.onExpandGap(conversationChannel(modelId), GAP_PAGE));
-    marker.appendChild(some);
-    const all = el('button', {}, `Load all ${count}`);
-    all.setAttribute('data-expand-all', '');
-    all.addEventListener('click', () => h.onExpandGap(conversationChannel(modelId)));
-    marker.appendChild(all);
-  } else {
-    // At or below one page, both choices fetch the same records.
-    const gapBtn = el('button', {}, `Show ${count} earlier`);
-    gapBtn.setAttribute('data-expand-all', '');
-    gapBtn.addEventListener('click', () => h.onExpandGap(conversationChannel(modelId)));
-    marker.appendChild(gapBtn);
+function rowsFrom(modelId: string, state: SessionState): TailRow[] {
+  const rows: TailRow[] = [];
+  for (let at = 0; at < state.frames.length; at++) {
+    const frame = state.frames[at]!;
+    drawnFrameItems(frame, at, modelId, state).forEach(({ item, index }) => {
+      rows.push(projectedRow(frame, index, item));
+    });
   }
-  marker.appendChild(el('span', { className: 'rule' }));
-  return marker;
+  return rows;
 }
 
-/** The tail refresh skips unchanged rows, splices changed ends when possible,
- * otherwise rebuilds and restores node-held values. Preserve active taps by
- * avoiding unnecessary replacements. Pin to the newest records only on opening or if already at
- * the bottom, so unrelated traffic does not interrupt reading older records. */
-export function refreshTail(
-  shell: HTMLElement, modelId: string, state: SessionState, h: Handlers, fresh: boolean, now: number,
-): void {
-  const tail = shell.querySelector('.trace-tail') as HTMLElement;
-  const drawn = drawnTail.get(tail);
-  if (state.pathMessages && displayOf(state).formatMessages) {
-    for (const [at, frame] of state.frames.entries()) {
-      if (state.pathMessages.messages.get(modelId)?.has(frame.seq)) {
-        noteMessage(state.pathMessages, modelId, frame.seq, []);
-        continue;
-      }
-      // The snapshot also lists retained non-message frames. Reparse
-      // them only if interpretation or formatting changes.
-      if (drawn?.signature.formatMessages
-        && drawn.signature.harness === harnessOf(state)
-        && drawn.signature.nativeChild === (state.native !== undefined)
-        && drawn.signature.frames.includes(frame)) continue;
-      notePathMessages(drawnFrameItems(frame, at, modelId, state), frame.seq, modelId, state.pathMessages);
-    }
-    refreshPathBubbles(tail, modelId, state.pathMessages);
-  }
-  const divider = stoppedDivider(state, now);
-  const signature = tailSignature(modelId, state, h, divider);
-  if (drawn && sameTail(drawn.signature, signature)) return;
-  const atBottom = tail.scrollHeight - tail.scrollTop - tail.clientHeight < 8;
-  // Splice unchanged retained rows so arrivals cost only changed rows,
-  // rather than the whole conversation.
-  //
-  // Read `atBottom` before mutations. Only that flag controls pinning after
-  // a splice: `fresh` creates a new tail with no `drawnTail` entry and
-  // cannot reach this branch. Readers scrolled back retain their place
-  // through the engine's adjustment described in `spliceRows`, without an
-  // explicit scroll write.
+function foldSummaries(rows: TailRow[]): TailRow[] {
+  return foldCompactionSummaries(rows, (row) => row.item, (row, item, summary) => ({ ...row, item, sources: [...row.sources, ...summary.sources] }));
+}
 
-  // Without a drawn signature there is no splice to consider. Other reasons
-  // come from the branch that prevents splicing.
-  let reason: TailRebuildReason = 'first-draw';
-  if (drawn) {
-    // A full cache changes the gap count on each eviction. Patch that one
-    // row before planning the remaining changes to avoid rebuilding every
-    // trace row.
-    let base = drawn.signature;
-    const marker = tail.firstElementChild;
-    if (base.gapCount !== null && signature.gapCount !== null && base.gapCount !== signature.gapCount
-      && marker !== null && marker.classList.contains('gapmark') && !marker.hasAttribute(TAIL_END)) {
-      // Retain the buttons during count updates so a pointer-down still
-      // reaches the same button on release. Rebuild only when crossing
-      // `GAP_PAGE` changes one control into two or the reverse.
-      if ((base.gapCount > GAP_PAGE) === (signature.gapCount > GAP_PAGE)) patchGapMarker(marker, signature.gapCount);
-      else marker.replaceWith(gapMarkerRow(signature.gapCount, modelId, h));
-      base = { ...base, gapCount: signature.gapCount };
-      drawnTail.set(tail, { ...drawn, signature: base });
-      if (sameTail(base, signature)) return;
-    }
-    const plan = tailPlan(base, signature);
-    if ('splice' in plan) {
-      const spliced = spliceRows(tail, plan.splice, drawn, modelId, state, h);
-      if (spliced === true) {
-        if (atBottom) tail.scrollTop = tail.scrollHeight;
-        drawnTail.set(tail, { signature, settled: drawn.settled });
-        return;
-      }
-      reason = spliced;
-    } else {
-      reason = plan.rebuild;
-    }
+export function projectTailRows(modelId: string, state: SessionState, retained?: ReadonlyMap<string, ApprovalOutcome>) {
+  const rows = rowsFrom(modelId, state);
+  const settled = new Map(retained);
+  const offeredRule = new Set<string>();
+  const cards = new Set<string>();
+  for (const { item } of rows) {
+    if (item.kind === 'approvalResolved') settled.set(item.requestId, item.outcome);
+    if (item.kind !== 'approval') continue;
+    cards.add(item.requestId);
+    if (item.suggestions.length > 0) offeredRule.add(item.requestId);
   }
-  // Store diagnostics on the tail that `replaceChildren()` preserves. The
-  // counter distinguishes a rebuild caused by this event from a reason
-  // retained through subsequent splices. Exclude the first draw, which
-  // destroys no rows.
-  tail.setAttribute(TAIL_REBUILD, reason);
-  if (drawn) tail.setAttribute(TAIL_REBUILDS, String(Number(tail.getAttribute(TAIL_REBUILDS) ?? 0) + 1));
-  else if (!tail.hasAttribute(TAIL_REBUILDS)) tail.setAttribute(TAIL_REBUILDS, '0');
-  // Preserve disclosure state across full draws. Key by frame sequence and
-  // item index: a leading gap marker shifts child positions and would
-  // restore the open state onto the wrong row if keyed by position.
-  const openByKey = new Map<string, boolean>();
-  for (const child of Array.from(tail.children)) {
-    const key = child.getAttribute('data-key');
-    if (key && child.tagName === 'DETAILS') openByKey.set(key, (child as HTMLDetailsElement).open);
-  }
-  // Preserve unsubmitted selections by request id across a rebuild during
-  // multi-tap input. Use `data-option-key`, not visible labels: separate
-  // questions can offer identical labels and must not inherit each other's
-  // selections.
+  return {
+    settled, offeredRule, cards,
+    rows: coalesceDelegations(foldCoordinatorMessages(foldSummaries(rows))).filter(({ item }) =>
+      item.kind !== 'approvalResolved' || !cards.has(item.requestId)
+      || !resolvedRepeatsCard(item, offeredRule.has(item.requestId))),
+  };
+}
+
+function captureApprovalDrafts(tail: HTMLElement) {
   const chosen = new Map<string, Set<string>>();
-  for (const card of Array.from(tail.querySelectorAll('[data-approval]'))) {
-    const id = card.getAttribute('data-approval');
-    if (!id) continue;
-    const picked = new Set<string>();
-    for (const opt of Array.from(card.querySelectorAll('[data-option-key][aria-pressed="true"]'))) {
-      const key = opt.getAttribute('data-option-key');
-      if (key !== null) picked.add(key);
-    }
-    if (picked.size > 0) chosen.set(id, picked);
-  }
-  // Preserve free-text answers by request id and question position. Dropping
-  // them would require retyping or finding pasted text again.
-  //
-  // Include secret fields. This temporary map exists only for the rebuild
-  // and writes no attribute or store, so restoration adds no persistent
-  // copy.
   const typed = new Map<string, Map<number, string>>();
-  for (const card of Array.from(tail.querySelectorAll('[data-approval]'))) {
+  const notes = new Map<string, string>();
+  // Keep drafts by request and field. Secret text is held only during this draw.
+  for (const card of tail.querySelectorAll('[data-approval]')) {
     const id = card.getAttribute('data-approval');
     if (!id) continue;
+    const picked = new Set(Array.from(card.querySelectorAll('[data-option-key][aria-pressed="true"]'))
+      .map((option) => option.getAttribute('data-option-key')!));
+    if (picked.size > 0) chosen.set(id, picked);
+
     const words = new Map<number, string>();
-    for (const field of Array.from(card.querySelectorAll('input[data-answer-text]'))) {
-      const at = field.getAttribute('data-answer-text');
-      if (at === null) continue;
-      const value = (field as HTMLInputElement).value;
-      if (value !== '') words.set(Number(at), value);
+    for (const field of card.querySelectorAll<HTMLInputElement>('input[data-answer-text]')) {
+      if (field.value !== '') words.set(Number(field.getAttribute('data-answer-text')), field.value);
     }
     if (words.size > 0) typed.set(id, words);
+
+    const note = card.querySelector<HTMLInputElement>('input[data-answer-note]')?.value;
+    if (note) notes.set(id, note);
   }
-  // Preserve the card-level note separately from per-question answers, keyed
-  // by request id and read via `data-answer-note`. Restore it after
-  // constructing the card. Choices and per-question text are passed into
-  // construction, where they contribute to initial Send availability.
-  const notes = new Map<string, string>();
-  for (const card of Array.from(tail.querySelectorAll('[data-approval]'))) {
-    const id = card.getAttribute('data-approval');
-    if (!id) continue;
-    const field = card.querySelector('input[data-answer-note]');
-    if (field === null) continue;
-    const value = (field as HTMLInputElement).value;
-    if (value !== '') notes.set(id, value);
-  }
-  tail.replaceChildren();
-  // Keep the missing-history marker in the trace flow as its first row.
-  if (state.gap) tail.appendChild(gapMarkerRow(state.gap.count, modelId, h));
-  // Collect all rows before drawing: an approval card's available actions
-  // depend on an outcome that can occur later in the same trace.
-  const rows: TailRow[] = [];
-  for (const [at, f] of state.frames.entries()) {
-    drawnFrameItems(f, at, modelId, state)
-      .forEach((item, i) => rows.push({ item, ts: f.ts, key: `${f.seq}:${i}` }));
-  }
-  const folded = coalesceDelegations(foldCoordinatorMessages(rows));
-  const settled = new Map<string, ApprovalOutcome>();
-  // Read offered rules from requests. A resolution with
-  // `suggestion_applied: false` cannot distinguish no offered rule from a
-  // dropped rule. Like outcomes, this information requires scanning the
-  // whole trace.
-  const offeredRule = new Set<string>();
-  for (const r of rows) {
-    // Trace-order assignment retains the latest outcome when a request has
-    // multiple resolution records.
-    if (r.item.kind === 'approvalResolved') settled.set(r.item.requestId, r.item.outcome);
-    if (r.item.kind === 'approval' && r.item.suggestions.length > 0) {
-      offeredRule.add(r.item.requestId);
-    }
-  }
-  const ctx: TraceContext = {
-    modelId,
-    h,
-    ...(state.pathMessages ? { pathMessages: state.pathMessages } : {}),
-    childNames: childNamesOf(modelId, state),
-    // Use the lifecycle state, as the action slot does. The display mode
-    // merges `starting`, `handing-off` and `unreachable`, and also merges
-    // `stopped` with `handed-off`, losing distinctions approval cards need.
-    stateWord: state.stateWord,
-    settled,
-    offeredRule,
-    ...(state.approvals ? { approvals: state.approvals } : {}),
-    chosen,
-    typed,
-    display: displayOf(state),
-  };
-  for (const tailRow of folded) {
-    const { key } = tailRow;
-    const row = drawRow(tailRow, ctx);
-    // Restore both open and closed states. Approval cards default open so
-    // blocked requests are visible, but a reader's collapsed card must stay
-    // closed.
-    const wasOpen = openByKey.get(key);
-    if (row.tagName === 'DETAILS' && wasOpen !== undefined) (row as HTMLDetailsElement).open = wasOpen;
-    // Restore the note within this row, avoiding matches against another
-    // rendering of a card elsewhere in the tail.
-    const requestId = row.getAttribute('data-approval');
-    const wasWritten = requestId === null ? undefined : notes.get(requestId);
-    if (wasWritten !== undefined) {
-      const field = row.querySelector('input[data-answer-note]');
-      if (field !== null) (field as HTMLInputElement).value = wasWritten;
-    }
-    tail.appendChild(row);
-  }
-  // Reuse `stoppedDivider`'s text in the signature and row. Mark both
-  // closing rows with `TAIL_END` at construction so splicing inserts before
-  // them without inferring their positions from a child count.
-  if (divider !== null) {
-    const row = el('div', { className: 'gapmark' });
-    row.setAttribute(TAIL_END, '');
-    row.appendChild(el('span', { className: 'rule' }));
-    row.appendChild(el('span', { className: 'eyebrow' }, divider));
-    row.appendChild(el('span', { className: 'rule' }));
-    tail.appendChild(row);
-  }
-  // Append this device's latest undelivered or unknown-delivery send after
-  // trace records. It has no timestamp for chronological insertion. Unknown
-  // delivery does not establish whether the resident received it.
-  //
-  // Dismiss the entire failed bubble with its red refusal line, since
-  // leaving an unmarked bubble would imply delivery. The grey
-  // unknown-delivery row keeps its control at the end. Key by nonce and
-  // state so dismissing unknown delivery cannot hide a later refusal for
-  // that same send.
+  return { chosen, typed, notes };
+}
+
+function restoreApprovalNote(row: HTMLElement, notes: ReadonlyMap<string, string>): void {
+  const requestId = row.getAttribute('data-approval');
+  const value = requestId === null ? undefined : notes.get(requestId);
+  if (value === undefined) return;
+  const field = row.querySelector<HTMLInputElement>('input[data-answer-note]');
+  if (field !== null) field.value = value;
+}
+
+function drawUndelivered(state: SessionState): HTMLElement | null {
   const undelivered = state.chat
     ? dismissible(chatFailureRow(state.chat),
       `chat:${state.chat.nonce}:${state.chat.unknown ? 'unknown' : 'undelivered'}`) : null;
@@ -967,12 +459,392 @@ export function refreshTail(
     const close = undelivered.querySelector(':scope > [data-dismiss]');
     const mark = undelivered.querySelector('.chat-fail');
     if (close && mark) mark.appendChild(close);
-    undelivered.setAttribute(TAIL_END, '');
-    tail.appendChild(undelivered);
+    undelivered.setAttribute('data-history-end', '');
   }
-  if (fresh || atBottom) tail.scrollTop = tail.scrollHeight;
-  // Record the signature only after the draw succeeds. Recording it earlier
-  // could make the next render skip a tail left partially built by an
-  // exception.
-  drawnTail.set(tail, { signature, settled });
+  return undelivered;
+}
+
+function sourceSequence(source: string): number {
+  return Number(source.split(':').at(-2));
+}
+
+function mergeFrames(held: readonly Frame[], fresh: readonly Frame[]): Frame[] {
+  const merged = new Map(held.map((frame) => [frame.seq, frame]));
+  for (const frame of fresh) merged.set(frame.seq, frame);
+  return [...merged.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/** The cache may hold a hole from records produced while the phone was away
+ * or across a daemon restart. Older records come from the store instead. */
+function newestRun(frames: readonly Frame[]): readonly Frame[] {
+  let start = frames.length - 1;
+  while (start > 0 && frames[start - 1]!.seq === frames[start]!.seq - 1) start--;
+  return start <= 0 ? frames : frames.slice(start);
+}
+
+export class ResidentHistoryWindow {
+  private readonly driver: HistoryDriver;
+  private readonly source: ResidentHistorySource;
+  private active: AbortController | null = null;
+  private observer: ReturnType<typeof observeHistoryWindow> | null = null;
+  private tail: HTMLElement | null = null;
+  private input: SessionState | null = null;
+  private retained: readonly Frame[] = [];
+  private rows: TailRow[] = [];
+  private drawn = new Map<string, TailRow>();
+  private signature: TailSignature | null = null;
+  private drawnSignature: TailSignature | null = null;
+  private drawnLine: string | null = null;
+  private drawnHasEarlier = false;
+  private drawnSettled: ReadonlyMap<string, ApprovalOutcome> = new Map();
+  private context: Handlers | null = null;
+  private settled = new Map<string, ApprovalOutcome>();
+  private olderAt = 0;
+  private newerAt = 0;
+  private opening = true;
+  private bootstrapped = false;
+  private jump = false;
+  private followingGap = false;
+  private readonly diagnostics: HistoryDiagnostics;
+
+  constructor(
+    private readonly conn: Pick<Conn, 'readHistoryPage' | 'historyBounds'>,
+    private readonly channel: string,
+    private readonly modelId: string,
+    private readonly changed: () => void,
+  ) {
+    this.diagnostics = new HistoryDiagnostics(() => this.tail, channel);
+    this.source = new ResidentHistorySource(conn, channel, () => conn.historyBounds(channel),
+      () => this.input?.frames ?? []);
+    this.driver = new HistoryDriver({
+      later: scheduleHistoryRetry,
+      observe: (note) => this.diagnostics.note(note),
+      changed, read: (direction) => { void this.load(direction); },
+      cancelRead: () => {
+        this.active?.abort();
+        this.active = null;
+      },
+    });
+  }
+
+  close(): void {
+    this.driver.stop();
+    this.observer?.close();
+    this.observer = null;
+    this.tail = null;
+  }
+
+  jumpToNewest(): void {
+    this.driver.stop();
+    this.observer?.clearIntent();
+    if (this.driver.state.newest) return;
+    this.bootstrapped = false;
+    this.followingGap = false;
+    this.jump = true;
+  }
+
+  pinNewest(): void {
+    if (!this.tail) return;
+    pinHistoryNewest(this.tail, true);
+    this.observer?.painted();
+  }
+
+  private project(frames: readonly Frame[]) {
+    return projectTailRows(this.modelId, { ...this.input!, frames }, this.settled);
+  }
+
+  private pinned(rows: readonly TailRow[], settled: ReadonlyMap<string, ApprovalOutcome>): Set<string> {
+    const held = new Set<string>();
+    const open = new Set(Array.from(this.tail?.querySelectorAll('details[open][data-approval]:not([data-approval-settled])') ?? [])
+      .filter((node) => !node.querySelector('[data-approval-closed]')).map((node) => node.getAttribute('data-history-row')));
+    for (const row of rows) {
+      if (row.item.kind !== 'approval' || settled.has(row.item.requestId)) continue;
+      if (open.has(row.key)) held.add(row.key);
+    }
+    return held;
+  }
+
+  private keep(frames: readonly Frame[], rows: readonly TailRow[]): Frame[] {
+    const seqs = new Set(rows.flatMap((row) => row.sources.map(sourceSequence)));
+    return frames.filter((frame) => seqs.has(frame.seq));
+  }
+
+  private end(rows: readonly TailRow[], direction: HistoryDirection, fallback: number): number {
+    const seqs = rows.flatMap((row) => row.sources.map(sourceSequence));
+    if (seqs.length === 0) return fallback;
+    return direction === 'older' ? Math.min(...seqs) : Math.max(...seqs) + 1;
+  }
+
+  private async load(direction: HistoryDirection): Promise<void> {
+    if (!this.input) return;
+    const active = new AbortController();
+    this.active = active;
+    const at = direction === 'older' ? this.olderAt : this.newerAt;
+    const previous = this.rows;
+    const boundary = direction === 'older' ? previous.at(-1) : previous[0];
+    const cut = (rows: TailRow[]) => {
+      const index = rows.findIndex((row) => row.key === boundary?.key);
+      if (index < 0) return rows;
+      return rows.filter((row, i) => (direction === 'older' ? i <= index : i >= index) || this.drawn.has(row.key));
+    };
+    let receivedThrough = at;
+    const noteRead = this.diagnostics.reading();
+    const result = await readHistoryBatch({
+      source: {
+        read: async (ask, signal) => {
+          noteRead?.('read-sent');
+          const reply = await this.source.read(ask, signal);
+          noteRead?.('read-answered');
+          if (reply.kind !== 'failed' && reply.records.length > 0) {
+            receivedThrough = (reply.records.at(-1)?.seq ?? receivedThrough - 1) + 1;
+          }
+          return reply;
+        },
+      },
+      ask: { direction, at }, signal: active.signal,
+      retained: this.retained, previous,
+      project: (frames) => cut(this.project(mergeFrames([], frames)).rows),
+      keep: (frame) => rowsFrom(this.modelId, { ...this.input!, frames: [frame] }).length > 0,
+    });
+    if (this.active !== active) return;
+    if (result.kind !== 'batch') {
+      this.active = null;
+      if (result.kind === 'failed') this.driver.dispatch({ kind: 'failed' });
+      return;
+    }
+    const tail = this.tail;
+    if (!tail || !this.observer) { this.driver.stop(); return; }
+    this.observer.applyWhenReady(active.signal, () => {
+      if (!tail.isConnected || this.tail !== tail) { this.driver.stop(); return true; }
+      const records = mergeFrames(this.retained, result.records);
+      const { rows: projected, settled } = this.project(records);
+      const batch = historyBatch(this.rows, cut(projected), direction);
+      const candidates = batch.rows;
+      const pins = this.pinned(candidates, settled);
+      const rows = trimHistoryWindow(candidates, direction, pins);
+      const scrollRows = rows.filter((row) => !pins.has(row.key));
+      const dropped = candidates.length > rows.length;
+      if (!preservesVisibleHistory(tail, this.drawn.values(), rows)) {
+        this.driver.dispatch({ kind: 'reject-window' });
+        return true;
+      }
+      const surplus = batch.surplus;
+      const floor = (this.driver.state.floor || result.edge === 'floor') && !(direction === 'newer' && dropped)
+        && !(direction === 'older' && surplus.length > 0);
+      const newest = (this.driver.state.newest || result.edge === 'newest') && !(direction === 'older' && dropped)
+        && !(direction === 'newer' && surplus.length > 0);
+      const retained = this.keep(records, [...rows, ...surplus]);
+      const signature = tailSignature(this.modelId, { ...this.input!, frames: retained }, this.context!);
+      let painted: HistoryPaint | undefined;
+      if (!this.paint(tail, this.input!, this.context!, {
+        rows, retained, signature, floor, observe: (paint) => { painted = paint; },
+      })) return false;
+
+      this.active = null;
+      this.settled = settled;
+      if (direction === 'older') {
+        this.olderAt = result.at;
+        if (dropped) this.newerAt = this.end(scrollRows, 'newer', this.newerAt);
+      } else {
+        this.newerAt = result.edge === 'newest' ? receivedThrough : result.at;
+        if (dropped) this.olderAt = this.end(scrollRows, 'older', this.olderAt);
+      }
+      this.driver.committed(floor, newest, result.edge);
+      const boundaryRow = direction === 'older' ? scrollRows[0] : scrollRows.at(-1);
+      this.diagnostics.committed({
+        floor: this.driver.state.floor, newest: this.driver.state.newest,
+        ...(boundaryRow ? { seq: seqOf(boundaryRow.key) } : {}),
+      });
+      if (this.driver.state.newest) this.followingGap = false;
+      this.rows = rows;
+      this.retained = retained;
+      this.signature = signature;
+      if (painted) this.diagnostics.painting(rows.length)?.(painted);
+      this.changed();
+      return true;
+    });
+  }
+
+  render(tail: HTMLElement, state: SessionState, h: Handlers): void {
+    if (this.tail !== tail) {
+      if (this.tail) this.driver.stop();
+      this.observer?.close();
+      this.tail = tail;
+      this.observer = observeHistoryWindow(tail, (geometry, intent, reader) => {
+        queueMicrotask(() => {
+          if (this.tail === tail && tail.isConnected) {
+            if (reader && intent === 'older') this.followingGap = false;
+            this.driver.approach(geometry, intent, reader, this.conn.historyBounds(this.channel) !== undefined);
+          }
+        });
+      });
+      this.drawn.clear();
+      this.drawnSignature = null;
+      this.opening = true;
+    }
+    const wasNewest = this.driver.state.newest || this.jump;
+    const atBottom = tail.scrollHeight - tail.scrollTop - tail.clientHeight < EDGE_PX;
+    this.input = state;
+    this.context = h;
+    const bounds = this.conn.historyBounds(this.channel);
+    const fresh = state.frames;
+    const bootstrap = !this.bootstrapped;
+    let liveFrom: number | undefined;
+    if (bootstrap) {
+      this.retained = newestRun(fresh);
+      this.olderAt = this.retained[0]?.seq ?? bounds?.floor ?? 0;
+      this.newerAt = (fresh.at(-1)?.seq ?? 0) + 1;
+      this.driver.committed(bounds !== undefined && this.olderAt <= bounds.floor, true);
+      this.bootstrapped = bounds !== undefined;
+    } else if (wasNewest && !this.active) {
+      const added: Frame[] = [];
+      liveFrom = this.newerAt;
+      for (const frame of fresh) {
+        if (frame.seq < this.newerAt) continue;
+        if (frame.seq !== this.newerAt) {
+          this.driver.committed(this.driver.state.floor, false);
+          this.followingGap = atBottom;
+          break;
+        }
+        added.push(frame);
+        this.newerAt++;
+      }
+      this.retained = mergeFrames(this.retained, added);
+    }
+    const held = new Set(this.retained.map((frame) => frame.seq));
+    this.retained = mergeFrames(this.retained, fresh.filter((frame) => held.has(frame.seq)));
+    const signature = tailSignature(this.modelId, { ...state, frames: this.retained }, h);
+    const previous = this.signature;
+    const projectionChanged = previous === null || !sameTail(previous, signature);
+    if (projectionChanged) {
+      const { rows, settled } = this.project(this.retained);
+      this.settled = settled;
+      const pins = this.pinned(this.rows, settled);
+      const matched = matchHistoryRows(this.rows, rows);
+      const displayed = new Set(this.rows.flatMap((row) => row.sources));
+      const thinkingChanged = previous !== null && previous.thinkingAnimation !== signature.thinkingAnimation;
+      const selected = bootstrap ? matched : matched.filter((row) =>
+        row.sources.some((source) => {
+          const seq = sourceSequence(source);
+          return displayed.has(source) || (liveFrom !== undefined && seq >= liveFrom)
+            || (thinkingChanged && seq >= this.olderAt && seq < this.newerAt);
+        }));
+      this.rows = trimHistoryWindow(selected, 'newer', pins);
+      if (this.rows.length < selected.length) {
+        this.olderAt = this.end(this.rows.filter((row) => !pins.has(row.key)), 'older', this.olderAt);
+        this.driver.committed(false, this.driver.state.newest);
+      }
+      if (!this.active && (bootstrap || liveFrom !== undefined && this.newerAt > liveFrom)) {
+        const parkedSurplus = bootstrap ? [] : this.retained.filter((frame) =>
+          frame.seq < this.end(this.rows, 'older', this.olderAt) && frame.seq >= this.olderAt);
+        this.retained = mergeFrames(this.keep(this.retained, this.rows), parkedSurplus);
+      }
+      this.signature = { ...signature, frames: this.retained };
+    }
+    this.observer?.maintain(this.changed);
+    if (!this.paint(tail, state, h)) {
+      this.observer?.deferPaint(this.changed);
+      return;
+    }
+    if (this.opening || this.jump) pinHistoryNewest(tail, true);
+    else if (this.followingGap || (wasNewest && atBottom)) pinHistoryNewest(tail);
+    if (this.followingGap && !this.driver.state.newest) queueMicrotask(() => {
+      if (this.tail === tail && this.followingGap) {
+        this.driver.dispatch({ kind: 'approach', direction: 'newer', rearm: false });
+      }
+    });
+    this.opening = false;
+    this.jump = false;
+    this.observer?.painted();
+  }
+
+  private paint(tail: HTMLElement, state: SessionState, h: Handlers, pending?: {
+    rows: TailRow[]; retained: readonly Frame[]; signature: TailSignature; floor: boolean;
+    observe(paint: HistoryPaint): void;
+  }): boolean {
+    const floor = pending?.floor ?? this.driver.state.floor;
+    const hasEarlier = !floor && this.bootstrapped && (pending?.rows ?? this.rows).length > 0;
+    const line = pending ? (floor ? 'Start of available history.' : null) : this.driver.status;
+    const signature = pending?.signature ?? this.signature!;
+    const records = pending?.retained ?? this.retained;
+    const prior = this.drawnSignature;
+    const drawnFrames = new Map(prior?.frames.map((frame) => [frame.seq, frame]));
+    const retained = new Map(records.map((frame) => [frame.seq, frame]));
+    const sameContext = prior !== null && sameTail({ ...prior, frames: signature.frames }, signature);
+    const rows = (pending?.rows ?? this.rows).map((row) => {
+      const old = this.drawn.get(row.key);
+      const item = row.item;
+      if (sameContext && item.kind === 'coordinatorMessage' && old?.item.kind === 'coordinatorMessage'
+        && old.ts === row.ts && JSON.stringify({ ...old.item, stage: item.stage }) === JSON.stringify(item)) {
+        const node = Array.from(tail.children).find((child) => child.getAttribute('data-history-row') === row.key);
+        if (node) {
+          if (old.item.stage !== item.stage) restageCoordinatorRow(node, item.stage);
+          this.drawn.set(row.key, row);
+          return row;
+        }
+      }
+      const sameOutcome = item.kind !== 'approval'
+        || this.drawnSettled.get(item.requestId) === this.settled.get(item.requestId);
+      return sameContext && sameOutcome && old && old.sources.length === row.sources.length
+        && row.sources.every((source, i) => source === old.sources[i] &&
+          drawnFrames.get(sourceSequence(source)) === retained.get(sourceSequence(source))) ? old : row;
+    });
+    const pathMessages = state.pathMessages;
+    if (pathMessages) {
+      pathMessages.retain(this.modelId, retained.keys());
+      if (signature.formatMessages) {
+        const items = new Map<number, TraceItem[]>();
+        for (const row of rows) {
+          const seq = seqOf(row.key);
+          const entries = items.get(seq) ?? [];
+          entries.push(row.item);
+          items.set(seq, entries);
+        }
+        for (const [seq, entries] of items) {
+          if (pathMessages.messages.get(this.modelId)?.has(seq)) noteMessage(pathMessages, this.modelId, seq, []);
+          else notePathMessages(entries, seq, this.modelId, pathMessages);
+        }
+        refreshPathBubbles(tail, this.modelId, pathMessages);
+      }
+    }
+    const notePaint = pending?.observe ?? this.diagnostics.painting(rows.length);
+    if (!historyReserveNeedsPaint(tail) && prior?.chat === signature.chat && hasEarlier === this.drawnHasEarlier && line === this.drawnLine && rows.length === this.drawn.size && rows.every((row) => this.drawn.get(row.key) === row)) {
+      pending?.observe({ added: 0, removed: 0 });
+      return true;
+    }
+    const { settled, offeredRule, cards } = this.project(records);
+    const drafts = cards.size > 0 ? captureApprovalDrafts(tail) : undefined;
+    const disclosures = new Map(Array.from(tail.querySelectorAll<HTMLDetailsElement>(':scope > details[data-history-row]'))
+      .map((node) => [node.getAttribute('data-history-row'), node.open]));
+    const ctx: TraceContext = {
+      modelId: this.modelId, h, childNames: childNamesOf(this.modelId, state), stateWord: state.stateWord,
+      settled, offeredRule, cards, display: displayOf(state),
+      chosen: drafts?.chosen ?? new Map(), typed: drafts?.typed,
+      ...(pathMessages ? { pathMessages } : {}),
+      ...(state.approvals ? { approvals: state.approvals } : {}),
+    };
+    const next = renderHistoryWindow(tail, rows, (row) => {
+      const node = drawRow(row, ctx);
+      if (drafts && row.item.kind === 'approval') restoreApprovalNote(node, drafts.notes);
+      const open = disclosures.get(row.key);
+      if (open !== undefined && node.tagName === 'DETAILS' && row.item.kind !== 'approval') {
+        (node as HTMLDetailsElement).open = open;
+      }
+      return node;
+    }, { hasEarlier }, this.drawn,
+      sameContext ? this.pinned(rows, settled) : new Set(), () => {
+        paintHistoryStatus(tail, line);
+        if (prior?.chat === signature.chat) return;
+        tail.querySelector(':scope > [data-history-end]')?.remove();
+        const undelivered = drawUndelivered(state);
+        if (undelivered) tail.appendChild(undelivered);
+      }, notePaint);
+    if (next === this.drawn) return false;
+    this.drawn = next;
+    this.drawnSignature = signature;
+    this.drawnLine = line;
+    this.drawnHasEarlier = hasEarlier;
+    this.drawnSettled = settled;
+    return true;
+  }
 }

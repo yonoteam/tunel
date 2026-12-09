@@ -10,6 +10,7 @@ import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
 import type { Frame } from '../src/wire.js';
 import { INSTALLED_VISIBLE_MS } from '../src/model/deploy.js';
+import { ROOT_SENT_LINE } from '../src/views/root-card.js';
 
 document.body.innerHTML = '<div id="app"></div>';
 
@@ -26,7 +27,7 @@ vi.mock('../src/conn.js', () => ({
     subscribe(): void {}
     setPushSubscription(): void {}
     sendDeployCommit(): boolean { return true; }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -61,7 +62,6 @@ function frame(seq: number, type: string, body: unknown): Frame {
 
 const CARD = { request_id: 'rr-1', argv: ['true'], cwd: '/', requested_at: 1, expires_at: 2 };
 
-// Successful results have no dismissal control.
 // Mutation: omit `rootResultDrawn` in `app.ts`. The success line remains after
 // `INSTALLED_VISIBLE_MS`, failing the post-deadline absence check.
 test('a green root result clears itself on the installed-line clock', async () => {
@@ -88,8 +88,6 @@ test('a grey root result clears itself too', async () => {
   expect(root.querySelector('[data-root-result]')).toBeNull();
 });
 
-// Do not apply the success visibility timer to red results. They require explicit
-// dismissal.
 // Mutation: time every result line. The red line disappears with the clock, failing
 // the presence check before dismissal.
 test('a red root result stays until its ×', async () => {
@@ -116,7 +114,7 @@ test('a root card past its expires_at reads as expired', async () => {
   expect(root.querySelector('[data-root-card="rr-9"]')).not.toBeNull();
   vi.advanceTimersByTime(2_000);
   expect(root.querySelector('[data-root-card]')).toBeNull();
-  expect(root.querySelector('[data-root-result="expired"]')?.textContent).toContain('No answer came. It expired.');
+  expect(root.querySelector('[data-root-result="expired"]')?.textContent).toContain('No answer. It expired.');
 });
 
 async function approveWith(root: HTMLElement, answer: unknown): Promise<void> {
@@ -134,7 +132,6 @@ async function approveWith(root: HTMLElement, answer: unknown): Promise<void> {
   await vi.advanceTimersByTimeAsync(10);
 }
 
-// Distinguish `wrong-pin` from a card changed during unwrap.
 // Mutation: map every unsent approval to `rootPinFailed`. The changed-card case displays
 // the PIN error, failing its hidden-error check.
 test('only a wrong PIN reads as a wrong PIN', async () => {
@@ -151,8 +148,6 @@ test('a card that changed under the unwrap says nothing about the PIN', async ()
   expect(root.querySelector('[data-root-verifying]')?.hasAttribute('hidden')).toBe(true);
 });
 
-// Distinguish `no-key` from `wrong-pin`. A device without a deploy key must display the
-// setup error rather than suggest another PIN attempt.
 // Mutation: map `no-key` to `rootPinFailed`. The PIN error appears and the no-key error
 // stays hidden, failing both visibility checks.
 test('a device with no deploy key is told so, not that the PIN is wrong', async () => {
@@ -168,7 +163,7 @@ test('a device with no deploy key is told so, not that the PIN is wrong', async 
 // approval must not unlock controls or report expiry. Keep waiting for the updater
 // result.
 // Mutations: omit the `approvalSent` guard in `rootCardExpired` and the card reports
-// "No answer came. It expired." during execution. Omit it in `rootUnanswered` and the
+// "No answer. It expired." during execution. Omit it in `rootUnanswered` and the
 // controls unlock while the command may still be running.
 test('an approved card waits for the result past its expiry and the answer deadline', async () => {
   const root = await openApp();
@@ -191,7 +186,7 @@ test('an approved card waits for the result past its expiry and the answer deadl
   expect(root.querySelector('[data-root-card="rr-run"]')).not.toBeNull();
   expect(root.querySelector('[data-root-decline]')).toBeNull();
   expect(root.querySelector('[data-root-submit]')).toBeNull();
-  expect(root.querySelector('[data-root-checking]')?.textContent).toBe('Checking the PIN…');
+  expect(root.querySelector('[data-root-checking]')?.textContent).toBe(ROOT_SENT_LINE);
 
   mocks.onCb!({ kind: 'frame', frame: frame(2, 'root_result', { request_id: 'rr-run', outcome: 'ran', exit_code: 0 }) });
   await vi.advanceTimersByTimeAsync(100);

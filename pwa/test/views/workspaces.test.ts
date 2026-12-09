@@ -27,7 +27,7 @@ function row(id: string, fields: Partial<ActivityRow> = {}): ActivityRow {
 }
 const h = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(), onOpenBrowser: vi.fn(), onBrowse: vi.fn(),
+  onSetNotify: vi.fn(), onOpenBrowser: vi.fn(), onBrowse: vi.fn(),
   onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(), onToggleEdit: vi.fn(),
   onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(), onDraftChanged: vi.fn(),
   onOpenSettings: vi.fn(), onDeployApprove: vi.fn(),
@@ -39,17 +39,186 @@ beforeEach(() => {
   for (const value of Object.values(h)) if (typeof value === 'function') (value as ReturnType<typeof vi.fn>).mockClear();
 });
 
-test('a stopped emergency row shows its fixed explanation and ordinary stopped rows add no empty chrome', () => {
+const parts = (node: Element | null | undefined) =>
+  Array.from(node?.querySelectorAll('.meta-part') ?? []).map((part) => part.textContent);
+const editing = () => enterBulkSelection(
+  { active: false, selected: new Set(), confirming: false, outcomes: new Map() }, { kind: 'all' },
+);
+
+test('a stopped resident\'s reason replaces its meta line, in place of the yellow box', () => {
+  const root = document.createElement('div');
+  renderWorkspaces(root, groupWorkspaces([
+    row('mem', { state: 'stopped', reason: 'stopped at a memory limit' }),
+  ]), h);
+  expect(root.querySelector('[data-resident-meta]')).toBeNull();
+  const line = root.querySelector('[data-resident-reason="mem"]') as HTMLElement;
+  expect(line.textContent).toBe('Stopped at its memory limit.');
+  expect(line.className).toBe('resident-meta is-reason');
+  expect(root.querySelector('.reasonline')).toBeNull();
+  expect(root.querySelector('[data-workspace]')!.classList.contains('has-reason')).toBe(true);
+});
+
+test('the disk stopping a resident reads as its sentence, never as the server prose', () => {
   const root = document.createElement('div');
   const reason = 'Tunel stopped this resident because a writable filesystem reached its emergency reserve.';
   renderWorkspaces(root, groupWorkspaces([
-    row('emergency', { state: 'stopped', reason }),
+    row('emergency', { state: 'stopped', reason, workspace_id: 'ws-e' }),
     row('ordinary', { state: 'stopped' }),
   ]), h);
-  expect(root.querySelector('[data-resident="emergency"] .reasonline')?.textContent).toBe(reason);
-  expect(root.querySelector('[data-resident="emergency"] .reasonline svg')).not.toBeNull();
-  expect(root.querySelector('[data-resident="ordinary"] .reasonline')).toBeNull();
+  expect(root.querySelector('[data-resident-reason="emergency"]')?.textContent).toBe('Stopped because the disk is almost full.');
+  expect(root.textContent).not.toContain('emergency reserve');
+  expect(root.querySelector('[data-resident-reason="ordinary"]')).toBeNull();
   expect(root.querySelectorAll('[data-resident-reason]')).toHaveLength(1);
+  expect(root.querySelector('[data-workspace="ws-a"]')!.classList.contains('has-reason')).toBe(false);
+});
+
+test('in a card with several residents only the entry with a reason is tinted', () => {
+  const root = document.createElement('div');
+  renderWorkspaces(root, groupWorkspaces([
+    row('mem', { state: 'stopped', reason: 'stopped at a memory limit' }),
+    row('fine', { state: 'running' }),
+  ]), h);
+  expect(root.querySelector('[data-workspace]')!.classList.contains('has-reason')).toBe(false);
+  expect(root.querySelector('[data-resident="mem"]')!.classList.contains('has-reason')).toBe(true);
+  expect(root.querySelector('[data-resident="fine"]')!.classList.contains('has-reason')).toBe(false);
+  expect(root.querySelector('[data-resident-meta="fine"]')?.textContent).toBe('Claude · Running');
+});
+
+test('while selecting, the selection facts follow the reason', () => {
+  const rows = [
+    row('mem', { state: 'stopped', reason: 'stopped at a memory limit' }),
+    row('kid', { state: 'stopped', parent_id: 'mem', origin: 'tunel-spawned' }),
+  ];
+  const root = document.createElement('div');
+  renderWorkspaces(root, groupWorkspaces(rows), h, { bulkRemoval: editing(), allModels: rows });
+  expect(parts(root.querySelector('[data-resident-reason="mem"]')))
+    .toEqual(['Stopped at its memory limit. ·', 'Removes 1 sub-agent too']);
+});
+
+test('while selecting, a tap on the name of a row with a reason is not taken by a disclosure', () => {
+  const rows = [row('odd', { state: 'stopped', reason: 'a reason this build has never seen' })];
+  const root = document.createElement('div');
+  renderWorkspaces(root, groupWorkspaces(rows), h, { bulkRemoval: editing(), allModels: rows });
+  const name = root.querySelector('[data-resident-open="odd"]') as HTMLElement;
+  // The name sits outside the disclosure, so tapping it cannot open the
+  // explanation; the checkbox stays the row's first child and selects it.
+  expect(name.closest('details')).toBeNull();
+  name.click();
+  expect((root.querySelector('[data-resident-reason="odd"]') as HTMLDetailsElement).open).toBe(false);
+  const entry = root.querySelector('[data-resident="odd"]') as HTMLElement;
+  expect(entry.firstElementChild?.classList.contains('bulk-row-select')).toBe(true);
+  (root.querySelector('[data-bulk-select="odd"]') as HTMLInputElement).click();
+  expect(h.onBulkToggle).toHaveBeenCalledWith('odd');
+});
+
+test('an unreachable row with a pending question keeps Waiting for you after its reason', () => {
+  const root = document.createElement('div');
+  renderWorkspaces(root, groupWorkspaces([
+    row('lost', { state: 'unreachable', reason: 'Lost contact — may still be running', pending_approvals: 1 }),
+  ]), h);
+  expect(parts(root.querySelector('[data-resident-reason="lost"]')))
+    .toEqual(['Lost contact. It may still be running. ·', 'Waiting for you']);
+});
+
+test('an unreachable row without a reason says Lost contact in its meta line, untinted', () => {
+  const root = document.createElement('div');
+  renderWorkspaces(root, groupWorkspaces([row('lost', { state: 'unreachable' })]), h);
+  expect(root.querySelector('[data-resident-meta="lost"]')?.textContent).toBe('Claude · Lost contact');
+  expect(root.querySelector('[data-resident-reason]')).toBeNull();
+  expect(root.querySelector('.has-reason')).toBeNull();
+});
+
+test('an unknown reason keeps the meta line as the ▸\'s message, the reason inside, the card tinted', () => {
+  const root = document.createElement('div');
+  const reason = 'a reason added to the server later';
+  renderWorkspaces(root, groupWorkspaces([row('odd', { state: 'stopped', reason })]), h);
+  const disclosure = root.querySelector('[data-resident-reason="odd"]') as HTMLDetailsElement;
+  expect(disclosure.tagName).toBe('DETAILS');
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.getAttribute('data-unfold')).toBe(`row-reason:odd:${reason}`);
+  expect(disclosure.querySelector('summary [data-resident-meta="odd"]')?.textContent).toBe('Claude · Stopped');
+  expect(disclosure.querySelector('summary')?.textContent).not.toContain(reason);
+  expect(disclosure.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`Tunel gave this reason for the resident’s state.\n\n${reason}`);
+  expect(root.querySelector('[data-workspace]')!.classList.contains('has-reason')).toBe(true);
+});
+
+test('a row reason opened stays open across renderWorkspaces with new rows', () => {
+  const root = document.createElement('div');
+  const odd = row('odd', { state: 'stopped', reason: 'a reason added to the server later' });
+  renderWorkspaces(root, groupWorkspaces([odd]), h);
+  const first = root.querySelector('[data-resident-reason="odd"]') as HTMLDetailsElement;
+  first.open = true;
+  first.dispatchEvent(new Event('toggle'));
+  renderWorkspaces(root, groupWorkspaces([odd, row('new', { last_activity: 2 })]), h);
+  const again = root.querySelector('[data-resident-reason="odd"]') as HTMLDetailsElement;
+  expect(again).not.toBe(first);
+  expect(again.open).toBe(true);
+});
+
+const GIB = 1024 ** 3;
+const disk = (path: string, available: number, level: 'warning' | 'emergency' = 'warning') =>
+  ({ kind: 'disk' as const, path, available_bytes: available * GIB, total_bytes: 100 * GIB, level });
+
+test('two low filesystems give two banners, each with its own ▸ and ×; dismissing one leaves the other, and a level rising to emergency shows again', () => {
+  const root = document.createElement('div');
+  renderWorkspaces(root, [], h, { warnings: [disk('/work', 15), disk('/scratch', 12)] });
+  const banners = Array.from(root.querySelectorAll('[data-disk-warning]'));
+  expect(banners.map((b) => b.getAttribute('data-disk-warning'))).toEqual(['/work', '/scratch']);
+  for (const banner of banners) {
+    expect(banner.querySelectorAll('.s-main details.unfold')).toHaveLength(1);
+    expect(banner.querySelectorAll('[data-dismiss]')).toHaveLength(1);
+  }
+  (root.querySelector('[data-disk-warning="/work"] [data-dismiss]') as HTMLButtonElement).click();
+  renderWorkspaces(root, [], h, { warnings: [disk('/work', 15), disk('/scratch', 12)] });
+  expect(Array.from(root.querySelectorAll('[data-disk-warning]')).map((b) => b.getAttribute('data-disk-warning')))
+    .toEqual(['/scratch']);
+  renderWorkspaces(root, [], h, { warnings: [disk('/work', 4, 'emergency'), disk('/scratch', 12)] });
+  expect(Array.from(root.querySelectorAll('[data-disk-warning]')).map((b) => b.getAttribute('data-disk-warning')))
+    .toEqual(['/work', '/scratch']);
+});
+
+test('the disk warning\'s ▸ stays open across an activity update', () => {
+  const root = document.createElement('div');
+  renderWorkspaces(root, [], h, { warnings: [disk('/stay', 15)] });
+  const first = root.querySelector('[data-disk-warning="/stay"] details.unfold') as HTMLDetailsElement;
+  first.open = true;
+  first.dispatchEvent(new Event('toggle'));
+  renderWorkspaces(root, groupWorkspaces([row('one')]), h, { warnings: [disk('/stay', 14)] });
+  const again = root.querySelector('[data-disk-warning="/stay"] details.unfold') as HTMLDetailsElement;
+  expect(again).not.toBe(first);
+  expect(again.open).toBe(true);
+  expect(again.querySelector('[data-unfold-text]')?.textContent).toContain('free: 14.0 GiB of 100.0 GiB (14.0%)');
+});
+
+test('a launch notice with a detail unfolds it in the red banner, with the × last', () => {
+  const root = document.createElement('div');
+  const reason = 'reading /home/op/elsewhere: Permission denied';
+  renderWorkspaces(root, [], h, { notice: { text: 'reporter not started.', key: 'n7', detail: reason } });
+  const banner = root.querySelector('[data-launch-notice]') as HTMLElement;
+  expect(banner.classList.contains('is-halt')).toBe(true);
+  const main = banner.querySelector('.s-main') as HTMLElement;
+  const disclosure = main.querySelector('details.unfold') as HTMLDetailsElement;
+  expect(disclosure.getAttribute('data-unfold')).toBe('launch:n7');
+  expect(disclosure.querySelector('.unfold-msg')?.textContent).toBe('reporter not started.');
+  expect(disclosure.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`The launch was refused with this reason.\n\n${reason}`);
+  expect(banner.lastElementChild?.hasAttribute('data-dismiss')).toBe(true);
+  // A listed refusal carries no detail and draws no ▸.
+  renderWorkspaces(root, [], h, { notice: { text: 'reporter not started: folder missing.', key: 'n8' } });
+  const plain = root.querySelector('[data-launch-notice] .s-main') as HTMLElement;
+  expect(plain.textContent).toBe('reporter not started: folder missing.');
+  expect(plain.querySelector('details.unfold')).toBeNull();
+});
+
+test('when the disk stopped a resident, the low-disk warning comes before its card', () => {
+  const root = document.createElement('div');
+  const reason = 'Tunel stopped this resident because a writable filesystem reached its emergency reserve.';
+  renderWorkspaces(root, groupWorkspaces([row('emergency', { state: 'stopped', reason })]), h,
+    { warnings: [disk('/order', 4, 'emergency')] });
+  const warning = root.querySelector('[data-disk-warning]') as HTMLElement;
+  const card = root.querySelector('[data-workspace]') as HTMLElement;
+  expect(warning.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
 test('workspace landing is compact, path-free, and draws ordered rounded count indicators with isolated names', () => {
@@ -154,11 +323,11 @@ test('a resident waiting on the operator keeps its existing workspace status aff
     row('waiting', { name: 'Needs a decision', pending_approvals: 1 }),
   ]), h);
   const entry = root.querySelector('[data-resident="waiting"]') as HTMLElement;
-  expect(entry.textContent).toContain('waiting for you');
+  expect(entry.textContent).toContain('Waiting for you');
   renderWorkspaces(root, groupWorkspaces([
     row('clear', { name: 'No decision', pending_approvals: 0 }),
   ]), h);
-  expect(root.querySelector('[data-resident="clear"]')?.textContent).not.toContain('waiting for you');
+  expect(root.querySelector('[data-resident="clear"]')?.textContent).not.toContain('Waiting for you');
 });
 
 test('residents with the same directory get distinct notification labels from their normalized names', () => {
@@ -202,7 +371,7 @@ test('inline-two keeps ineligible rows visible under the landing Edit and confir
     bulkRemoval: { ...bulk, confirming: true }, allModels: [stopped, running],
   } as never);
   const confirmation = root.querySelector('[data-bulk-confirmation]');
-  expect(confirmation?.querySelector('p')?.textContent).toBe('Remove 1 resident?');
+  expect(confirmation?.querySelector('p')).toBeNull();
   expect((root.querySelector('[data-bulk-cancel]') as HTMLButtonElement)?.textContent).toBe('Cancel');
   expect((root.querySelector('[data-bulk-confirm-send]') as HTMLButtonElement)?.textContent).toBe('Remove 1 resident');
   (root.querySelector('[data-bulk-cancel]') as HTMLButtonElement).click();
@@ -227,7 +396,7 @@ test('acknowledged successes and state-race refusals stay visible but cannot be 
   expect(root.querySelector('[data-resident="succeeded"]')).not.toBeNull();
   expect(root.querySelector('[data-resident="raced"]')).not.toBeNull();
   expect(root.querySelector('[data-bulk-status]')?.textContent)
-    .toBe('1 not removed: raced is running.');
+    .toBe('1 not removed. raced is running.');
   expect((root.querySelector('[data-bulk-select="succeeded"]') as HTMLInputElement).disabled).toBe(true);
   expect((root.querySelector('[data-bulk-select="raced"]') as HTMLInputElement).disabled).toBe(true);
   expect((root.querySelector('[data-select-all]') as HTMLButtonElement).disabled).toBe(true);
@@ -250,7 +419,7 @@ test('an eligible refusal remains accurately described after the operator desele
   renderWorkspaces(root, [workspace], h, { bulkRemoval: bulk, allModels: workspace.residents });
 
   const status = root.querySelector('[data-bulk-status]')?.textContent ?? '';
-  expect(status).toBe('1 not removed: Build session is open in a terminal.');
+  expect(status).toBe('1 not removed. Build session is open in a terminal.');
 });
 
 // Reuse landing outcome wording for selection status. Full success
@@ -272,7 +441,7 @@ test('the selection status line says nothing on success and the landing\'s words
   expect(status({ ...armed, request: request('acknowledged'),
     outcomes: new Map([['alpha', 'forgotten'], ['beta', 'forgotten']]) })).toBeNull();
   expect(status({ ...armed, request: request('acknowledged'),
-    outcomes: new Map([['alpha', 'forgotten']]) })).toBe('1 not removed: Beta got no answer.');
+    outcomes: new Map([['alpha', 'forgotten']]) })).toBe('1 not removed. Beta got no answer.');
   expect(status({ ...armed, request: request('unacknowledged') })).toBe('No answer. Check the list.');
   for (const outcomes of [new Map([['alpha', 'forgotten'], ['beta', 'busy']]), new Map([['beta', 'failed']])]) {
     expect(status({ ...armed, request: request('acknowledged'), outcomes }))
@@ -349,7 +518,7 @@ test('workspace home preserves deploy/status feedback and notification callbacks
   const workspace = groupWorkspaces([row('a', { dir: '/work/tunel', name: 'Build' })]);
   const deploy: DeployOverlayView = {
     card: {
-      request_id: 'req-home', bundle_sha256: 'ab'.repeat(32), short_hash: 'ab12', serial: 3,
+      request_id: 'req-home', bundle_sha256: 'ab'.repeat(32), serial: 3,
       targets: [{ name: 'tunneld', bytes: 1024 }], staged_at: 1, expires_at: 100_000,
       provenance: 'test fixture',
     },
@@ -402,7 +571,6 @@ test('a three-resident card keeps each resident\'s notification label and callba
 });
 
 // Replace the new resident button text with a plus symbol.
-// Use a compact plus icon while retaining an accessible launch label.
 test('launch is a compact + in the toolbar corner whose accessible name still says what it does', () => {
   const root = document.createElement('div');
   renderWorkspaces(root, groupWorkspaces([row('one')]), h);
@@ -421,8 +589,6 @@ test('launch is a compact + in the toolbar corner whose accessible name still sa
 
 // Edit occupied a whole row like the old new-resident button and was repeated per
 // workspace. Use one smaller button at the top right for all workspaces.
-// Use one compact Edit for the whole landing rather than full-width
-// controls repeated in each workspace.
 test('the landing has one compact Edit in the top-right action area and none inside any workspace card', () => {
   const rows = [
     row('a'), row('b', { name: 'Old build', state: 'stopped' }),
@@ -439,6 +605,11 @@ test('the landing has one compact Edit in the top-right action area and none ins
   expect(edit.textContent).toBe('Edit');
   expect(edit.closest('.workspaces-top-actions')).not.toBeNull();
   expect(edit.nextElementSibling).toBe(root.querySelector('[data-open-settings]'));
+  // Edit is the shared text button and the gear the shared icon button,
+  // sized by their classes. Mutation: put back Edit's inline size.
+  expect(edit.className).toBe('btn--text');
+  expect(edit.getAttribute('style')).toBeNull();
+  expect(root.querySelector('[data-open-settings]')?.classList.contains('icon-btn')).toBe(true);
   expect(root.querySelector('[data-workspace] [data-edit-residents]')).toBeNull();
   expect(root.querySelector('[data-workspace] .bulk-removal-controls')).toBeNull();
   edit.click();
@@ -464,7 +635,6 @@ test('the landing has one compact Edit in the top-right action area and none ins
 });
 
 // After Edit, select residents with checkboxes instead of buttons with text.
-// Use native checkboxes for selection instead of text-labeled buttons.
 test('a selection control is a real checkbox named for its resident, with no words of its own', () => {
   const stopped = row('stopped', { state: 'stopped', name: 'Old build' });
   const running = row('running', { state: 'running', name: 'Busy' });
@@ -520,7 +690,7 @@ test('in Edit, a stopped root lists no subtree, says how many go with it, and a 
     expect(root.querySelector(`[data-bulk-select="${id}"]`), `${id} has no box of its own`).toBeNull();
   }
   expect(root.querySelector('[data-resident-meta="root"]')?.textContent)
-    .toBe('Claude Code · Stopped · removes 3 sub‑agents too');
+    .toBe('Claude · Stopped · Removes 3 sub-agents too');
   const rootBox = root.querySelector('[data-bulk-select="root"]') as HTMLInputElement;
   expect(rootBox.disabled).toBe(false);
   rootBox.click();
@@ -539,11 +709,10 @@ test('in Edit, a stopped root lists no subtree, says how many go with it, and a 
   expect(reason?.matches('[data-bulk-blocker="blocked"]')).toBe(true);
 
   renderWorkspaces(root, groups, h, { bulkRemoval: { ...picked, confirming: true }, allModels: rows });
-  expect(root.querySelector('[data-bulk-confirmation] p')?.textContent).toBe('Remove 1 resident?');
+  expect(root.querySelector('[data-bulk-confirm-send]')?.textContent).toBe('Remove 1 resident');
 });
 
 // The new-resident plus button must be square with limited corner rounding.
-// Keep the launch control square with limited corner rounding.
 test('the + is drawn from the stylesheet as a 44px square with an 8px corner', () => {
   const root = document.createElement('div');
   renderWorkspaces(root, groupWorkspaces([row('one')]), h);
@@ -567,19 +736,19 @@ test('a running root lists no subtree in Edit and says to stop it; its sub-agent
   renderWorkspaces(root, groupWorkspaces(rows), h, { bulkRemoval: armed, allModels: rows });
   expect(root.querySelector('[data-resident-tree]')).toBeNull();
   expect(root.querySelector('[data-bulk-select="live-kid"]')).toBeNull();
-  expect(root.querySelector('[data-resident-meta="live"]')?.textContent).toBe('Claude Code · Running · stop it to remove');
-  expect(root.querySelector('[data-resident-meta="done"]')?.textContent).toBe('Claude Code · Stopped · removes 1 sub‑agent too');
+  expect(root.querySelector('[data-resident-meta="live"]')?.textContent).toBe('Claude · Running · Stop it to remove');
+  expect(root.querySelector('[data-resident-meta="done"]')?.textContent).toBe('Claude · Stopped · Removes 1 sub-agent too');
 });
 
 // A current resident's name sometimes wrapped vertically, and metadata left its
 // final word `you` alone on a line. Keep names horizontal and metadata phrases intact.
 // Group metadata into unbreakable parts so names and phrases such as
-// waiting for you cannot fragment into isolated words.
+// Waiting for you cannot fragment into isolated words.
 test('the grey line of a resident is drawn in whole parts on the landing', () => {
   const petunio = row('petunio', { name: 'Petunio', pending_approvals: 1, capabilities: { coordinator: true } });
   const landing = document.createElement('div');
   renderWorkspaces(landing, groupWorkspaces([petunio]), h, { connState: 'live' } as never);
   const meta = landing.querySelector('.resident-meta');
-  expect(meta?.textContent).toBe('Claude Code \u00b7 Coordinator \u00b7 Running \u00b7 waiting for you');
+  expect(meta?.textContent).toBe('Claude \u00b7 Coordinator \u00b7 Running \u00b7 Waiting for you');
   expect(meta?.querySelectorAll('.meta-part').length).toBe(4);
 });

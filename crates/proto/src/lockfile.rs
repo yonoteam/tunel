@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(names, vec![std::ffi::OsString::from("registry.json")]);
     }
 
-    /// An ownership restore that fails is an error. The hook exists so that a
+    /// The hook exists so that a
     /// file is never left where the account that writes it next cannot open
     /// it. Ignoring the failure would leave it there and report success: a
     /// lock file the daemon can never take, beside a readable data file.

@@ -82,7 +82,6 @@ runIf('a file too large to edit reads on past the eviction cap in the reader, ba
       + 'still had text, and eviction must not have moved it',
     ).toBe(markTop);
 
-    // Check that scrolling got here without using the existing rail.
     expect(
       await screen.count('[data-reader-rail]'),
       'the rail is drawn for a file this long, so not touching it is a real claim',
@@ -200,7 +199,6 @@ runIf('a file too large to edit reads on past the eviction cap in the reader, ba
     for (let i = 0; i < 20 && !(await lastOnScreen()); i += 1) await moveReader(screen, 2_000);
     expect(await lastOnScreen(), 'the last line of the file is on screen').toBe(true);
     expect(await railTouches(screen), 'the end was reached by scrolling alone').toBe(0);
-    // The rail followed the scrolling all the way down.
     await screen.waitForScrollSettle(SCROLLER);
     const atEnd = await railState(screen);
     const endSeen = await topOfScreen(screen);

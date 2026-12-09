@@ -4,8 +4,6 @@
 use std::collections::HashSet;
 
 /// Reserve `.1` for the server and allocate from `.2` through `.254`.
-/// Read used addresses from both `Address` and `AllowedIPs` lines in the
-/// configured `/24`. Refuse when no device address remains.
 pub fn next_free_host(conf_text: &str, subnet_base: &str) -> anyhow::Result<u8> {
     let prefix = format!("{subnet_base}.");
     let mut used: HashSet<u8> = HashSet::new();

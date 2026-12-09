@@ -6,7 +6,7 @@
 # mismatch refuses every cp.sock connection, disconnects the phone from the
 # control plane, and sends no refusal explaining why.
 #
-# Match `cgroup_names_unit` in crates/tunneld/src/cplink.rs:
+# Match `cgroup_names_unit` in crates/proto/src/cgroup.rs:
 # the unit name must appear as a whole `/`-separated segment of a line of
 # /proc/<pid>/cgroup, after the last colon. Segment equality, never substring
 # containment. The segment `resident-tunel-cp.service-x.service` names a

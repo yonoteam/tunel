@@ -240,7 +240,6 @@ fn a_stop_from_another_process_is_not_undone_by_the_daemons_own_connection() {
         Ok((cp.registry_state(&id) == Some(ResidentState::Running)).then_some(()))
     });
 
-    // Use the daemon's paths in the separate CLI process.
     let cfg_path = dir.path().join("cp.toml");
     std::fs::write(
         &cfg_path,
@@ -402,7 +401,6 @@ fn a_stop_frame_from_the_tunnel_stops_the_resident_and_acks_the_signed_mode() {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
 
-    // Add an unsigned `mode` outside the verified payload.
     let mut body = signed_body(
         &Keys::generate(),
         &serde_json::json!({
@@ -628,7 +626,6 @@ fn two_stops_of_one_model_do_not_overlap() {
         !overlapped.load(std::sync::atomic::Ordering::SeqCst),
         "two stops of one model ran at the same time"
     );
-    // Require one confirmed kill and one confirmed absence, regardless of order.
     let mut acks = [first, second];
     acks.sort_unstable();
     assert_eq!(

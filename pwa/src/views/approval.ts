@@ -13,7 +13,8 @@
  * leave an inert control attached to a request that no longer exists.
  */
 
-import { clockTime, dismissible, el } from './parts.js';
+import { clockTime, dismissible, el, triIcon, unfold, withToneIcon } from './parts.js';
+import { EXPLAIN_LEAD } from '../model/trace-words.js';
 import { canDecide } from '../state.js';
 import type { ApprovalDecision, ApprovalStatus, Handlers } from './types.js';
 import {
@@ -23,21 +24,6 @@ import {
 /** Derive item types from `TraceItem` so they remain consistent with parser output. */
 export type ApprovalItem = Extract<TraceItem, { kind: 'approval' }>;
 export type ApprovalResolvedItem = Extract<TraceItem, { kind: 'approvalResolved' }>;
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-/** The triangle icon uses the SVG namespace. The `el` helper creates HTML elements, which do not
- *  render SVG tag names. */
-function triIcon(): SVGElement {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('class', 'i tri');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  const p = document.createElementNS(SVG_NS, 'path');
-  p.setAttribute('d', 'M9 5l7 7-7 7');
-  svg.appendChild(p);
-  return svg;
-}
 
 /** The approval context keeps resident state and request outcome separate. Both can disable answers,
  *  but require different explanations: an unavailable resident does not imply
@@ -73,28 +59,28 @@ export function optionKey(questionIndex: number, label: string): string {
  *  The `resolved` result can occur without a listening shim and establishes
  *  only that the request is no longer pending, not harness receipt. */
 export function approvalStatusText(s: ApprovalStatus, writeGrant = false): string {
-  if (s.state === 'pending') return writeGrant ? 'Sending your write-grant decision…' : 'Sending your decision…';
+  if (s.state === 'pending') return 'Sending your decision…';
   if (s.state === 'unacknowledged') {
     return writeGrant
-      ? 'No answer — not known whether this grant was accepted.'
-      : 'No answer — it may not have been decided. Tapping again is safe.';
+      ? 'No answer. Not known whether write access was given.'
+      : 'No answer. It may not have been decided. Tapping again is safe.';
   }
   if (writeGrant) {
     switch (s.result) {
       case 'pending':
-        return 'Accepted. The session is reconfiguring; the grant takes effect once it reconnects.';
+        return 'Accepted. It takes effect after the restart.';
       case 'declined':
-        return 'The write grant was declined. No authority changed.';
+        return 'Declined. Nothing changed.';
       case 'expired':
-        return 'The write grant expired unanswered. No authority changed.';
+        return 'Expired. Nothing changed. The model was told you were away.';
       case 'stale':
-        return 'The write grant is stale. No authority changed.';
+        return 'Nothing left to answer here. Nothing changed.';
       case 'busy':
-        return 'Busy — no authority changed. Still waiting; try again.';
+        return 'Busy. Nothing changed. Try again.';
       case 'invalid':
-        return 'Not accepted — no authority changed. Still waiting.';
+        return 'Not accepted. Nothing changed. Still waiting.';
       default:
-        return `Failed (${s.result ?? 'unknown'}). No authority changed.`;
+        return 'Failed. Nothing changed.';
     }
   }
   switch (s.result) {
@@ -103,15 +89,18 @@ export function approvalStatusText(s: ApprovalStatus, writeGrant = false): strin
     case 'stale':
       return 'Nothing left to answer here.';
     case 'undelivered':
-      return 'Not delivered — still waiting. Try again.';
+      return 'Not delivered. Still waiting. Try again.';
     case 'busy':
-      return 'Busy — still waiting. Try again.';
+      return 'Busy. Still waiting. Try again.';
     case 'invalid':
-      return 'Not accepted — still waiting.';
+      return 'Not accepted. Still waiting.';
     default:
       return `Failed (${s.result ?? 'unknown'}).`;
   }
 }
+
+/** The write access results `approvalStatusText` has words for. */
+const KNOWN_GRANT_RESULTS: ReadonlySet<string> = new Set(['pending', 'declined', 'expired', 'stale', 'busy', 'invalid']);
 
 /** Unresolved failures require operator action and use halt styling.
  *  A write-grant `pending` ack means accepted but still reconfiguring, so use
@@ -137,7 +126,7 @@ function stillOpen(ctx: ApprovalContext, writeGrant = false): boolean {
 
 /** The control plane drops pending requests for `stopped` and `handed-off`
  *  residents without recording outcomes, so their cards remain in the trace. */
-const ENDED = 'Session ended — nothing left to answer.';
+const ENDED = 'Resident ended. Nothing left to answer.';
 
 /** An `unreachable` resident can still have pending questions. Answering without
  *  a connected shim could resolve the request without releasing the blocked
@@ -146,8 +135,8 @@ const ENDED = 'Session ended — nothing left to answer.';
 const CLOSED_BY_STATE: Record<string, string> = {
   stopped: ENDED,
   'handed-off': ENDED,
-  unreachable: 'Session unreachable. Stop it to cancel this question.',
-  'handing-off': 'Handing off — can’t be answered from here.',
+  unreachable: 'Lost contact. Stop it to cancel this question.',
+  'handing-off': 'Handed off. Can’t be answered from here.',
 };
 
 /** Explain why card controls are absent. Keep these sentences separate from
@@ -161,7 +150,7 @@ const CLOSED_BY_OUTCOME: Record<ApprovalOutcome, string> = {
   allowed: 'Allowed.',
   declined: 'Declined.',
   // Expiry tells the model the operator was away, not that they refused.
-  expired: 'Expired — the model was told you were away.',
+  expired: 'Expired. The model was told you were away.',
   withdrawn: 'Withdrawn before anyone answered.',
 };
 
@@ -172,7 +161,7 @@ function closedReason(ctx: ApprovalContext): string | null {
   if (!canDecide(ctx.stateWord)) {
     // Name unknown states without inferring whether the resident is waiting.
     return CLOSED_BY_STATE[ctx.stateWord]
-      ?? `Session ${ctx.stateWord} — can’t be answered from here.`;
+      ?? `Resident ${ctx.stateWord}. Can’t be answered from here.`;
   }
   return null;
 }
@@ -187,7 +176,7 @@ function button(label: string, className: string, onTap: () => void, disabled: b
 /** Summarize the validated card rather than raw tool input. */
 export function approvalCardSummary(card: ApprovalCardView): string {
   if (card.card === 'plan') return (card.plan.split('\n')[0] ?? '').trim();
-  if (card.card === 'question') return card.questions.map((q) => q.question).join('; ');
+  if (card.card === 'question') return card.questions.map((q) => q.question).join(' ');
   if (card.card === 'write_grant') return card.requestedRoot;
   const input = card.input;
   if (input !== null && typeof input === 'object' && !Array.isArray(input)) {
@@ -197,7 +186,7 @@ export function approvalCardSummary(card: ApprovalCardView): string {
   return '';
 }
 
-/** The decision buttons use card-specific labels: Allow and Deny do not describe plan choices. */
+/** The decision buttons use card-specific labels: Allow and Decline do not describe plan choices. */
 function decisionButtons(
   item: ApprovalItem, send: (d: ApprovalDecision) => void, disabled: boolean,
 ): HTMLElement {
@@ -208,7 +197,7 @@ function decisionButtons(
     'btn--accent', () => send({ decision: 'allow' }), disabled);
   allow.setAttribute('data-approve', '');
   const decline = button(
-    isWriteGrant ? 'Decline request' : isPlan ? 'Keep planning' : 'Deny',
+    isPlan ? 'Keep planning' : 'Decline',
     'btn--halt-outline', () => send({ decision: 'decline' }), disabled,
   );
   decline.setAttribute('data-decline', '');
@@ -224,7 +213,22 @@ function decisionButtons(
   return acts;
 }
 
-function writeGrantDetails(card: Extract<ApprovalCardView, { card: 'write_grant' }>): HTMLElement {
+/** Two reasons are said in words. Any other is a harness's own label and is
+ *  shown as it came. */
+const ASKED_BECAUSE: Record<string, string> = {
+  'resident-requested-access': 'The resident asked for this.',
+  rule: 'Asked because a rule requires it.',
+};
+
+function askedBecause(reason: string): string {
+  return Object.hasOwn(ASKED_BECAUSE, reason) ? ASKED_BECAUSE[reason]! : `asked because: ${reason}`;
+}
+
+/** The write access card's owner and revisions are for the resident, not
+ *  the decision, so they sit behind the heading's disclosure. */
+const GRANT_FACTS_LEAD = EXPLAIN_LEAD['write-access-card'];
+
+function writeGrantDetails(requestId: string, card: Extract<ApprovalCardView, { card: 'write_grant' }>): HTMLElement {
   const block = el('section', { className: 'writegrant-details' });
   block.setAttribute('data-write-grant', '');
   const fact = (label: string, value: string, attr: string): HTMLElement => {
@@ -233,12 +237,16 @@ function writeGrantDetails(card: Extract<ApprovalCardView, { card: 'write_grant'
     row.append(el('div', { className: 'eyebrow' }, label), el('div', { className: 'writegrant-value' }, value));
     return row;
   };
-  block.appendChild(el('div', { className: 'approval-ask' }, 'Filesystem access request'));
+  const heading = unfold({
+    key: `grant-card:${requestId}`,
+    message: el('span', { className: 'approval-ask' }, 'Write access request'),
+    lead: GRANT_FACTS_LEAD,
+    detail: `owner: ${card.ownerId} · ${card.ownerScope}\ncurrent revision: ${card.effectiveRevision}\nrequested revision: ${card.desiredRevision}`,
+  });
+  heading.setAttribute('data-write-grant-facts', '');
+  block.appendChild(heading);
   block.appendChild(fact('Requested root', card.requestedRoot, 'data-write-grant-root'));
-  block.appendChild(fact('Execution owner', `${card.ownerId} · ${card.ownerScope}`, 'data-write-grant-owner'));
   block.appendChild(fact('Reason', card.reason, 'data-write-grant-reason'));
-  block.appendChild(fact('Current effective revision', card.effectiveRevision, 'data-write-grant-effective-revision'));
-  block.appendChild(fact('Requested revision', card.desiredRevision, 'data-write-grant-desired-revision'));
   block.appendChild(fact('Consequence', card.consequence, 'data-write-grant-consequence'));
 
   const paths = (label: string, values: readonly string[], attr: string): HTMLElement => {
@@ -312,7 +320,6 @@ function answerField(
   const input = el('input') as HTMLInputElement;
   // Restore text before placement so the first `refreshSend` includes it.
   if (carried !== undefined) input.value = carried;
-  // Mask answers the harness marked secret.
   input.type = q.isSecret ? 'password' : 'text';
   // Answers may be branch names or tokens. Prevent platform text corrections
   // from changing the operator's input.
@@ -321,7 +328,6 @@ function answerField(
   input.spellcheck = false;
   input.placeholder = 'Your answer';
   input.setAttribute('data-answer-text', String(qi));
-  // Identify each input by its question for assistive technology.
   input.setAttribute('aria-label', q.question);
   input.addEventListener('input', onInput);
   block.appendChild(input);
@@ -491,8 +497,6 @@ function questionButtons(
 /**
  * Open requests by default so blocked questions are visible. Keep a disclosure
  * so long plans and inputs can be collapsed after reading.
- * The `refreshTail` append path retains this node and its fold state. Preserve
- * its fold explicitly on full rebuilds, including gap and lifecycle changes.
  */
 export function approvalRow(
   item: ApprovalItem, ts: number, h: Handlers, ctx: ApprovalContext,
@@ -500,6 +504,13 @@ export function approvalRow(
   const d = el('details', { className: 'tool approval' }) as HTMLDetailsElement;
   d.setAttribute('data-line', '');
   d.setAttribute('data-approval', item.requestId);
+  d.setAttribute('data-approval-kind', item.card.card === 'question' ? 'question' : 'approval');
+  if (item.card.card === 'question' && item.card.questions.some((question) => question.isSecret)) {
+    d.setAttribute('data-diagnostics-secret-card', '');
+  }
+  // The recorded outcome, which the card's closed line says, for inspection
+  // without parsing words. Its footnote is drawn only where it adds to that.
+  if (ctx.settled !== null) d.setAttribute('data-approval-settled', ctx.settled);
   d.open = true;
 
   const summary = el('summary');
@@ -519,10 +530,10 @@ export function approvalRow(
   const body = el('div', { className: 'approval-body' });
   if (item.description) body.appendChild(el('div', { className: 'approval-why' }, item.description));
   // Show raw harness reasons such as `rule` as labels, not app-authored explanations.
-  if (item.reason) body.appendChild(el('div', { className: 'eyebrow' }, `asked because: ${item.reason}`));
+  if (item.reason) body.appendChild(el('div', { className: 'eyebrow' }, askedBecause(item.reason)));
 
   if (item.card.card === 'write_grant') {
-    body.appendChild(writeGrantDetails(item.card));
+    body.appendChild(writeGrantDetails(item.requestId, item.card));
   } else if (item.card.card === 'plan') {
     const pre = el('pre', {}, item.card.plan);
     pre.setAttribute('data-approval-plan', '');
@@ -557,10 +568,25 @@ export function approvalRow(
 
   if (ctx.status) {
     const banner = el('div', { className: `statusbanner ${approvalBannerClass(ctx.status, isWriteGrant)}` });
+    withToneIcon(banner);
     banner.setAttribute('data-approval-status', ctx.status.state);
     if (ctx.status.result) banner.setAttribute('data-approval-result', ctx.status.result);
     banner.setAttribute('role', 'status');
-    banner.appendChild(el('div', { className: 's-main' }, approvalStatusText(ctx.status, isWriteGrant)));
+    const main = el('div', { className: 's-main' });
+    const said = approvalStatusText(ctx.status, isWriteGrant);
+    const unknown = isWriteGrant && ctx.status.state === 'acknowledged' && Boolean(ctx.status.result)
+      && !KNOWN_GRANT_RESULTS.has(ctx.status.result!);
+    // A result this build has no words for reads as a failure, and the
+    // result itself goes behind the disclosure for the resident.
+    if (unknown) {
+      main.appendChild(unfold({
+        key: `grant-status:${item.requestId}:${ctx.status.result}`, message: said,
+        lead: EXPLAIN_LEAD['write-access-card-result'], detail: `result: ${ctx.status.result}`,
+      }));
+    } else {
+      main.textContent = said;
+    }
+    banner.appendChild(main);
     // Key dismissal by attempt nonce so a retry shows its outcome again.
     const red = approvalBannerClass(ctx.status, isWriteGrant) === 'is-halt';
     const key = `approval:${item.requestId}:${ctx.status.nonce ?? `${ctx.status.state}:${ctx.status.result ?? ''}`}`;
@@ -576,23 +602,34 @@ export function approvalRow(
  *  was cancelled by the resident, for example when a turn ended or was interrupted.
  *  Calling withdrawal expiry would blame the operator for an unanswered request.
  *  Exhaust the union so new outcomes cannot render without an explanation. */
-const OUTCOMES: Record<ApprovalResolvedItem['outcome'], string> = {
-  allowed: 'allowed from the phone',
-  declined: 'declined from the phone',
-  answered: 'answered from the phone',
-  expired: 'expired unanswered — the model was told nobody was there, not that it was refused',
-  withdrawn: 'the resident withdrew the question before it was answered',
+export const OUTCOMES: Record<ApprovalResolvedItem['outcome'], string> = {
+  allowed: 'Allowed.',
+  declined: 'Declined.',
+  answered: 'Answered.',
+  expired: 'Expired. The model was told you were away.',
+  withdrawn: 'Withdrawn.',
 };
 
 /** Explain when an Allow did not save the offered rule. Nonmatching raw offers
  *  are not forwarded, so without this note only repeated prompts reveal failure. */
-const RULE_NOT_SAVED = 'the rule was not saved';
+export const RULE_NOT_SAVED = 'Rule not saved.';
 
 /** Confirm that the resolution omitted the answer deliberately, distinguishing
  *  withholding from an answer with no words. This describes only the resolution
  *  record. The harness receives the answer and may store or repeat it, as the
  *  2026-08-27 Codex 0.149.1 probe's plaintext rollout demonstrated. */
-const ANSWER_WITHHELD = ' — answer not saved';
+export const ANSWER_WITHHELD = 'Answer not saved.';
+
+/** Whether the outcome's footnote says only what its card's closed line
+ *  already says. A typed reply, a withheld answer, a card note and an
+ *  unsaved rule are not on the card, so a footnote carrying any of them is
+ *  still drawn. */
+export function resolvedRepeatsCard(item: ApprovalResolvedItem, offeredRule: boolean): boolean {
+  if (item.reply !== undefined && item.reply !== '') return false;
+  if (item.answerWithheld === true) return false;
+  if (item.note !== undefined && item.note !== '') return false;
+  return !(offeredRule && item.suggestionApplied === false);
+}
 
 /** Display the recorded outcome as a footnote beside the original card.
  *  Supply `offeredRule` from the request: `suggestion_applied: false` alone
@@ -600,7 +637,7 @@ const ANSWER_WITHHELD = ' — answer not saved';
  *  Two recorded real-harness permission requests on a phone had no rule offers.
  *  Checking the flag alone would report unsaved rules on both plain Allows. */
 export function approvalResolvedRow(
-  item: ApprovalResolvedItem, ts: number, offeredRule: boolean,
+  item: ApprovalResolvedItem, ts: number, offeredRule: boolean, cardShown = false,
 ): HTMLElement {
   const row = el('div', { className: 'tline is-note' });
   row.setAttribute('data-line', '');
@@ -612,18 +649,23 @@ export function approvalResolvedRow(
   // Do not claim withholding when reply text is present. The control plane
   // sets the flag while dropping text, but other record sources may disagree.
   const withheld = item.answerWithheld === true && !words;
-  const body = words ? `${text}: ${item.reply}` : withheld ? `${text}${ANSWER_WITHHELD}` : text;
+  const body = words ? `${text} ${item.reply}` : withheld ? `${text} ${ANSWER_WITHHELD}` : text;
   if (withheld) row.setAttribute('data-answer-withheld', '');
-  row.appendChild(el('div', { className: 'tbubble' }, body));
+  // Beside its card, whose closed line says the outcome, the footnote carries
+  // only what the card does not: the typed reply, or nothing but the lines
+  // below it.
+  if (!cardShown) row.appendChild(el('div', { className: 'tbubble' }, body));
+  else if (words) row.appendChild(el('div', { className: 'tbubble' }, item.reply!));
+  else if (withheld) row.appendChild(el('div', { className: 'tbubble' }, ANSWER_WITHHELD));
   // Keep the card-level note separate so it cannot be read as another answer
   // to an individual question.
   if (item.note !== undefined && item.note !== '') {
-    const note = el('div', { className: 'tbubble' }, `note: ${item.note}`);
+    const note = el('div', { className: 'tbubble' }, `Note: ${item.note}`);
     note.setAttribute('data-resolved-note', '');
     row.appendChild(note);
   }
   if (offeredRule && item.suggestionApplied === false) {
-    const note = el('div', { className: 'chat-fail' }, RULE_NOT_SAVED);
+    const note = el('div', { className: 'chat-record' }, RULE_NOT_SAVED);
     note.setAttribute('data-suggestion-applied', 'false');
     row.appendChild(note);
   }

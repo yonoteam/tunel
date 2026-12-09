@@ -1,5 +1,15 @@
 import type { Frame } from './wire.js';
 
+/** Exact body text emitted by older clients when incompatible part sets failed
+ * to join. Other omission markers cannot be repaired by fetching them again. */
+export const LEGACY_UNJOINED_TEXT = 'Part of this message went missing on the way, so it can’t be shown. It is kept in full.';
+
+export function isUnjoinedBody(body: unknown): boolean {
+  if (body === null || typeof body !== 'object') return false;
+  const b = body as { unjoined?: unknown; omitted_bytes?: unknown; text?: unknown };
+  return typeof b.omitted_bytes === 'number' && (b.unjoined === true || b.text === LEGACY_UNJOINED_TEXT);
+}
+
 /** The buffer holds split records by `channel:seq` across live and history delivery.
  * Remaining parts can arrive on another page or after reconnect, so the
  * caller must share this buffer across both paths. */
@@ -34,7 +44,7 @@ export function rejoin(pieces: Pieces, f: Frame): { pieces: Pieces; frame: Frame
       frame: {
         ...rest,
         body: {
-          text: 'Part of this message went missing on the way, so it can’t be shown. It is kept in full.',
+          unjoined: true,
           omitted_bytes: text.length,
         },
       },

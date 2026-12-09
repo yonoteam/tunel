@@ -15,6 +15,31 @@ class SessionError(ValueError):
     pass
 
 
+def _word(token: str) -> str:
+    return "".join(ch for ch in token.casefold() if ch.isalnum())
+
+
+def join_overlap(stable: str, tail: str, max_words: int = 12) -> str:
+    """`stable + tail`, without the words `tail` heard again.
+
+    A later partial decodes from shortly before the stable boundary, so its
+    first segment usually repeats the last words already stable. Whisper's
+    segments span many words, so dropping whole segments behind the boundary
+    does not remove them. Drop the longest run of leading tail words that
+    equals the last stable words, compared without case or punctuation.
+    """
+    tail_words = tail.split()
+    if not stable.strip() or not tail_words:
+        return stable + tail
+    stable_words = [_word(w) for w in stable.split()[-max_words:]]
+    keys = [_word(w) for w in tail_words[:max_words]]
+    for n in range(min(len(stable_words), len(keys)), 0, -1):
+        if all(keys[:n]) and stable_words[-n:] == keys[:n]:
+            rest = tail_words[n:]
+            return stable + (" " + " ".join(rest) if rest else "")
+    return stable + tail
+
+
 class ProgressiveSession:
     def __init__(self, worker, emit, *, partial_min_ms=2_000, overlap_ms=1_000):
         self.worker = worker
@@ -114,20 +139,20 @@ class ProgressiveSession:
                             item.text for item in previous.segments[:last_old + 1]
                         )
                     elif newest_boundary > self._stable_boundary_ms:
-                        self.stable_text += "".join(
+                        self.stable_text = join_overlap(self.stable_text, "".join(
                             new.text for _, new in agreed
                             if new.end_ms > self._stable_boundary_ms
-                        )
+                        ))
                     self._stable_boundary_ms = max(
                         self._stable_boundary_ms, newest_boundary
                     )
         self._previous = hypothesis
         if not self.stable_text:
             return hypothesis.text
-        return self.stable_text + "".join(
+        return join_overlap(self.stable_text, "".join(
             segment.text for segment in hypothesis.segments
             if segment.end_ms > self._stable_boundary_ms
-        )
+        ))
 
     def _run(self):
         try:

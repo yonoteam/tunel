@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use proto::payload::HarnessModelResult;
+use proto::payload::{HarnessModelEntry, HarnessModelResult};
 use tunel_cp::adapter::{CpToShim, ShimToCp};
 use tunel_cp::daemon::{StopMode, SET_HARNESS_MODEL_DEADLINE};
 use tunel_cp::launcher::{unit_for, LaunchSpec, Liveness, Peer, ResidentLauncher, StopOutcome};
@@ -130,6 +130,7 @@ fn state(model_id: &str, harness_model: Option<&str>, available: &[&str]) -> Shi
         model_id: model_id.to_string(),
         harness_model: harness_model.map(String::from),
         available: available.iter().map(|s| s.to_string()).collect(),
+        entries: Vec::new(),
     }
 }
 
@@ -178,6 +179,86 @@ fn a_reported_model_and_the_list_it_offers_reach_the_row_both_screens_read() {
         Some(vec!["opus".to_string(), "sonnet".to_string()]),
         "the picker draws a row per entry and has no list of its own"
     );
+}
+
+#[test]
+fn offered_models_reach_the_row_with_their_names_beside_their_ids() {
+    // The sheet shows a name and sends an id. The ids stay on the row too,
+    // in the same order, for a phone that reads only them.
+    let cp = CpBuilder::new_temp_collecting();
+    let id = cp.register_running("tunel-aaaa");
+    let entries = vec![
+        HarnessModelEntry {
+            id: "opus".into(),
+            label: "Opus 5.5".into(),
+            resolved: Some("claude-opus-5-5".into()),
+        },
+        HarnessModelEntry {
+            id: "claude-opus-4-8".into(),
+            label: "Opus 4.8".into(),
+            resolved: Some("claude-opus-4-8".into()),
+        },
+    ];
+    cp.deliver_shim_message(ShimToCp::HarnessModelState {
+        model_id: id.clone(),
+        harness_model: Some("claude-opus-5-5".into()),
+        available: vec!["opus".into(), "claude-opus-4-8".into()],
+        entries: entries.clone(),
+    })
+    .unwrap();
+    let row = cp
+        .published_activity()
+        .models
+        .into_iter()
+        .find(|r| r.id == id)
+        .expect("the resident is on the map");
+    assert_eq!(
+        row.harness_models,
+        Some(vec!["opus".to_string(), "claude-opus-4-8".to_string()])
+    );
+    assert_eq!(row.harness_model_entries, Some(entries));
+}
+
+/// A resident started before this deploy keeps running its old shim, whose
+/// model state carries no names. It still parses, its row carries the ids
+/// and no names, so the phone falls back to the ids, and a switch to one of
+/// them is still sent to the harness.
+#[test]
+fn a_pre_deploy_shim_message_still_renders_and_switches() {
+    let cp = CpBuilder::new_temp_collecting();
+    let id = cp.register_running("tunel-aaaa");
+    let shim = cp.connect_shim(&id);
+    let line = format!(
+        r#"{{"op":"harness_model_state","model_id":"{id}","harness_model":"claude-opus-5","available":["opus","sonnet","haiku","fable"]}}"#
+    );
+    let old: ShimToCp = serde_json::from_str(&line).expect("an older shim's line still parses");
+    cp.deliver_shim_message(old).unwrap();
+    let row = cp
+        .published_activity()
+        .models
+        .into_iter()
+        .find(|r| r.id == id)
+        .expect("the resident is on the map");
+    assert_eq!(
+        row.harness_models,
+        Some(
+            ["opus", "sonnet", "haiku", "fable"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+    assert_eq!(row.harness_model_entries, None);
+    let published = cp.bodies(proto::payload::MODELS);
+    let last = published.last().expect("the report published the map");
+    assert!(
+        last["models"][0].get("harness_model_entries").is_none(),
+        "names were invented for a shim that sent none: {last}"
+    );
+    cp.deliver(inbound_switch(&id, "sonnet", "n1")).unwrap();
+    match next_to_shim(&shim) {
+        CpToShim::SetHarnessModel { harness_model, .. } => assert_eq!(harness_model, "sonnet"),
+        other => panic!("the switch reached the shim as {other:?}"),
+    }
 }
 
 #[test]

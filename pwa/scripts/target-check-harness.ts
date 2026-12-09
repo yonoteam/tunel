@@ -3,7 +3,7 @@
 // jsdom returns zero geometry and cannot validate the 44px layout rule.
 import { renderSettings, type DevicesView, type SettingsHandlers } from '../src/views/settings.js';
 import { renderPairing, type PairingDeps } from '../src/views/pairing.js';
-import { renderModelList } from '../src/views/list.js';
+import { renderForgetConfirmation } from '../src/views/list.js';
 import { renderWorkspaces } from '../src/views/workspaces.js';
 import { groupWorkspaces } from '../src/model/workspaces.js';
 import {
@@ -14,7 +14,10 @@ import {
 import type { DeployCardView, DeployOverlayView } from '../src/views/deploy.js';
 import type { RootOverlayView } from '../src/views/root-card.js';
 import { renderBrowser } from '../src/views/browse.js';
-import { renderSession, type SessionState } from '../src/views/session.js';
+import { type SessionState } from '../src/views/session.js';
+import { renderSessionFixture as renderSession } from '../test/helpers/session-fixture.js';
+import { paintHistoryStatus } from '../src/views/history-window.js';
+import { GRANT_PHASE_PREVIEW } from '../src/model/trace-words.js';
 import { renderFiles, type FilesHandlers, type FilesView } from '../src/views/files.js';
 import { renderPreview, type PreviewHandlers, type PreviewView } from '../src/views/preview.js';
 import { renderAppFrame, type AppFrameHandlers } from '../src/views/app-frame.js';
@@ -27,7 +30,7 @@ import type { EditorDoc } from '../src/model/types.js';
 const editorModule: EditorModule = { mountEditor, langFor };
 import type { AppScreenState } from '../src/model/types.js';
 import { renderFoundConversation, type FoundConversationState } from '../src/views/found-conversation.js';
-import { assertTargets } from '../src/views/parts.js';
+import { assertTargets, stateWord } from '../src/views/parts.js';
 import type { DeployEnrollView } from '../src/views/deploy-enroll.js';
 import type { ModelRow, Handlers, BrowseView, ListView } from '../src/views/types.js';
 import type { ActivityRow, NativeCapabilities } from '../src/model/types.js';
@@ -37,7 +40,7 @@ const NOW = 1_700_000_000_000;
 
 const noop: Handlers = {
   onOpenModel: () => {}, onBack: () => {}, onSend: () => {}, onStop: () => {},
-  onExpandGap: () => {}, onSetNotify: () => {},
+  onSetNotify: () => {},
   onOpenBrowser: () => {}, onBrowse: () => {}, onLaunch: () => {}, onCloseBrowser: () => {},
   onOpenSettings: () => {}, 
   // Provide optional Files support so `renderSession` draws its button
@@ -58,20 +61,16 @@ const noop: Handlers = {
   onOpenSpawnedChild: () => {}, onCancelNative: () => {}, onAskParentRelay: () => {},
   // Enable the found-row opener so its target is measured, along with
   // the found screen's earlier/latest controls.
-  onOpenFoundProcess: () => {}, onFoundEarlier: () => {}, onFoundLatest: () => {},
-  // Enable optional app opening, Back and source-switch controls so they
-  // are included in the 44px check.
-  onOpenApp: () => {}, onCloseApp: () => {},
-  // Enable path-link buttons in the reply fixture.
-  onOpenPathLink: () => {},
+  onOpenFoundProcess: () => {},
+  // Enable file opening and Back, including reply path links, for the 44px check.
+  onOpenFile: () => {}, onFileBack: () => {},
   // Enable the Ollama choice and each launch row's model wheel.
   onAskLaunchModels: () => {},
-  onResume: () => {},
+  onResume: () => true,
   onToggleEdit: () => {}, onConfirmForget: () => {}, onForget: () => {}, onApproval: () => {},
   onBulkEdit: () => {}, onBulkToggle: () => {}, onBulkSelectAll: () => {},
   onBulkConfirm: () => {}, onBulkCancel: () => {}, onBulkExit: () => {}, onBulkSend: () => {},
   onDraftChanged: () => {}, onDeployApprove: () => {}, onDeployEnroll: () => {},
-  // Wire root Decline and PIN submission as in the app.
   onRootApprove: () => {}, onRootDecline: () => {}, onRootResultDismissed: () => {},
   // Wire Send again and Done as in the app, even though both render
   // without these handlers.
@@ -112,35 +111,30 @@ const devicesView: DevicesView = {
 /** Supply the explorer-specific handlers required by `renderFiles`.
  * A generic session stub would omit explorer and reader controls. */
 const filesNoop: FilesHandlers = {
-  onListDir: () => {}, onOpenFile: () => {}, onReaderBack: () => {}, onJumpTo: () => {},
+  onListDir: () => {}, onOpenFile: () => {}, onFileBack: () => {}, onJumpTo: () => {},
   onReadWindow: () => {}, onReaderIdle: () => {},
-  onOpenPath: () => {}, onCloseFiles: () => {}, onPreview: () => {},
-  // Enable page and app-manifest row navigation.
-  onOpenApp: () => {},
+  onOpenPath: () => {}, onCloseFiles: () => {},
 };
 
 /** Supply preview-specific handlers rather than `FilesHandlers`, so its
  * controls are rendered and measured. */
 const previewNoop: PreviewHandlers = {
-  onClosePreview: () => {}, onPdfFailed: () => {},
+  onFileBack: () => {}, onPdfFailed: () => {},
 };
 
-/** Check the size box remains visible beside an elided long path at
- * 390px. Ellipsis can hide the size without causing overflow, so a
- * containment check alone would pass. Check for shrinking as well as
- * clipping. Source is in the navigation bar and shares no path-line width. */
-function previewSizeOnScreen(root: HTMLElement): string[] {
-  const size = root.querySelector('[data-preview-size]') as HTMLElement | null;
-  if (!size) return ['the path line carries no size element at all'];
-  const r = size.getBoundingClientRect();
-  const bounds = root.getBoundingClientRect();
+/** Check the path line stays inside the screen under a long path: it shows
+ * the `~/` and a path, and no size. Ellipsis clips overflow without
+ * widening the line, so the box is checked against the screen's edge. */
+function previewPathOnScreen(root: HTMLElement): string[] {
   const failures: string[] = [];
-  if (r.width === 0) failures.push('the size has been shrunk to nothing');
-  if (r.right > bounds.right + 0.5) {
-    failures.push(`the size runs ${Math.round(r.right - bounds.right)}px past the right edge`);
-  }
+  if (root.querySelector('[data-preview-size]')) failures.push('the path line carries a size');
   const shown = root.querySelector('[data-preview-pathtext]') as HTMLElement | null;
   if (!shown || shown.textContent === '') failures.push('the path line shows no path');
+  const field = root.querySelector('[data-preview-path]') as HTMLElement | null;
+  const bounds = root.getBoundingClientRect();
+  if (field && field.getBoundingClientRect().right > bounds.right + 0.5) {
+    failures.push('the path line runs past the right edge');
+  }
   return failures;
 }
 
@@ -170,7 +164,7 @@ function switchAtTheRight(root: HTMLElement, on: boolean): string[] {
 }
 
 const previewView = (over: Partial<PreviewView> = {}): PreviewView => ({
-  modelId: 'tunel-2f3a',
+  modelId: 'tunel-2f3a', from: { kind: 'listing', folder: 'drafts/design/state-of-play' },
   path: 'drafts/design/state-of-play/state-of-play.pdf',
   total: 58 * 1024, kind: 'pdf', token: 'a'.repeat(32), ...over,
 });
@@ -188,19 +182,18 @@ const filesView = (over: Partial<FilesView> = {}): FilesView => ({
 
 const appView = (over: Partial<AppScreenState> = {}): AppScreenState => ({
   modelId: 'tunel-2f3a', path: 'drafts/exercises/runtime_monitoring.html', screen: 'ab'.repeat(16),
-  openNonce: 'n1', generation: 0, returnTo: 'files', ...over,
+  openNonce: 'n1', generation: 0, from: { kind: 'listing', folder: 'drafts/exercises' }, ...over,
 });
 
 /** The app stub supplies `AppFrameHandlers` for Back, source toggling and
  * reader requests.
  * Omitting these app-specific handlers would leave controls unmeasured. */
 const editorNoop: EditorScreenHandlers = {
-  onEditorBack: () => {}, onEditorSwitch: () => {}, onEditorDirty: () => {}, onEditorPath: () => {},
-  onEditorLink: () => {}, onEditorRetry: () => {}, onEditorConflict: () => {}, onPdfFailed: () => {},
+  onFileBack: () => {}, onEditorSwitch: () => {}, onEditorDirty: () => {}, onEditorPath: () => {},
+  onOpenFile: () => {}, onEditorRetry: () => {}, onEditorConflict: () => {}, onPdfFailed: () => {},
 };
 
 const appNoop: AppFrameHandlers = {
-  onCloseApp: () => {},
   onJumpTo: () => {}, onReadWindow: () => {}, onReaderIdle: () => {},
   ...editorNoop,
 };
@@ -231,15 +224,17 @@ const conflictOf = (over: Partial<NonNullable<EditorDoc['conflict']>> = {}): Non
   ...over,
 });
 
-/** The bar's right end holds exactly one of the App switch and Undo. */
-function rightOfBar(root: HTMLElement, want: 'switch' | 'undo' | 'none'): string[] {
+function rightOfBar(root: HTMLElement, want: 'switch' | 'both' | 'none'): string[] {
   const label = (root.querySelector('[data-file-switch]')?.closest('label') ?? null) as HTMLElement | null;
   const undo = root.querySelector('[data-file-undo]') as HTMLElement | null;
   const shown = (e: HTMLElement | null) => e !== null && e.getBoundingClientRect().height > 0;
   const have = shown(label) ? (shown(undo) ? 'both' : 'switch') : shown(undo) ? 'undo' : 'none';
   const failures = have === want ? [] : [`the bar's right end shows ${have}, want ${want}`];
   const bar = root.querySelector('.filesnav') as HTMLElement;
-  const at = want === 'switch' ? label : want === 'undo' ? undo : null;
+  const at = want === 'none' ? null : label;
+  if (want === 'both' && label && undo && undo.getBoundingClientRect().right > label.getBoundingClientRect().left) {
+    failures.push('Undo must fit to the left of App');
+  }
   if (at && bar) {
     const b = bar.getBoundingClientRect();
     const r = at.getBoundingClientRect();
@@ -249,7 +244,6 @@ function rightOfBar(root: HTMLElement, want: 'switch' | 'undo' | 'none'): string
   return failures;
 }
 
-/** The bottom bar holds the microphone alone, centred. */
 function micCentred(root: HTMLElement): string[] {
   const bar = root.querySelector('[data-edit-bar]') as HTMLElement | null;
   if (!bar) return ['no bottom bar'];
@@ -339,7 +333,7 @@ const writeGrantCard = approvalFrame(9, {
     ],
     harness: 'claude-code', resumable_session: 'session-7',
     owner_scope: 'independent-resident unit',
-    consequence: 'The resident unit will stop and restart with this exact path writable; interrupted work must be reevaluated.',
+    consequence: 'The resident unit will stop and restart with this exact path writable. Interrupted work must be reevaluated.',
   },
   suggestions: [],
 });
@@ -527,6 +521,18 @@ function activityRow(id: string, name: string, workspaceId: string, state = 'run
     execution_scope: 'unknown', native_capabilities: noNative, ...fields,
   };
 }
+/** Draw the live landing from plain resident rows: one workspace per folder. */
+function renderLanding(
+  r: HTMLElement, models: readonly ModelRow[], connState: string, h: Handlers,
+  notice?: string, _buildId?: string, now: number = NOW,
+  list?: ListView, deploy?: DeployOverlayView, rootCommand?: RootOverlayView,
+): void {
+  const rows = models.map((m) => {
+    const folder = (m.dir ?? m.id).split('/').filter(Boolean).at(-1)!;
+    return { ...activityRow(m.id, folder, folder, m.state), ...m, name: folder, workspace_label: folder } as ActivityRow;
+  });
+  renderWorkspaces(r, rows, h, { connState, notice, now, list, deploy, root: rootCommand });
+}
 const allNative: NativeCapabilities = {
   direct_input: true, cooperative_cancel: true, context_usage: true,
   model_selection: true, compaction: true, file_root: true,
@@ -686,7 +692,6 @@ const unreachableRow: ModelRow = {
 const deployCard: DeployCardView = {
   request_id: 'req-9f2a1c3e',
   bundle_sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff',
-  short_hash: 'a1b2c3d',
   serial: 14,
   targets: [
     { name: 'tunneld', bytes: 5_612_032 },
@@ -730,8 +735,8 @@ const loadedView: BrowseView = {
   resident_names: [], occupied_workspace: false,
 };
 const loadingView: BrowseView = { path: '', parent: null, entries: [] };
-// Cover an occupied folder with a link to its existing resident, while
-// retaining the launch form for another resident in that workspace.
+// Cover an occupied folder: the launch form for another resident in that
+// workspace is drawn and no warning is.
 const occupiedView: BrowseView = {
   path: '/home/op/Programs/my_projects/tunel', parent: '/home/op/Programs/my_projects',
   root: '/home/op', entries, here_sessions: 1, occupied_workspace: true,
@@ -743,7 +748,7 @@ const noRootView: BrowseView = { path: '/home/op', parent: null, entries };
  * state they exercise. A stopped-mode scenario must also set `stateWord`:
  * its default remains running and controls follow lifecycle state. */
 const session = (over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null, resume: null, chat: null, ...over,
+  mode: 'running', stateWord: 'running', frames: [], stop: null, resume: null, chat: null, ...over,
 });
 
 /** The line count measures text line boxes rather than element height.
@@ -829,12 +834,73 @@ const petunioRows = [
   activityRow('petunio-1', 'Petunio', 'my_projects', 'running', { pending_approvals: 1, capabilities: { coordinator: true } }),
   activityRow('smt-2', 'SMT', 'my_projects', 'stopped'),
 ];
+// A reason this build has no sentence for keeps the row's meta line as the
+// disclosure's message; one card holds it beside an ordinary row, another
+// holds it alone.
+const oddReasonRows = [
+  activityRow('odd-1', 'Reporter', 'my_projects', 'stopped', {
+    reason: 'a reason a later server sends that this build has no sentence for', capabilities: { coordinator: true },
+  }),
+  activityRow('fine-2', 'SMT', 'my_projects', 'running'),
+  activityRow('odd-3', 'Solo', 'solo', 'stopped', { reason: 'another reason this build does not know' }),
+];
+
+/** A tap at the centre and near the top and bottom edges of each element
+ * lands on the element itself, not on a disclosure's enlarged target drawn
+ * over it. A point off screen counts as a failure, so the check cannot pass
+ * by measuring nothing. */
+function notCoveredByDisclosure(root: HTMLElement, selectors: readonly string[]): string[] {
+  const failures: string[] = [];
+  for (const selector of selectors) {
+    const target = root.querySelector<HTMLElement>(selector);
+    if (!target) { failures.push(`${selector} is not drawn`); continue; }
+    const r = target.getBoundingClientRect();
+    for (const y of [r.top + 2, r.top + r.height / 2, r.bottom - 2]) {
+      const hit = document.elementFromPoint(r.left + r.width / 2, y);
+      if (!hit) failures.push(`${selector} at y=${Math.round(y)} is off screen`);
+      else if (!target.contains(hit) && hit.closest('details.unfold')) failures.push(`a tap on ${selector} at y=${Math.round(y)} lands on a disclosure`);
+    }
+  }
+  return failures;
+}
+
+/** A tap on the disclosure's triangle reaches the disclosure, not the card
+ * behind it. */
+function disclosureTakesItsTap(root: HTMLElement, ids: readonly string[]): string[] {
+  const failures: string[] = [];
+  for (const id of ids) {
+    const summary = root.querySelector<HTMLElement>(`[data-resident-reason="${id}"] summary`);
+    const tri = summary?.querySelector('.tri');
+    if (!summary || !tri) { failures.push(`${id} draws no disclosure`); continue; }
+    const r = tri.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (!hit) failures.push(`${id}'s triangle is off screen`);
+    else if (!summary.contains(hit)) failures.push(`a tap on ${id}'s triangle lands on ${hit.tagName.toLowerCase()}.${hit.getAttribute('class') ?? ''}`);
+  }
+  return failures;
+}
+
+/** The triangle sits beside the words it opens: the gap from its right edge
+ * to the first word is the row's own small gap, not the width of the row. */
+function triangleBesideWords(root: HTMLElement, ids: readonly string[]): string[] {
+  const failures: string[] = [];
+  for (const id of ids) {
+    const tri = root.querySelector(`[data-resident-reason="${id}"] summary .tri`);
+    const first = root.querySelector(`[data-resident-reason="${id}"] summary .meta-part`);
+    if (!tri || !first) { failures.push(`${id} draws no triangle or words`); continue; }
+    const range = document.createRange();
+    range.selectNodeContents(first);
+    const words = range.getClientRects()[0];
+    const gap = words ? words.left - tri.getBoundingClientRect().right : Infinity;
+    if (!(gap >= 0 && gap <= 12)) failures.push(`${id}'s triangle is ${Math.round(gap)}px from its words`);
+  }
+  return failures;
+}
+
 const petunioEditing = enterBulkSelection({
   active: false, selected: new Set(), confirming: false, outcomes: new Map(),
 }, { kind: 'all' });
 
-/** The row count is the number of distinct visible control tops.
- * Hidden controls contribute no row. */
 function rowsOf(nodes: Iterable<Element>): number {
   return new Set(Array.from(nodes)
     .filter((n) => getComputedStyle(n).display !== 'none' && n.getBoundingClientRect().width > 0)
@@ -906,7 +972,7 @@ function composerFocusRing(root: HTMLElement): string[] {
 function rowsFitTheWidth(root: HTMLElement): string[] {
   const bounds = root.getBoundingClientRect();
   const failures: string[] = [];
-  for (const c of Array.from(root.querySelectorAll('.row button, .row .chev'))) {
+  for (const c of Array.from(root.querySelectorAll('.workspace-resident button'))) {
     const r = (c as HTMLElement).getBoundingClientRect();
     if (r.right > bounds.right + 0.5) {
       const name = c.getAttribute('class') ?? c.tagName;
@@ -1098,7 +1164,7 @@ const scenarios: Scenario[] = [
       return failures;
     },
   },
-  { name: 'list: populated', render: (r) => renderModelList(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW) },
+  { name: 'list: populated', render: (r) => renderLanding(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW) },
   // This gate measures only listed screens. Include Settings explicitly
   // to cover controls absent from the list screen.
   {
@@ -1135,16 +1201,22 @@ const scenarios: Scenario[] = [
       // until Rename is tapped.
       const editor = root.querySelector('[data-rename-editor]') as HTMLElement | null;
       if (editor && editor.getBoundingClientRect().height > 0) failures.push('the rename field is open before Rename is tapped');
-      // Enforce full-column slider width, as required for boxes in a column.
-      failures.push(...fullColumnWidth(root.querySelector('[data-device="bb"] [data-device-tail]'),
-        [['the revoke slider', root.querySelector('[data-revoke="bb"]')]]));
+      // Every screen-wide slider sits the shared slider edge in from both
+      // screen edges (the Send slider's), past the group's own padding.
+      const slider = root.querySelector('[data-revoke="bb"]') as HTMLElement | null;
+      const edge = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--slider-edge'));
+      if (slider && Number.isFinite(edge)) {
+        const s = slider.getBoundingClientRect();
+        const screen = root.getBoundingClientRect();
+        for (const [side, gap] of [['left', s.left - screen.left], ['right', screen.right - s.right]] as const) {
+          if (Math.abs(gap - edge) > 0.5) failures.push(`the revoke slider is ${gap.toFixed(1)}px from the ${side} edge, not ${edge}px`);
+        }
+      } else failures.push('the revoke slider or the slider edge is missing');
       if ((root.textContent ?? '').includes('tunneld revoke')) failures.push('the desk note is drawn');
       return [...failures, ...pastTheRightEdge(root, root.querySelector('[data-settings-devices]') as HTMLElement, '*')];
     },
   },
   {
-    // Measure an open rename editor with its full-width field, Save target
-    // and validation error together.
     name: 'settings: renaming this device',
     render: (r) => {
       renderSettings(r, {
@@ -1163,9 +1235,12 @@ const scenarios: Scenario[] = [
       if (!editor || editor.hidden) return ['the rename field did not open'];
       const failures: string[] = [];
       if ((root.querySelector('[data-rename-error]') as HTMLElement).hidden) failures.push('the D5 line did not show');
+      // A too-long name puts the ? beside the field, so the field and its
+      // ring share the column's width.
+      if (!editor.querySelector('.help-slot:not([hidden]) [data-help]')) failures.push('no ? beside the too-long name');
       failures.push(...fullColumnWidth(root.querySelector('[data-device="aa"] [data-device-tail]'),
-        [['the name field', editor.querySelector('.field')]]));
-      return [...failures, ...pastTheRightEdge(root, editor, '.field, .btn, [data-rename-error]'), ...labelsAreWhollyDrawn(editor)];
+        [['the name field and its ?', editor.querySelector('.help-row')]]));
+      return [...failures, ...pastTheRightEdge(root, editor, '.field, .btn, .help-btn, [data-rename-error]'), ...labelsAreWhollyDrawn(editor)];
     },
   },
   // Cover each weekly-limit button state and require the button to exist,
@@ -1185,7 +1260,7 @@ const scenarios: Scenario[] = [
     }],
     ['checking', { state: 'checking' }],
     ['unanswered', { state: 'unanswered' }],
-    ['refused', { state: 'refused', sentence: 'it was signed too long ago — send it again' }],
+    ['refused', { state: 'refused', sentence: 'Check limits was refused. It was signed too long ago. Send it again.' }],
   ] as const).map(([word, limits]): Scenario => ({
     name: `settings: weekly limits, ${word}`,
     render: (r) => renderSettings(r, {
@@ -1197,8 +1272,14 @@ const scenarios: Scenario[] = [
     inspect: (root) => {
       const b = root.querySelector('[data-limits-check]') as HTMLElement | null;
       if (!b) return ['the Weekly limits group drew no Check again button, so nothing here was measured'];
+      // While a check runs, Check again is taken away and the line keeps its
+      // 44px height so the panel below does not move.
+      const line = root.querySelector('[data-limits-line]') as HTMLElement | null;
+      const lineHeight = line?.getBoundingClientRect().height ?? 0;
+      const failures = lineHeight >= 44 ? [] : [`the limits line is ${Math.round(lineHeight)}px tall`];
+      if (b.hidden) return failures;
       const rect = b.getBoundingClientRect();
-      return rect.height >= 44 ? [] : [`Check again is ${Math.round(rect.width)}x${Math.round(rect.height)}`];
+      return rect.height >= 44 ? failures : [...failures, `Check again is ${Math.round(rect.width)}x${Math.round(rect.height)}`];
     },
   })),
   {
@@ -1214,10 +1295,9 @@ const scenarios: Scenario[] = [
       },
     }, settingsNoop),
   },
-  // Measure the Settings opener on the list where it appears.
   {
     name: 'list: with the way into settings',
-    render: (r) => renderModelList(
+    render: (r) => renderLanding(
       r, [runningRow], 'live', { ...noop, onOpenSettings: () => {} } as never,
       undefined, undefined, NOW,
     ),
@@ -1299,7 +1379,7 @@ const scenarios: Scenario[] = [
       const failures: string[] = [];
       if (!confirmation) failures.push('plural confirmation is absent');
       const prose = Array.from(confirmation?.querySelectorAll('p') ?? []).map((p) => p.textContent);
-      if (prose.length !== 1 || prose[0] !== 'Remove 2 residents?') failures.push(`the confirmation reads ${JSON.stringify(prose)}, not only "Remove 2 residents?"`);
+      if (prose.length !== 0) failures.push(`the confirmation reads ${JSON.stringify(prose)}; the red button alone says what happens`);
       if (!confirmation?.querySelector('[data-bulk-cancel]')) failures.push('confirmation has no Cancel control');
       if (confirmation?.querySelector('[data-bulk-confirm-send]')?.textContent !== 'Remove 2 residents') failures.push('confirmation has no single commit control naming the count');
       return [...failures, ...pastTheRightEdge(root, root, 'button')];
@@ -1309,9 +1389,9 @@ const scenarios: Scenario[] = [
     name: 'Spawned pane: mixed independent/native selection and disabled descendant',
     render: (r) => renderSession(r, 'owner-1', session({
       pane: 'spawned', spawnedPaneAvailable: true,
-      spawnedPane: { children: spawnedRows.slice(0, 3), unidentified: false, gap: null },
+      spawnedPane: { children: spawnedRows.slice(0, 3), unidentified: false },
       allModels: spawnedRows, bulkRemoval: spawnedSelection, bulkConnected: true,
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (root.querySelectorAll('[data-bulk-select]:checked').length !== 2) failures.push('independent and native leaves were not selected together');
@@ -1349,7 +1429,7 @@ const scenarios: Scenario[] = [
       for (const id of ['tree-kid', 'tree-grandkid', 'tree-task', 'tree-live']) {
         if (root.querySelector(`[data-resident="${id}"], [data-bulk-select="${id}"]`)) failures.push(`sub-agent ${id} is drawn on the landing`);
       }
-      if (!root.querySelector('[data-resident-meta="tree-root"]')?.textContent?.endsWith(' · removes 3 sub‑agents too')) failures.push('the root does not say how many sub-agents go with it');
+      if (!root.querySelector('[data-resident-meta="tree-root"]')?.textContent?.endsWith(' · Removes 3 sub-agents too')) failures.push('the root does not say how many sub-agents go with it');
       if (root.querySelector('[data-forget-many]')?.textContent !== 'Remove (1)') failures.push('Remove does not count the one ticked resident');
       const blocked = root.querySelector<HTMLInputElement>('[data-bulk-select="tree-blocked"]');
       if (!blocked?.disabled) failures.push('a root with a live descendant is not disabled');
@@ -1382,6 +1462,31 @@ const scenarios: Scenario[] = [
     inspect: (root) => nameLevelWithMeta(root, 'petunio-1', true),
   },
   {
+    name: 'workspaces: a row with an unknown reason keeps its name and disclosure inside the screen',
+    render: (r) => renderWorkspaces(r, groupWorkspaces(oddReasonRows), noop, { connState: 'live', allModels: oddReasonRows }),
+    inspect: (root) => [
+      ...notCoveredByDisclosure(root, ['[data-resident-open="odd-1"]', '[data-resident-open="odd-3"]', '[data-resident-open="fine-2"]']),
+      ...disclosureTakesItsTap(root, ['odd-1', 'odd-3']),
+      ...triangleBesideWords(root, ['odd-1', 'odd-3']),
+      ...pastTheRightEdge(root, root, '[data-resident-reason], [data-resident-open]'),
+    ],
+  },
+  {
+    name: 'workspaces: in Edit, a row with an unknown reason leaves its name and box to their own taps',
+    render: (r) => renderWorkspaces(r, groupWorkspaces(oddReasonRows), noop, {
+      connState: 'live', allModels: oddReasonRows, bulkRemoval: petunioEditing,
+    }),
+    inspect: (root) => [
+      ...notCoveredByDisclosure(root, [
+        '[data-resident-open="odd-1"]', '[data-bulk-select="odd-1"]',
+        '[data-resident-open="odd-3"]', '[data-bulk-select="odd-3"]',
+      ]),
+      ...disclosureTakesItsTap(root, ['odd-1', 'odd-3']),
+      ...triangleBesideWords(root, ['odd-1', 'odd-3']),
+      ...pastTheRightEdge(root, root, '[data-resident-reason], [data-resident-open]'),
+    ],
+  },
+  {
     // Reproduce the operator's name and toolbar wrapping complaints.
     // Measure reporter's text separately from its row and count distinct
     // button tops to detect a stacked toolbar.
@@ -1393,7 +1498,7 @@ const scenarios: Scenario[] = [
       const failures: string[] = [];
       const name = root.querySelector('[data-resident-open="reporter-1a2b"]');
       const meta = root.querySelector('[data-resident-meta="reporter-1a2b"]')?.textContent ?? '';
-      if (!meta.startsWith('Claude Code · Coordinator · Stopped')) failures.push(`reporter's meta reads "${meta}"`);
+      if (!meta.startsWith('Claude · Coordinator · Stopped')) failures.push(`reporter's meta reads "${meta}"`);
       const lines = textLines(name);
       if (lines !== 1) failures.push(`"reporter" takes ${lines} lines`);
       const toolbarRows = rowsOf(root.querySelectorAll('[data-home-bulk] .bulk-removal-toolbar button'));
@@ -1410,8 +1515,6 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Measure dismiss controls together for failed launch, refused removal
-    // after selection closes, blocked alerts and unreadable update frames.
     name: 'workspaces: red lines on the landing, each with a 44px dismiss',
     render: (r) => {
       const refused = settleBulkRequest(
@@ -1464,7 +1567,7 @@ const scenarios: Scenario[] = [
     inspect: (root) => {
       const text = root.querySelector('[data-bulk-status]')?.textContent ?? '';
       const failures: string[] = [];
-      if (!text.startsWith('1 not removed: ')) failures.push('mixed result does not count the refusal');
+      if (!text.startsWith('1 not removed. ')) failures.push('mixed result does not count the refusal');
       if (!text.includes('open in a terminal')) failures.push('refusal reason is absent');
       if (!root.querySelector('[data-bulk-select="cleanup-b"]:checked')) failures.push('refused still-eligible row is no longer selected');
       if (!(root.querySelector('[data-bulk-select="cleanup-a"]') as HTMLInputElement | null)?.disabled) failures.push('authoritatively removed row remains locally selectable');
@@ -1494,52 +1597,38 @@ const scenarios: Scenario[] = [
     render: (r) => renderWorkspaces(r, [directWorkspace], noop, { connState: 'live' }),
     inspect: (root) => root.querySelector('[data-open-settings]') ? [] : ['workspace landing has no Settings control'],
   },
-  { name: 'list: empty', render: (r) => renderModelList(r, [], 'live', noop, undefined, undefined, NOW) },
-  { name: 'list: link-lost', render: (r) => renderModelList(r, [runningRow], 'kill switch may be down', noop, undefined, undefined, NOW) },
+  { name: 'list: empty', render: (r) => renderLanding(r, [], 'live', noop, undefined, undefined, NOW) },
+  { name: 'list: link-lost', render: (r) => renderLanding(r, [runningRow], 'kill switch may be down', noop, undefined, undefined, NOW) },
   {
-    name: 'list: editing',
-    render: (r) => renderModelList(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW,
-      { editing: true, confirming: null, notify: new Set() }),
-  },
-  {
-    // In edit mode bell and Remove share the trailing width. Use a running
-    // row with notifications enabled to exercise Stop first, the widest
-    // removal label, beside the bell.
-    name: 'list: bells on and off, beside a refused Remove',
-    render: (r) => renderModelList(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW,
+    name: 'list: bells on and off, beside the blocked-alert line',
+    render: (r) => renderLanding(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW,
       // Include the blocked-alert line because it shares the rows' gutter.
-      { editing: true, confirming: null, notify: new Set([runningRow.id]), canReceiveAlerts: false }),
+      { editing: false, confirming: null, notify: new Set([runningRow.id]), canReceiveAlerts: false }),
     inspect: rowsFitTheWidth,
   },
   {
     // Measure both confirmation buttons with refusal text. Their sizing
     // matters because removal cannot be undone after confirmation.
     name: 'list: confirming a removal, refused',
-    render: (r) => renderModelList(r, [runningRow, stoppedRow], 'live', noop, undefined, undefined, NOW, {
-      editing: true, confirming: stoppedRow.id, notify: new Set(),
-      forget: { modelId: stoppedRow.id, state: 'acknowledged', result: 'running' },
-    }),
+    render: (r) => {
+      r.replaceChildren(renderForgetConfirmation(stoppedRow, noop,
+        { modelId: stoppedRow.id, state: 'acknowledged', result: 'running' }));
+    },
   },
   {
-    // Measure the starting, running, handing-off, handed-off, stopped and
-    // unreachable labels together with their live/stopped grouping. The
-    // `isLive` predicate includes handing-off and unreachable.
-    name: 'list: a row in each of the six states',
-    render: (r) => renderModelList(
+    name: 'list: a resident in each of the six states',
+    render: (r) => renderLanding(
       r,
       [startingRow, runningRow, handingOffRow, handedOffRow, stoppedRow, unreachableRow],
       'live', noop, undefined, undefined, NOW,
     ),
     inspect: (root) => {
       const failures: string[] = [];
-      const expect: [ModelRow, string][] = [
-        [startingRow, 'starting'], [runningRow, 'running'], [handingOffRow, 'handing-off'],
-        [handedOffRow, 'handed-off'], [stoppedRow, 'stopped'], [unreachableRow, 'unreachable'],
-      ];
-      for (const [row, state] of expect) {
-        const pill = root.querySelector(`[data-model="${row.id}"] .statepill`);
-        if (!pill || pill.getAttribute('data-state') !== state) {
-          failures.push(`${row.id}: expected a "${state}" pill, found ${pill?.getAttribute('data-state') ?? 'none'}`);
+      for (const row of [startingRow, runningRow, handingOffRow, handedOffRow, stoppedRow, unreachableRow]) {
+        const meta = root.querySelector(`[data-resident-meta="${row.id}"]`);
+        if (!meta) { failures.push(`${row.id}: no resident entry with a meta line`); continue; }
+        if (!(meta.textContent ?? '').includes(stateWord(row.state))) {
+          failures.push(`${row.id}: the meta line does not carry the "${row.state}" state word`);
         }
       }
       return failures;
@@ -1552,7 +1641,7 @@ const scenarios: Scenario[] = [
     name: 'list: deploy card, armed for a PIN',
     render: (r) => {
       const deploy: DeployOverlayView = { card: deployCard };
-      renderModelList(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
+      renderLanding(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
       armDeploySlider(r);
       const pin = r.querySelector('[data-deploy-pin]') as HTMLInputElement | null;
       if (!pin) throw new Error('the PIN field did not survive rendering');
@@ -1569,7 +1658,7 @@ const scenarios: Scenario[] = [
       if (!pin || pin.disabled) failures.push('the PIN field is still disabled after a full slide');
       return [
         ...failures,
-        ...pastTheRightEdge(root, card, '.deploycard-hash-full, .deploycard-commit, .deploycard-claimed-summary, .deploycard-target, .btn'),
+        ...pastTheRightEdge(root, card, '.deploycard-claimed-summary, .unfold-text, .btn'),
         ...labelsAreWhollyDrawn(card),
       ];
     },
@@ -1577,7 +1666,6 @@ const scenarios: Scenario[] = [
   {
     // Stress the armed root card beneath a deploy card with an unbroken
     // argument, a quoted bidi override and spaces in the working directory.
-    // Measure Decline, knob, PIN and submit together.
     name: 'list: root card, armed for a PIN, under a deploy card',
     render: (r) => {
       const deploy: DeployOverlayView = { card: deployCard };
@@ -1590,7 +1678,7 @@ const scenarios: Scenario[] = [
         },
         sessionName: 'tunel',
       };
-      renderModelList(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy, rootView);
+      renderLanding(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy, rootView);
       armDeploySlider(r, '[data-root-slide]');
       const pin = r.querySelector('[data-root-pin]') as HTMLInputElement | null;
       if (!pin) throw new Error('the root PIN field did not survive rendering');
@@ -1618,7 +1706,7 @@ const scenarios: Scenario[] = [
         card: null,
         result: { request_id: 'rr-target', outcome: 'refused', message: "Not run: this device's deploy key is not trusted." },
       };
-      renderModelList(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, undefined, rootView);
+      renderLanding(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, undefined, rootView);
     },
     inspect: (root) => {
       const line = root.querySelector('[data-root-result="refused"]') as HTMLElement | null;
@@ -1638,7 +1726,7 @@ const scenarios: Scenario[] = [
         card: deployCard,
         result: { request_id: deployCard.request_id, serial: deployCard.serial, outcome: 'installed', message: '' },
       };
-      renderModelList(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
+      renderLanding(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
     },
     inspect: (root) => {
       const card = root.querySelector('[data-deploy-request]') as HTMLElement | null;
@@ -1650,17 +1738,17 @@ const scenarios: Scenario[] = [
       if (!card.querySelector('[data-deploy-result="installed"]')) failures.push('no settled-outcome banner on a settled card');
       return [
         ...failures,
-        ...pastTheRightEdge(root, card, '.deploycard-hash-full, .deploycard-commit, .deploycard-claimed-summary, .statusbanner'),
+        ...pastTheRightEdge(root, card, '.deploycard-claimed-summary, .unfold-text, .statusbanner'),
       ];
     },
   },
   {
-    // Open audit details with watchdog support and a failed-rollback
+    // Open the facts with watchdog support and a failed-rollback
     // warning to exercise the longest card layout.
     name: 'list: deploy card, details open, after a failed rollback',
     render: (r) => {
       const deploy: DeployOverlayView = { card: { ...deployCard, watchdog: true, previous_rollback_failed: true } };
-      renderModelList(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
+      renderLanding(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
       (r.querySelector('[data-deploy-details]') as HTMLDetailsElement).open = true;
     },
     inspect: (root) => {
@@ -1678,7 +1766,7 @@ const scenarios: Scenario[] = [
       }
       return [
         ...failures,
-        ...pastTheRightEdge(root, card, '.deploycard-hash-full, .deploycard-commit, .deploycard-claimed-summary, .deploycard-target, .deploycard-provenance, .deploycard-fine, .statusbanner, .btn'),
+        ...pastTheRightEdge(root, card, '.deploycard-claimed-summary, .unfold-text, .deploycard-fine, .statusbanner, .btn'),
         ...labelsAreWhollyDrawn(card),
       ];
     },
@@ -1691,11 +1779,13 @@ const scenarios: Scenario[] = [
       const deploy: DeployOverlayView = {
         card: { ...deployCard, watchdog: true },
         result: {
-          request_id: deployCard.request_id, serial: deployCard.serial, outcome, message: '',
+          request_id: deployCard.request_id, serial: deployCard.serial, outcome,
+          // A rollback's updater message sits behind the line's ▸.
+          message: outcome === 'awaiting_commit' ? '' : 'restore copy unreadable after the watchdog window closed',
           ...(outcome === 'rolled_back' ? { reason: 'no_device_reached', outstanding_rollback_failure: true } : {}),
         },
       };
-      renderModelList(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
+      renderLanding(r, [runningRow], 'live', noop, undefined, undefined, NOW, undefined, deploy);
     },
     inspect: (root: HTMLElement) => {
       const card = root.querySelector('[data-deploy-request]') as HTMLElement | null;
@@ -1750,7 +1840,7 @@ const scenarios: Scenario[] = [
       return [
         ...fullColumnWidth(group, [['the button', toggle], ['the panel', panel]]),
         ...fullColumnWidth(panel, fields.map((f, i) => [`PIN field ${i + 1}`, f] as const)),
-        ...pastTheRightEdge(root, panel, '.field, .btn, .deployenroll-intro'),
+        ...pastTheRightEdge(root, panel, '.field, .btn'),
         ...labelsAreWhollyDrawn(panel),
       ];
     },
@@ -1797,42 +1887,23 @@ const scenarios: Scenario[] = [
       ];
     },
   },
-  { name: 'browse: loaded', render: (r) => renderBrowser(r, loadedView, noop, NOW) },
-  { name: 'browse: loading', render: (r) => renderBrowser(r, loadingView, noop, NOW) },
+  { name: 'browse: loaded', render: (r) => renderBrowser(r, loadedView, noop) },
+  { name: 'browse: loading', render: (r) => renderBrowser(r, loadingView, noop) },
   {
     name: 'browse: here_sessions>0',
-    render: (r) => renderBrowser(r, occupiedView, noop, NOW),
-    inspect: (root) => {
-      const banner = root.querySelector('[data-occupied-warning]') as HTMLElement | null;
-      const act = root.querySelector('[data-open-occupant]') as HTMLElement | null;
-      const main = banner?.querySelector('.b-main') as HTMLElement | null;
-      if (!banner || !act || !main) return ['the occupied banner is missing a part'];
-      const b = banner.getBoundingClientRect();
-      const a = act.getBoundingClientRect();
-      const m = main.getBoundingClientRect();
-      const failures: string[] = [];
-      // A full-width flex action squeezed the banner text into a narrow
-      // column, making the banner 536px tall and hiding the listing. Keep
-      // the occupied warning near two lines plus its control.
-      if (b.height > 120) {
-        failures.push(`the occupied banner is ${Math.round(b.height)}px tall, pushing the listing off the screen`);
-      }
-      // Check the text retains most of the banner width, directly detecting
-      // the action-induced squeeze rather than only its height consequence.
-      if (m.width < b.width * 0.55) {
-        failures.push(`the banner's text has only ${Math.round((m.width / b.width) * 100)}% of the width`);
-      }
-      if (a.height < 44) failures.push(`the banner action is ${Math.round(a.height)}px tall`);
-      return failures;
-    },
+    render: (r) => renderBrowser(r, occupiedView, noop),
+    // The picker draws no warning about an occupied folder, and the launch
+    // form is all that follows the listing.
+    inspect: (root) => [
+      ...(root.querySelector('[data-occupied-warning]') ? ['an occupied folder draws a warning'] : []),
+      ...(root.querySelector('[data-launch-here]') ? [] : ['the launch action is missing']),
+    ],
   },
-  { name: 'browse: no root', render: (r) => renderBrowser(r, noRootView, noop, NOW) },
+  { name: 'browse: no root', render: (r) => renderBrowser(r, noRootView, noop) },
   {
-    // Measure launch choices and the final action together in their
-    // actual pre-launch form.
     name: 'browse: launch options',
     render: (r) => {
-      renderBrowser(r, loadedView, noop, NOW);
+      renderBrowser(r, loadedView, noop);
       const residentName = r.querySelector('[data-resident-name]') as HTMLInputElement;
       residentName.value = 'Review';
       residentName.dispatchEvent(new Event('input'));
@@ -1848,11 +1919,9 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Use realistic long Ollama model names and local/cloud tags to
-    // measure every selected-row wheel target.
     name: 'browse: launch wheel (Ollama)',
     render: (r) => {
-      renderBrowser(r, loadedView, noop, NOW);
+      renderBrowser(r, loadedView, noop);
       const row = r.querySelector('[data-provider="ollama"]') as HTMLInputElement;
       row.checked = true;
       row.dispatchEvent(new Event('change'));
@@ -1866,7 +1935,7 @@ const scenarios: Scenario[] = [
           { id: 'a-very-long-community-model-name:70b-instruct-q4_K_M',
             label: 'a-very-long-community-model-name:70b-instruct-q4_K_M', place: 'local' },
         ],
-      } }, noop, NOW);
+      } }, noop);
     },
     inspect: (root) => (root.querySelectorAll('[data-wheel-row]').length === 5
       ? [] : ['the Ollama wheel is missing rows']),
@@ -1874,14 +1943,14 @@ const scenarios: Scenario[] = [
   {
     name: 'browse: launch wheel (Claude Code)',
     render: (r) => {
-      renderBrowser(r, loadedView, noop, NOW);
+      renderBrowser(r, loadedView, noop);
       const row = r.querySelector('[data-harness="claude-code"]') as HTMLInputElement;
       row.checked = true;
       row.dispatchEvent(new Event('change'));
       renderBrowser(r, { ...loadedView, launchModels: {
         row: { harness: 'claude-code' }, state: 'models', recent: [], default: 'opus',
         models: ['fable', 'haiku', 'opus', 'sonnet'].map((id) => ({ id, label: id })),
-      } }, noop, NOW);
+      } }, noop);
     },
     inspect: (root) => {
       const rows = root.querySelectorAll('[data-wheel-row]').length;
@@ -1892,7 +1961,7 @@ const scenarios: Scenario[] = [
   {
     name: 'browse: creating a folder',
     render: (r) => {
-      renderBrowser(r, loadedView, noop, NOW);
+      renderBrowser(r, loadedView, noop);
       const residentName = r.querySelector('[data-resident-name]') as HTMLInputElement;
       residentName.value = 'Review';
       residentName.dispatchEvent(new Event('input'));
@@ -1909,7 +1978,7 @@ const scenarios: Scenario[] = [
       renderBrowser(r, {
         ...occupiedView, here_sessions: 1, occupied_workspace: true,
         resident_names: ['Existing'], entries: [],
-      }, noop, NOW);
+      }, noop);
       const residentName = r.querySelector('[data-resident-name]') as HTMLInputElement;
       residentName.value = 'Review';
       residentName.dispatchEvent(new Event('input'));
@@ -1931,7 +2000,7 @@ const scenarios: Scenario[] = [
   },
   {
     name: 'session: running, with a trace',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: detailFrames }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: detailFrames }), noop),
     inspect: composerFocusRing,
   },
   {
@@ -1941,7 +2010,7 @@ const scenarios: Scenario[] = [
         parent_id: 'owner-1', origin: 'tunel-spawned',
       }),
       frames: [detailFrames[0]!], draft: 'child-only draft',
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-chat]')) failures.push('independent child has no composer');
@@ -1967,7 +2036,7 @@ const scenarios: Scenario[] = [
           contextUsage: false, modelSelection: false, compaction: false, fileRoot: false },
         owner: null,
       },
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!(root.querySelector('[data-chat]') as HTMLTextAreaElement | null)?.disabled) failures.push('native composer is not disabled');
@@ -1989,12 +2058,12 @@ const scenarios: Scenario[] = [
           contextUsage: false, modelSelection: false, compaction: false, fileRoot: false },
         owner: { id: 'owner-1', name: 'Coordinator', scope: 'owner-unit' },
       },
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-cancel-native="native-cancellable"]')) failures.push('measured native cancellation is absent');
-      if (!(root.querySelector('[data-native-owner-stop]')?.textContent ?? '').includes('Stop Coordinator and its native agents.')) {
-        failures.push('owner-unit Stop does not name the owner and native agents');
+      if (!(root.querySelector('[data-native-owner-stop]')?.textContent ?? '').includes('Stop Coordinator and its sub-agents')) {
+        failures.push('owner-unit Stop does not name the owner and its sub-agents');
       }
       if (root.querySelector('[data-pick-up]')) failures.push('native row offers independent Pick up');
       return failures;
@@ -2004,9 +2073,9 @@ const scenarios: Scenario[] = [
     name: 'session: a found Claude Code row under its resident',
     render: (r) => renderSession(r, 'owner-1', session({
       pane: 'spawned', backTarget: 'conversation', spawnedPaneAvailable: true,
-      spawnedPane: { children: [foundRow], unidentified: false, gap: null },
+      spawnedPane: { children: [foundRow], unidentified: false },
       allModels: [foundRow],
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector(`[data-open-found="${foundRow.id}"]`)) failures.push('the found row has no control to open it');
@@ -2037,29 +2106,29 @@ const scenarios: Scenario[] = [
     name: 'session: the unidentified sub-agent row and return navigation',
     render: (r) => renderSession(r, 'owner-1', session({
       pane: 'spawned', backTarget: 'conversation', spawnedPaneAvailable: true,
-      spawnedPane: { children: [nativeRow('native-child')], unidentified: true, gap: null },
-    }), noop, NOW),
+      spawnedPane: { children: [nativeRow('native-child')], unidentified: true },
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-spawned-unidentified] [data-open-spawned-child]')) failures.push('the unidentified row has no control to open it');
-      if (root.querySelector('[data-back]')?.textContent !== 'Conversation') failures.push('Back does not return from Spawned to Conversation');
+      if (root.querySelector('[data-back]')?.textContent !== 'Chat') failures.push('Back does not return from Spawned to Conversation');
       if (!root.querySelector('[data-session-pane="conversation"]')) failures.push('Conversation pane switch is absent');
       if (!root.querySelector('[data-edit-residents]')) failures.push('Spawned pane has no Edit control');
       return failures;
     },
   },
-  { name: 'session: a bare tool disclosure summary', render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [shortToolFrame] }), noop, NOW) },
+  { name: 'session: a bare tool disclosure summary', render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [shortToolFrame] }), noop) },
   {
     // On device, tool summaries were tappable hairlines with invisible
     // text. Measure the summary and its text rather than only the outer
     // details element.
     name: 'session: a tool disclosure summary lays out its contents',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: detailFrames }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: detailFrames }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       // Require actual summary height: on device a declared 44px minimum
       // did not prevent the invisible hairline layout.
-      const row = root.querySelector('details.tool');
+      const row = root.querySelector('details.record-bubble[data-tool]');
       const summary = row?.querySelector('summary');
       const h = summary?.getBoundingClientRect().height ?? 0;
       if (h < 44) failures.push(`tool row summary is ${h}px, under the 44px minimum`);
@@ -2072,7 +2141,7 @@ const scenarios: Scenario[] = [
     // Slider tracks are divs included through `[role=button]`, but track
     // width alone does not prove usable knobs. Measure each 44px knob too.
     name: 'session: the slide-to-confirm controls, with nothing typed',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [] }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       for (const sel of ['[data-send]', '[data-stop]']) {
@@ -2111,15 +2180,15 @@ const scenarios: Scenario[] = [
   {
     name: 'session: a stopped session, slid controls and a trace to read',
     render: (r) => renderSession(r, 'dotfiles-b70a', session({
-      mode: 'stopped', stateWord: 'stopped', frames: [shortToolFrame], stoppedAt: stoppedRow.last_activity,
-    }), noop, NOW),
+      mode: 'stopped', stateWord: 'stopped', frames: [shortToolFrame],
+    }), noop),
   },
   {
     name: 'session: directly removable stopped resident header action',
     render: (r) => renderSession(r, 'dotfiles-b70a', session({
       mode: 'stopped', stateWord: 'stopped', canRemove: true, row: stoppedRow,
       removal: { editing: false, confirming: null, notify: new Set() } satisfies ListView,
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const action = root.querySelector('[data-session-remove]') as HTMLButtonElement | null;
       if (!action) return ['eligible stopped session has no conversation-header removal action'];
@@ -2128,62 +2197,30 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    name: 'session: gap marker and a stop outcome',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({
-      frames: detailFrames, gap: { count: 18 }, stop: { state: 'acknowledged', mode: 'stop', result: 'failed' },
-    }), noop, NOW),
-    inspect: (root) => {
-      const marker = root.querySelector('.gapmark') as HTMLElement | null;
-      if (!marker) return ['no gap marker on a session holding records back'];
-      if (marker.querySelectorAll('button').length !== 1) {
-        return ['a gap smaller than one page draws more than one control'];
-      }
-      // Measure the failed-stop line's dismiss control as a 44px target too.
-      return [...pastTheRightEdge(root, marker, 'button'), ...dismissControlsFit(root, 1)];
+    name: 'session: history retry status and a stop outcome',
+    render: (r) => {
+      renderSession(r, 'tunel-2f3a', session({
+        frames: detailFrames, stop: { state: 'acknowledged', mode: 'stop', result: 'failed' },
+      }), noop);
+      paintHistoryStatus(r.querySelector<HTMLElement>('[data-tail]')!,
+        'Earlier messages could not be loaded. Trying again shortly.');
     },
-  },
-  {
-    // Stress both gap choices and separator rules on one 390px row using
-    // a four-figure record count. Short labels would not expose a control
-    // pushed off screen.
-    name: 'session: a gap offering both a page and the whole conversation',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({
-      frames: detailFrames, gap: { count: 1180 },
-    }), noop, NOW),
     inspect: (root) => {
-      const failures: string[] = [];
-      const marker = root.querySelector('.gapmark') as HTMLElement | null;
-      if (!marker) return ['no gap marker on a session holding records back'];
-      const some = marker.querySelector('[data-expand-some]') as HTMLElement | null;
-      const all = marker.querySelector('[data-expand-all]') as HTMLElement | null;
-      if (!some) failures.push('no control for another page of records');
-      if (!all) failures.push('no control for the whole conversation');
-      if (!some || !all) return failures;
-      // Require separate reachable choices. Height checks alone do not
-      // detect overlap within a row.
-      if (some.getBoundingClientRect().right > all.getBoundingClientRect().left + 0.5) {
-        failures.push('the two choices overlap');
-      }
-      // Check full labels too: a correctly sized box can still clip the
-      // text that explains its action.
-      for (const b of [some, all]) {
-        if (b.scrollWidth > b.clientWidth + 1) {
-          failures.push(`"${b.textContent}" is cut off by ${Math.round(b.scrollWidth - b.clientWidth)}px`);
-        }
-      }
-      return [...failures, ...pastTheRightEdge(root, marker, 'button')];
+      const status = root.querySelector<HTMLElement>('[data-history-status]');
+      if (!status || status.getAttribute('role') !== 'status') return ['history status is missing or unnamed'];
+      return [...pastTheRightEdge(root, root, '[data-history-status]'), ...dismissControlsFit(root, 1)];
     },
   },
   {
     name: 'session: coordinator-origin bubble and accessible sender',
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       frames: [coordinatorFrame, operatorFrame],
-    }), noop, NOW),
+    }), noop),
     inspect: coordinatorAppearance,
   },
   {
     name: 'session: full typed write-grant card',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [writeGrantCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [writeGrantCard] }), noop),
     inspect: (root) => {
       const card = root.querySelector('[data-approval="grant-r1"]') as HTMLElement | null;
       if (!card) return ['no typed write-grant approval card'];
@@ -2198,10 +2235,45 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    // A ▸ inside the open write-grant card keeps its own state: the card's
+    // open triangle rule must not reach it. The heading's ▸ is opened, the
+    // unknown result's ▸ stays closed. Transitions are finished first, so
+    // the computed transform is the resting one.
+    name: 'session: write-grant card, its heading ▸ open and an unknown result ▸ closed',
+    render: (r) => {
+      renderSession(r, 'tunel-2f3a', session({
+        frames: [writeGrantCard],
+        approvals: new Map([['grant-r1', { requestId: 'grant-r1', nonce: 'n1', state: 'acknowledged', result: 'surprise' }]]),
+      }), noop);
+      const facts = r.querySelector('[data-approval="grant-r1"] [data-write-grant-facts]') as HTMLDetailsElement | null;
+      if (facts) facts.open = true;
+    },
+    inspect: (root) => {
+      const card = root.querySelector('[data-approval="grant-r1"]') as HTMLDetailsElement | null;
+      if (!card) return ['no typed write-grant approval card'];
+      const angle = (tri: Element | null): number | null => {
+        if (!tri) return null;
+        for (const a of tri.getAnimations()) a.finish();
+        const t = getComputedStyle(tri).transform;
+        if (t === 'none') return 0;
+        const m = /^matrix\(([^,]+),\s*([^,]+)/.exec(t);
+        return m ? Math.round(Math.atan2(Number(m[2]), Number(m[1])) * 180 / Math.PI) : null;
+      };
+      const failures: string[] = [];
+      const own = angle(card.querySelector(':scope > summary .tri'));
+      const opened = angle(card.querySelector('[data-write-grant-facts] > summary .tri'));
+      const closed = angle(card.querySelector('[data-approval-status] details.unfold > summary .tri'));
+      if (own !== 90) failures.push(`the open card's own triangle is at ${own}°, not 90°`);
+      if (opened !== 90) failures.push(`the opened heading ▸ is at ${opened}°, not 90°`);
+      if (closed !== 0) failures.push(`the closed result ▸ inside the open card is at ${closed}°, not 0°`);
+      return failures;
+    },
+  },
+  {
     name: 'session: disconnected reconfiguration still shows durable authority status',
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       mode: 'running', stateWord: 'reconfiguring', frames: [awaitingGrant],
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-grant-phase="awaiting-registration"]')) failures.push('durable grant phase is hidden');
@@ -2213,18 +2285,18 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    name: 'session: awaiting registration says authority outcome unknown',
+    name: 'session: awaiting registration says write access is unknown',
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       mode: 'running', stateWord: 'reconfiguring', frames: [awaitingGrant],
-    }), noop, NOW),
-    inspect: (root) => root.querySelector('[data-grant-phase-copy]')?.textContent
-      ?.includes('authority outcome unknown') ? [] : ['unknown-authority wording is absent'],
+    }), noop),
+    inspect: (root) => root.querySelector('[data-grant-phase="awaiting-registration"] [data-record-preview]')?.textContent
+      === GRANT_PHASE_PREVIEW['awaiting-registration'] ? [] : ['unknown write access wording is absent'],
   },
   {
     name: 'session: rollback and failure retain their non-success truth',
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       mode: 'running', stateWord: 'reconfiguring', frames: [rollbackGrant, failedGrant],
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-grant-phase="rolling-back"]')) failures.push('rollback phase is absent');
@@ -2239,23 +2311,21 @@ const scenarios: Scenario[] = [
     render: (r) => renderSession(r, 'dotfiles-b70a', session({
       mode: 'stopped', stateWord: 'stopped', frames: detailFrames,
       stop: { state: 'acknowledged', mode: 'stop', result: 'stopped' },
-      stoppedAt: stoppedRow.last_activity,
-    }), noop, NOW),
+    }), noop),
   },
   {
     name: 'session: stopped, a resume pending and the buttons disabled',
     render: (r) => renderSession(r, 'dotfiles-b70a', session({
       mode: 'stopped', stateWord: 'stopped', frames: detailFrames, resume: { state: 'pending' },
-      stoppedAt: stoppedRow.last_activity,
-    }), noop, NOW),
+    }), noop),
   },
   {
     // Handed-off and stopped share stopped mode and Pick up. Require a
     // state pill to distinguish their different lifecycle meanings.
     name: 'session: handed off, offers Pick up',
     render: (r) => renderSession(r, 'tunel-hoff2', session({
-      mode: 'stopped', stateWord: 'handed-off', frames: detailFrames, stoppedAt: handedOffRow.last_activity,
-    }), noop, NOW),
+      mode: 'stopped', stateWord: 'handed-off', frames: detailFrames,
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-pick-up]')) failures.push('no Pick up control on a handed-off session');
@@ -2273,7 +2343,7 @@ const scenarios: Scenario[] = [
     name: 'session: handing off, still offers Stop',
     render: (r) => renderSession(r, 'tunel-hoff1', session({
       mode: 'running', stateWord: 'handing-off', frames: detailFrames,
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-stop]')) failures.push('no Stop control on a handing-off session');
@@ -2292,7 +2362,7 @@ const scenarios: Scenario[] = [
     name: 'session: unreachable, still offers Stop',
     render: (r) => renderSession(r, 'tunel-unrch1', session({
       mode: 'unreachable', stateWord: 'unreachable', frames: detailFrames,
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (!root.querySelector('[data-stop]')) failures.push('no Stop control on an unreachable session');
@@ -2305,10 +2375,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Measure wrapping permission decisions and harness suggestions
-    // together at phone width.
     name: 'session: an approval card waiting on a decision',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [...detailFrames, permissionCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [...detailFrames, permissionCard] }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       const card = root.querySelector('[data-approval="r1"]');
@@ -2326,10 +2394,8 @@ const scenarios: Scenario[] = [
     },
   },
   {
-    // Measure described options and Send together in a crowded multi-select
-    // control group.
     name: 'session: an approval card asking a multi-select question',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [questionCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [questionCard] }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       const card = root.querySelector('[data-approval="r2"]');
@@ -2352,7 +2418,7 @@ const scenarios: Scenario[] = [
     // card. Verify it renders and wraps within the screen rather than
     // scrolling sideways.
     name: 'session: an approval card carrying a plan',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [planCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [planCard] }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       const pre = root.querySelector('[data-approval-plan]') as HTMLElement | null;
@@ -2367,7 +2433,7 @@ const scenarios: Scenario[] = [
     // Repeat Yes/No across two questions and keep their four buttons
     // visibly separate so one question's choice cannot imply the other's.
     name: 'session: an approval card asking two questions at once',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [twoQuestionCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [twoQuestionCard] }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       const card = root.querySelector('[data-approval="r4"]');
@@ -2390,7 +2456,7 @@ const scenarios: Scenario[] = [
     // Exercise unbroken tool input in the summary, full input and derived
     // suggestion button. Shorter fixtures do not test these width failures.
     name: 'session: an approval card carrying a long tool input',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [longInputCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [longInputCard] }), noop),
     inspect: (root) => {
       const card = root.querySelector('[data-approval="r5"]') as HTMLElement | null;
       if (!card) return ['no approval card on a session with a pending request'];
@@ -2414,7 +2480,7 @@ const scenarios: Scenario[] = [
     // min-content width exceeds the phone. Measure the right edge in
     // addition to `assertTargets`' height and left-edge checks.
     name: 'session: an approval card whose option labels run long',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [longOptionCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [longOptionCard] }), noop),
     inspect: (root) => {
       const card = root.querySelector('[data-approval="r6"]') as HTMLElement | null;
       if (!card) return ['no approval card on a session with a pending question'];
@@ -2427,7 +2493,7 @@ const scenarios: Scenario[] = [
     // Include free-text input and Send when a question has no options.
     // Option-only scenarios would never measure these controls.
     name: 'session: an approval card asking a question with no options',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [openQuestionCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [openQuestionCard] }), noop),
     inspect: (root) => {
       const card = root.querySelector('[data-approval="r7"]') as HTMLElement | null;
       if (!card) return ['no approval card on a session with a pending question'];
@@ -2453,7 +2519,7 @@ const scenarios: Scenario[] = [
     // Measure the password input and its explanatory line, which
     // ordinary question fixtures omit.
     name: 'session: an approval card asking for an answer it will not echo',
-    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [secretQuestionCard] }), noop, NOW),
+    render: (r) => renderSession(r, 'tunel-2f3a', session({ frames: [secretQuestionCard] }), noop),
     inspect: (root) => {
       const card = root.querySelector('[data-approval="r8"]') as HTMLElement | null;
       if (!card) return ['no approval card on a session with a pending question'];
@@ -2476,7 +2542,7 @@ const scenarios: Scenario[] = [
     name: 'session: an approval card on a session that cannot be reached',
     render: (r) => renderSession(r, 'tunel-unrch1', session({
       mode: 'unreachable', stateWord: 'unreachable', frames: [permissionCard],
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (root.querySelector('[data-approve]')) failures.push('an unreachable session offers a decision that cannot reach the resident');
@@ -2495,8 +2561,8 @@ const scenarios: Scenario[] = [
     // controls for that unanswered historical card.
     name: 'session: an approval card on a session that has stopped',
     render: (r) => renderSession(r, 'dotfiles-b70a', session({
-      mode: 'stopped', stateWord: 'stopped', frames: [permissionCard], stoppedAt: stoppedRow.last_activity,
-    }), noop, NOW),
+      mode: 'stopped', stateWord: 'stopped', frames: [permissionCard],
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       if (root.querySelector('[data-approve]')) failures.push('a stopped session offers Allow on a card nothing can answer');
@@ -2514,7 +2580,7 @@ const scenarios: Scenario[] = [
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       frames: longConversationFrames,
       draft: 'one\ntwo\nthree\nfour\nfive\nsix',
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       const back = root.querySelector('[data-back]') as HTMLElement | null;
@@ -2553,7 +2619,7 @@ const scenarios: Scenario[] = [
     render: (r) => renderSession(r, 'tunel-2f3a', session({
       dir: '/home/op/Programs/my_projects/tunel/notes/evidence/averylongsinglewordfoldernamewithnobreakopportunities',
       harnessModel: 'claude-opus-5',
-    }), noop, NOW),
+    }), noop),
     inspect: (root) => {
       const failures: string[] = [];
       const ctx = root.querySelector('[data-session-context]') as HTMLElement | null;
@@ -2583,7 +2649,7 @@ const scenarios: Scenario[] = [
   },
   {
     name: 'files: a path the server refused',
-    render: (r) => renderFiles(r, filesView({ error: 'that path is outside this session' }), filesNoop, NOW),
+    render: (r) => renderFiles(r, filesView({ error: 'That folder is outside this resident.' }), filesNoop, NOW),
   },
   {
     name: 'files: reading a file, with the rail',
@@ -2601,14 +2667,14 @@ const scenarios: Scenario[] = [
   // screens, while the device story visits only some preview states.
   {
     // A PDF in the in-app viewer under a shortened long path: Back is the
-    // screen's one control, and the size stays beside the path.
+    // screen's one control, and the path stays on the screen.
     name: 'preview: a PDF in the in-app viewer, under a long path',
     render: (r) => renderPreview(r, previewView({
       path: 'drafts/evidence/2026-08-21-phone-approved-deploy-on-device/report.pdf',
       kind: 'pdf',
       total: 1_887_437,
     }), previewNoop),
-    inspect: previewSizeOnScreen,
+    inspect: previewPathOnScreen,
   },
   {
     name: 'preview: a file too large to show',
@@ -2663,7 +2729,7 @@ const scenarios: Scenario[] = [
   {
     name: 'app: a source that nothing came back for, with its dismiss',
     render: (r) => renderAppFrame(r, appView({
-      source: { error: 'Nothing came back from that read. Ask for it again.' },
+      source: { error: 'Couldn’t open. Try again.' },
     }), appNoop, 'https://10.7.0.1:8443/'),
     inspect: (r) => switchAtTheRight(r, false),
   },
@@ -2679,9 +2745,9 @@ const scenarios: Scenario[] = [
     inspect: (r) => [...rightOfBar(r, 'switch'), ...micCentred(r)],
   },
   {
-    name: 'file: changes since it was opened, Undo where the switch was',
+    name: 'file: edited Markdown, Undo to the left of App',
     render: (r) => renderEditorScreen(r, editorScreenView({ doc: editorDoc({ dirty: true }) }), editorNoop),
-    inspect: (r) => rightOfBar(r, 'undo'),
+    inspect: (r) => rightOfBar(r, 'both'),
   },
   {
     name: 'file: code, no switch',

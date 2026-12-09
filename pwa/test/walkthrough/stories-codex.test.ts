@@ -11,39 +11,12 @@ import { test, expect } from 'vitest';
 import { binariesBuilt, FAKE_CODEX, type Stack } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
+import { launchFromTheApp, settleLaunch } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
 
-
-/** Select Codex through the phone launch controls. The CLI supports
- * `--harness`, but using it here would bypass the screen under test.
- * Return the model ID from the opened session. */
-async function launchCodex(phone: Phone, folder: string): Promise<string> {
-  phone.tap('[data-new-resident]');
-  await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'), 10000);
-  phone.typeInto('[data-resident-name]', folder);
-  phone.typeInto('[data-new-dir]', folder);
-  phone.tap('[data-harness="codex"]');
-  phone.tap('[data-create-launch]');
-  await phone.until('the new session opens', () => phone.$('[data-chat]'), 30000);
-  const modelId = phone.$('[data-session]')?.getAttribute('data-session');
-  if (!modelId) throw new Error(`the launched session's screen carries no model id; it reads: ${phone.screen().slice(0, 400)}`);
-  await settleLaunch(phone, modelId);
-  return modelId;
-}
-
-/** A composer establishes navigation, not app-server readiness. Wait for
- * `running` before chat because the daemon acknowledges launch before shim
- * registration and refuses early chat without queueing. Require a reply to
- * establish handshake, `thread/start` and turn execution. */
-async function settleLaunch(phone: Phone, modelId: string): Promise<void> {
-  await phone.untilTakesMessages(modelId);
-  say(phone, 'still there');
-  await phone.until('the resident answers on the newly opened session',
-    () => phone.screen().includes('echo: still there'), 20000);
-}
 
 async function launchCodexAt(phone: Phone, name: string, folder: string): Promise<string> {
   phone.tap('[data-new-resident]');
@@ -51,7 +24,7 @@ async function launchCodexAt(phone: Phone, name: string, folder: string): Promis
   const existing = phone.$(`[data-dir="${folder}"]`);
   if (existing) {
     phone.tap(`[data-dir="${folder}"] .rowhit`);
-    await phone.until('the shared-directory warning appears', () => phone.$('[data-occupied-warning]'), 10000);
+    await phone.until('the folder is open', () => phone.$('[data-crumb][aria-current="page"]')?.textContent === folder, 10000);
     phone.typeInto('[data-resident-name]', name);
     phone.tap('[data-harness="codex"]');
   } else {
@@ -79,7 +52,7 @@ runIf('a session launched as Codex says so on the map, and answers', async () =>
   await story('codex-launch', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    const modelId = await launchCodex(phone, 'codex-alpha');
+    const modelId = await launchFromTheApp(phone, 'codex-alpha', 'codex');
 
     // Send again after launch settles so the response cannot be launch output.
     say(phone, 'hello there');
@@ -171,7 +144,7 @@ runIf('a Codex resident blocked on a command asks the phone, and a tap lets it g
   await story('codex-approval', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-beta');
+    await launchFromTheApp(phone, 'codex-beta', 'codex');
 
     say(phone, 'ask-permission');
     await phone.until('the card reaches the phone', () => phone.$('[data-approval]'), 25000);
@@ -191,14 +164,12 @@ runIf('a Codex resident blocked on a command asks the phone, and a tap lets it g
     // a correct approval from a decision encoded incorrectly downstream.
     await phone.until('the resident was let go',
       () => phone.screen().includes('decision-was-accept'), 25000);
-    // Require command completion as well as a decision receipt.
     await phone.until('the command the question was about completed',
-      () => phone.screen().includes('command: rm -rf build — completed, exit 0'), 25000);
+      () => phone.screen().includes('command: rm -rf build (completed, exit 0)'), 25000);
 
-    // The recorded outcome must also disable further decisions.
     await phone.until('the outcome is in the trace',
-      () => phone.$(`[data-approval-resolved="${requestId}"]`), 25000);
-    expect(phone.$(`[data-approval-resolved="${requestId}"]`)?.getAttribute('data-approval-outcome'))
+      () => phone.$(`[data-approval="${requestId}"][data-approval-settled]`), 25000);
+    expect(phone.$(`[data-approval="${requestId}"][data-approval-settled]`)?.getAttribute('data-approval-settled'))
       .toBe('allowed');
     expect(phone.$('[data-approve]')).toBeNull();
   });
@@ -213,7 +184,7 @@ runIf('a card the harness withdraws stops asking', async () => {
   await story('codex-withdrawn', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-gamma');
+    await launchFromTheApp(phone, 'codex-gamma', 'codex');
 
     say(phone, 'ask-permission');
     await phone.until('the card reaches the phone', () => phone.$('[data-approval]'), 25000);
@@ -230,17 +201,18 @@ runIf('a card the harness withdraws stops asking', async () => {
     await phone.until('the card stops offering a decision',
       () => phone.$('[data-approve]') === null && phone.$('[data-decline]') === null, 25000);
 
-    expect(phone.$(`[data-approval-resolved="${requestId}"]`)?.getAttribute('data-approval-outcome'))
+    expect(phone.$(`[data-approval="${requestId}"][data-approval-settled]`)?.getAttribute('data-approval-settled'))
       .toBe('withdrawn');
-    // Distinguish withdrawal from expiry, which reports an absent operator.
-    expect(phone.screen()).toContain('the resident withdrew the question before it was answered');
+    // Distinguish withdrawal from expiry, which reports an absent operator:
+    // the card's closed line says which, and says it once.
+    expect(phone.$(`[data-approval="${requestId}"] [data-approval-closed]`)).not.toBeNull();
+    expect(phone.$(`[data-approval-resolved="${requestId}"]`)).toBeNull();
 
     // Read the card's closure text separately from the trace footnote. A
     // page-wide check could pass on that footnote while the card falsely
     // claims someone answered.
     const closed = phone.$(`[data-approval="${requestId}"] [data-approval-closed]`);
     expect(closed?.textContent).toBe('Withdrawn before anyone answered.');
-    // Explicitly reject a claim that the withdrawn question was answered.
     expect(closed?.textContent).not.toContain('already answered');
   });
 }, 120000);
@@ -254,7 +226,7 @@ runIf('stopping a Codex resident is confirmed down', async () => {
   await story('codex-stop', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    const modelId = await launchCodex(phone, 'codex-delta');
+    const modelId = await launchFromTheApp(phone, 'codex-delta', 'codex');
 
     phone.slide('[data-stop]');
     await phone.until('the server confirms the stop',
@@ -290,7 +262,7 @@ runIf('the handshake opts out of the delta stream, and keeps the turn markers', 
   await story('codex-handshake', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-epsilon');
+    await launchFromTheApp(phone, 'codex-epsilon', 'codex');
 
     // Select the process that started a thread. Model-list probes initialize
     // an earlier short-lived Codex process, which must not satisfy this check.
@@ -355,7 +327,7 @@ runIf('a Codex session picked back up carries what was said at the keyboard', as
   await story('codex-keyboard-account', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-zeta');
+    await launchFromTheApp(phone, 'codex-zeta', 'codex');
 
     // Await the acknowledgement written after history persistence. Stopping
     // earlier could leave no durable keyboard turn to import.
@@ -393,7 +365,7 @@ runIf('a second pick-up does not carry the keyboard period again', async () => {
   await story('codex-keyboard-once', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    const modelId = await launchCodex(phone, 'codex-eta');
+    const modelId = await launchFromTheApp(phone, 'codex-eta', 'codex');
 
     say(phone, 'at-the-keyboard gate-post');
     await phone.until(
@@ -512,7 +484,7 @@ runIf('a Codex question with nothing to tap is answered in words, and they reach
   await story('codex-free-text', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-theta');
+    await launchFromTheApp(phone, 'codex-theta', 'codex');
 
     say(phone, 'ask-text');
     await phone.until('the question reaches the phone', () => phone.$('[data-approval]'), 25000);
@@ -547,7 +519,7 @@ runIf('a Codex question with nothing to tap is answered in words, and they reach
     phone.tap('[data-approve]');
     await phone.until(
       'the other card has an outcome, which is what redraws this one',
-      () => phone.$(`[data-approval-resolved="${commandId}"]`),
+      () => phone.$(`[data-approval="${commandId}"][data-approval-settled]`),
       25000,
     );
 
@@ -584,7 +556,7 @@ runIf('a question Codex sends as a message becomes a card, and a tap answers it 
   await story('codex-async-question', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-async');
+    await launchFromTheApp(phone, 'codex-async', 'codex');
 
     say(phone, 'ask-async');
     await phone.until(
@@ -612,7 +584,7 @@ runIf('a secret answer reaches the harness and is written nowhere', async () => 
   await story('codex-secret', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-kappa');
+    await launchFromTheApp(phone, 'codex-kappa', 'codex');
 
     say(phone, 'ask-secret');
     await phone.until('the question reaches the phone', () => phone.$('[data-approval]'), 25000);
@@ -651,10 +623,10 @@ runIf('a secret answer reaches the harness and is written nowhere', async () => 
     // before searching storage, rather than checking before writes complete.
     await phone.until(
       'the tunnel recorded the outcome',
-      () => phone.$(`[data-approval-resolved="${requestId}"]`),
+      () => phone.$(`[data-approval="${requestId}"][data-approval-settled]`),
       25000,
     );
-    expect(phone.$(`[data-approval-resolved="${requestId}"]`)?.getAttribute('data-approval-outcome'))
+    expect(phone.$(`[data-approval="${requestId}"][data-approval-settled]`)?.getAttribute('data-approval-settled'))
       .toBe('answered');
     await phone.until(
       'the resident says it got the answer',
@@ -697,7 +669,7 @@ runIf('a note written on a three-question card reaches the harness marked as a n
   await story('codex-note-box', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    await launchCodex(phone, 'codex-mu');
+    await launchFromTheApp(phone, 'codex-mu', 'codex');
 
     say(phone, 'ask-three-questions');
     await phone.until('the question reaches the phone', () => phone.$('[data-approval]'), 25000);
@@ -732,8 +704,6 @@ runIf('a note written on a three-question card reaches the harness marked as a n
     const handed = answerHandedToHarness(stack, requestId) as
       Record<string, { answers: string[] }>;
 
-    // Require selected labels under their question IDs and no entry for
-    // the unanswered question.
     expect(handed['q-when']).toEqual({ answers: ['Later'] });
     expect(handed['q-pool']).toBeUndefined();
 
@@ -743,7 +713,6 @@ runIf('a note written on a three-question card reaches the harness marked as a n
     expect(first[0]).toBe('Postgres');
     expect(first).toHaveLength(2);
     expect(first[1]).toBe(`${NOTE_MARK}${NOTE}`);
-    // Exclude an unlabeled copy from every question's answer list.
     for (const slot of Object.values(handed)) {
       expect(slot.answers).not.toContain(NOTE);
     }
@@ -800,7 +769,7 @@ runIf('a removal refused over a terminal that may hold a Codex thread says so, a
   await story('codex-forget-maybe-in-use', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    const modelId = await launchCodex(phone, 'codex-nu');
+    const modelId = await launchFromTheApp(phone, 'codex-nu', 'codex');
     const dir = path.join(stack.dir, 'work', 'codex-nu');
 
     // Stop first because running-state refusal precedes holder scanning.
@@ -820,7 +789,6 @@ runIf('a removal refused over a terminal that may hold a Codex thread says so, a
       await phone.until('the confirmation is up', () => phone.$('[data-confirm-forget]'));
       phone.tap('[data-confirm-yes]');
 
-      // Require the distinct `maybe-in-use` outcome through to the screen.
       await phone.until('the server refuses the removal under the hedged word',
         () => phone.$('[data-forget-result="maybe-in-use"]'), 25000);
 
@@ -841,7 +809,6 @@ runIf('a removal refused over a terminal that may hold a Codex thread says so, a
       // Use a final refusal tone because no further outcome is pending.
       expect(notice.className).toContain('is-halt');
 
-      // Preserve the stopped registry record and its trace after refusal.
       expect(stack.registryState(modelId)).toBe('stopped');
     } finally {
       keyboard.kill('SIGKILL');
@@ -871,7 +838,7 @@ runIf('a card raised after a pick-up can still be answered', async () => {
   await story('codex-approval-after-pickup', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    const modelId = await launchCodex(phone, 'codex-delta');
+    const modelId = await launchFromTheApp(phone, 'codex-delta', 'codex');
 
     // Persist the first resolution before replacing the process.
     say(phone, 'ask-permission');
@@ -879,7 +846,7 @@ runIf('a card raised after a pick-up can still be answered', async () => {
     const first = phone.$('[data-approval]')!.getAttribute('data-approval')!;
     phone.tap('[data-approve]');
     await phone.until('the first outcome is in the trace',
-      () => phone.$(`[data-approval-resolved="${first}"]`), 25000);
+      () => phone.$(`[data-approval="${first}"][data-approval-settled]`), 25000);
 
     // Retain the trace while replacing the resident process.
     stack.handoffResident(modelId);
@@ -920,6 +887,6 @@ runIf('a card raised after a pick-up can still be answered', async () => {
     // Activate the surviving button to detect a present but disconnected control.
     (card.querySelector('[data-approve]') as HTMLElement).click();
     await phone.until('the resident was let go a second time',
-      () => phone.$(`[data-approval-resolved="${second}"]`), 25000);
+      () => phone.$(`[data-approval="${second}"][data-approval-settled]`), 25000);
   });
 }, 180000);

@@ -19,14 +19,28 @@ use std::time::{Duration, Instant};
 use tunel_cp::adapter::{user_message_line, CpToShim, ShimToCp};
 mod children;
 
-use super::{HarnessSink, HarnessSource, StartArgs, StartFailure, Started, HARNESS_NOT_RUNNABLE};
+use super::{HarnessSink, HarnessSource, StartArgs, StartFailure, Started};
 
 const PERMISSION_PROMPT_FLAG: &str = "--permission-prompt-tool";
 const MAX_PENDING_RESIDENT_MESSAGES: usize = 64;
 
-/// The models this shim offers are the launch wheel's list,
+/// The models this shim offers until Claude answers its catalogue, and for
+/// good when it never does: the launch wheel's fallback,
 /// `launch_models::HARNESS_MODELS`, whose doc says why it is a constant.
 use tunel_cp::launch_models::HARNESS_MODELS;
+
+use tunel_cp::launch_models::claude::{parse_catalog, CatalogEntry};
+
+fn fallback_offer() -> Vec<CatalogEntry> {
+    HARNESS_MODELS
+        .iter()
+        .map(|alias| CatalogEntry {
+            value: alias.to_string(),
+            label: alias.to_string(),
+            resolved: None,
+        })
+        .collect()
+}
 
 /// The only harness answer read as a successful model switch.
 ///
@@ -119,7 +133,6 @@ fn probe_permission_prompt(claude_bin: &str, deadline: Duration) -> bool {
 /// The classification of one line of harness stdout.
 #[derive(Debug)]
 enum Classified {
-    /// Send to the control plane and read the next line.
     Send(ShimToCp),
     /// A control request this shim cannot project. The harness blocks on stdin
     /// until it is answered, and nothing downstream can answer: no pending
@@ -249,7 +262,7 @@ impl ContextPoller {
 /// Projects a `get_context_usage` response's `response.response` body onto
 /// the four numbers the adapter contract carries.
 ///
-/// `used` is the only required field. A response without `totalTokens`
+/// A response without `totalTokens`
 /// yields no `ContextUsage`, because that field is not optional. Every other
 /// field is `None` when absent, never estimated. `threshold_pct` is `None`
 /// whenever `isAutoCompactEnabled` is not `true`, because with auto-compaction
@@ -390,6 +403,45 @@ fn classify_line_with(
     })
 }
 
+/// Whether `record` is Claude's replayed copy of a line this shim wrote to its
+/// stdin.
+///
+/// With `--replay-user-messages`, Claude echoes each line it reads on stdin as
+/// a `type:"user"` record with `isReplay: true` and the same content, and this
+/// shim is the only writer of that stdin. Each such line is already in the
+/// trace, stored by the control plane when it was sent, so the copy would be
+/// a second row. No record of what was written is kept: a repeated or late
+/// copy is recognised the same way as the first.
+///
+/// Two records carry `isReplay: true` without being such a copy, and both stay
+/// in the trace. A sub-agent's record names its parent call or its agent and
+/// belongs to the child. A local command's output (text starting
+/// `<local-command-stdout>`, such as the `Compacted` line after `/compact`)
+/// carries the flag even when nothing wrote it.
+fn is_replayed_input(record: &serde_json::Value) -> bool {
+    if record["type"] != "user" || record["isReplay"] != true {
+        return false;
+    }
+    if !record["parent_tool_use_id"].is_null() || !record["agent_id"].is_null() {
+        return false;
+    }
+    let content = &record["message"]["content"];
+    let text = match content.as_str() {
+        Some(text) => text.to_string(),
+        None => content
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+    };
+    !text.trim_start().starts_with("<local-command-stdout>")
+}
+
 fn spawn_harness(args: &StartArgs, approval_channel: bool) -> std::io::Result<Child> {
     let mut cmd = std::process::Command::new(&args.harness_bin);
     cmd.current_dir(&args.dir)
@@ -508,7 +560,6 @@ impl Sink {
         }
     }
 
-    /// Writes one already-encoded line to the harness's stdin.
     fn write_line(&self, line: &str) -> anyhow::Result<()> {
         self.write_completed(line, None)
     }
@@ -575,11 +626,6 @@ impl Sink {
         self.outbound.lock().expect("outbound").drain(..).collect()
     }
 
-    /// Handles `CpToShim::Compact`.
-    ///
-    /// Answers `busy` without writing to the harness if a turn is running,
-    /// which the turn flag records. Otherwise writes `/compact` as an ordinary
-    /// user message and marks a turn as started.
     fn deliver_compact(&self, nonce: &str) -> anyhow::Result<()> {
         if self.turn.is_running() {
             self.outbound
@@ -604,8 +650,6 @@ impl Sink {
         }
     }
 
-    /// Handles `CpToShim::SetHarnessModel`.
-    ///
     /// The name is not checked here, deliberately. The control plane refuses
     /// any name not on the list this shim reported, so every name arriving
     /// here is one this shim offered. A second check would be a second list to
@@ -797,6 +841,12 @@ pub struct Source {
     /// When it is, the server's `launch_resident` tool is allowed without a
     /// card.
     mcp: bool,
+    /// The models this resident offers: the fallback aliases until Claude
+    /// answers the catalogue request written at spawn, then its catalogue.
+    offered: Vec<CatalogEntry>,
+    /// The model last reported, kept so a state published for the catalogue
+    /// does not drop a name the poll or `init` already gave.
+    last_model: Option<String>,
 }
 
 impl HarnessSource for Source {
@@ -865,9 +915,11 @@ impl Source {
     /// as trace. A control request becomes `ApprovalRequested` instead, because
     /// the control plane writes its trace record, and forwarding it as trace
     /// too would put it in the transcript twice. A sub-agent's record goes to
-    /// its native channel. Everything else is traced verbatim, and a line that
-    /// is not valid JSON is forwarded wrapped with its raw text rather than
-    /// dropped. The init record also yields `SessionStarted`, because the
+    /// its native channel. The one record not forwarded at all is a replayed
+    /// copy of this shim's own input (`is_replayed_input`), after it has been
+    /// offered to the coordinator matcher: the line is already in the trace.
+    /// Everything else is traced verbatim, and a line that is not valid JSON is
+    /// forwarded wrapped with its raw text rather than dropped. The init record also yields `SessionStarted`, because the
     /// registry needs the session id to resume the session later.
     fn classify(&mut self, line: &str) {
         let mut record = serde_json::from_str::<serde_json::Value>(line).unwrap_or_else(|err| {
@@ -878,6 +930,18 @@ impl Source {
             if let Some(sid) = record["session_id"].as_str() {
                 self.children.session = sid.into();
             }
+        }
+        // The answer to the catalogue request written at spawn. Never traced
+        // and never a turn, whatever it says: an older Claude answers an
+        // error, and an unusable catalogue leaves the fallback offered.
+        if record["type"] == "control_response"
+            && record["response"]["request_id"] == tunel_cp::launch_models::claude::REQUEST_ID
+        {
+            if let Some(catalog) = parse_catalog(&record) {
+                self.offered = catalog.entries;
+                self.queue.push_back(self.model_state());
+            }
+            return;
         }
         // A sub-agent's records, and the harness's task records about them,
         // never reach the owner's conversation.
@@ -932,6 +996,12 @@ impl Source {
             self.queue.push_back(outcome);
             return;
         }
+        if is_replayed_input(&record) {
+            // A copy of a line this shim wrote, already traced when it was
+            // sent. Offered to the coordinator matcher above first, so a
+            // coordinator message is still settled by its echo.
+            return;
+        }
         if record["type"] == "system" && record["subtype"] == "init" {
             if let Some(sid) = record["session_id"].as_str() {
                 self.queue.push_back(ShimToCp::SessionStarted {
@@ -952,11 +1022,8 @@ impl Source {
             // `None` when the field is absent means the harness has not named
             // its model, which differs from any name. The list is reported in
             // both cases.
-            self.queue.push_back(ShimToCp::HarnessModelState {
-                model_id: self.model_id.clone(),
-                harness_model: record["model"].as_str().map(str::to_string),
-                available: HARNESS_MODELS.iter().map(|m| m.to_string()).collect(),
-            });
+            self.last_model = record["model"].as_str().map(str::to_string);
+            self.queue.push_back(self.model_state());
             // A turn boundary, so the shim polls here. The harness was measured
             // answering a poll mid-turn (2.1.251: 250 ms after a user message,
             // before that turn's `result`), but polling only at boundaries is
@@ -990,11 +1057,8 @@ impl Source {
                 // report `None`, because there the harness restates its state
                 // and the field is missing.
                 if let Some(harness_model) = harness_model {
-                    self.queue.push_back(ShimToCp::HarnessModelState {
-                        model_id: self.model_id.clone(),
-                        harness_model: Some(harness_model),
-                        available: HARNESS_MODELS.iter().map(|m| m.to_string()).collect(),
-                    });
+                    self.last_model = Some(harness_model);
+                    self.queue.push_back(self.model_state());
                 }
                 self.queue.push_back(usage);
             }
@@ -1009,6 +1073,25 @@ impl Source {
                 }
                 self.queue.push_back(note);
             }
+        }
+    }
+
+    /// The model last reported and the models offered, as one state. The
+    /// ids are the catalogue's values, which a switch sends as `/model`.
+    fn model_state(&self) -> ShimToCp {
+        ShimToCp::HarnessModelState {
+            model_id: self.model_id.clone(),
+            harness_model: self.last_model.clone(),
+            available: self.offered.iter().map(|e| e.value.clone()).collect(),
+            entries: self
+                .offered
+                .iter()
+                .map(|e| proto::payload::HarnessModelEntry {
+                    id: e.value.clone(),
+                    label: e.label.clone(),
+                    resolved: e.resolved.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -1135,8 +1218,17 @@ fn session_over_with_echo_gate(
         poller: ContextPoller::new(),
         children: children::Children::default(),
         mcp: false,
+        offered: fallback_offer(),
+        last_model: None,
     };
     source.poll_context();
+    // Asked after the first poll, so the poll that names the model is not
+    // held behind it. Claude answers before any turn and without an
+    // `initialize` first, as on the launch wheel's start. The answer is read
+    // in `Source::classify`.
+    if let Err(err) = sink.write_line(&tunel_cp::launch_models::claude::request().to_string()) {
+        tracing::warn!("could not ask the harness for its model catalogue: {err}");
+    }
     (sink, source)
 }
 
@@ -1173,25 +1265,11 @@ pub fn start(args: &StartArgs) -> Result<Started, StartFailure> {
     let child = match spawn_harness(args, approval_channel) {
         Ok(child) => child,
         Err(err) => {
-            return Err(StartFailure {
-                records: vec![
-                    ShimToCp::Trace {
-                        model_id: args.model_id.clone(),
-                        record: serde_json::json!({
-                            "type": "tunel",
-                            "subtype": "harness_failed",
-                            "harness_bin": args.harness_bin,
-                            "error": err.to_string(),
-                        }),
-                    },
-                    ShimToCp::Exited {
-                        model_id: args.model_id.clone(),
-                        code: HARNESS_NOT_RUNNABLE,
-                    },
-                ],
-                error: anyhow::Error::from(err)
-                    .context(format!("could not run the harness {:?}", args.harness_bin)),
-            });
+            return Err(super::codex::could_not_start(
+                &args.model_id,
+                &args.harness_bin,
+                err,
+            ))
         }
     };
 

@@ -5,10 +5,56 @@
 use std::fs;
 use std::path::Path;
 
+use proto::diagnostics as diag;
 use proto::push::PushKind;
 use proto::wire::ServerMsg;
 
+#[path = "common/diagnostics_exemplars.rs"]
+mod exemplars;
+
 const REGENERATE: &str = "TUNEL_UPDATE_CONSTANTS=1 cargo test -p proto --test constants";
+
+fn words<T: Copy>(all: &[T], wire: fn(T) -> &'static str) -> Vec<&'static str> {
+    all.iter().map(|&w| wire(w)).collect()
+}
+
+fn diagnostics() -> serde_json::Value {
+    let mut exemplars: serde_json::Map<String, serde_json::Value> = exemplars::events()
+        .into_iter()
+        .map(|(kind, event)| (kind.to_string(), event))
+        .collect();
+    exemplars.insert("piece".into(), exemplars::piece());
+    serde_json::json!({
+        "schema": diag::DIAG_SCHEMA,
+        "piece_frame_bytes": diag::DIAG_PIECE_FRAME_BYTES,
+        "max_string_bytes": diag::DIAG_MAX_STRING_BYTES,
+        "max_t_ms": diag::DIAG_MAX_T_MS,
+        "max_px": diag::DIAG_MAX_PX,
+        "gap_ms": diag::DIAG_GAP_MS,
+        "older_server_refusal": diag::DIAG_OLDER_SERVER_REFUSAL,
+        "words": {
+            "display": words(diag::Display::ALL, diag::Display::as_wire),
+            "browser": words(diag::Browser::ALL, diag::Browser::as_wire),
+            "pane": words(diag::Pane::ALL, diag::Pane::as_wire),
+            "direction": words(diag::Direction::ALL, diag::Direction::as_wire),
+            "activity": words(diag::Activity::ALL, diag::Activity::as_wire),
+            "history_phase": words(diag::HistoryPhase::ALL, diag::HistoryPhase::as_wire),
+            "touch_phase": words(diag::TouchPhase::ALL, diag::TouchPhase::as_wire),
+            "focus_change": words(diag::FocusChange::ALL, diag::FocusChange::as_wire),
+            "focus_cause": words(diag::FocusCause::ALL, diag::FocusCause::as_wire),
+            "viewport_trigger": words(diag::ViewportTrigger::ALL, diag::ViewportTrigger::as_wire),
+            "lifecycle_change": words(diag::LifecycleChange::ALL, diag::LifecycleChange::as_wire),
+            "link_change": words(diag::LinkChange::ALL, diag::LinkChange::as_wire),
+            "card_kind": words(diag::CardKind::ALL, diag::CardKind::as_wire),
+            "card_change": words(diag::CardChange::ALL, diag::CardChange::as_wire),
+            "render_reason": words(diag::RenderReason::ALL, diag::RenderReason::as_wire),
+            "error_category": words(diag::ErrorCategory::ALL, diag::ErrorCategory::as_wire),
+            "bundle": words(diag::Bundle::ALL, diag::Bundle::as_wire),
+            "pdf_stage": words(diag::PdfStage::ALL, diag::PdfStage::as_wire),
+        },
+        "exemplars": exemplars,
+    })
+}
 
 fn rendered() -> String {
     let push_kinds: Vec<&str> = PushKind::ALL.into_iter().map(PushKind::as_wire).collect();
@@ -29,6 +75,7 @@ fn rendered() -> String {
             "hi": *proto::app::APP_PORTS.end(),
         },
         "tail_complete": tail_complete,
+        "diagnostics": diagnostics(),
     });
     serde_json::to_string_pretty(&constants).expect("the constants render") + "\n"
 }

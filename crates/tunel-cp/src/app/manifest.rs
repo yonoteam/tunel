@@ -1,7 +1,7 @@
 //! Reading `tunel-app.toml` into an [`AppSpec`].
 //!
 //! The device names an app by a path relative to a resident's working
-//! directory. That path is interpreted by [`crate::read::resolve`], the one
+//! directory. That path is interpreted by `read::resolve`, the one
 //! function that reads device-supplied paths, and nowhere else here.
 //!
 //! A `writes` entry is checked for containment only when the manifest is read.

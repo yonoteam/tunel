@@ -420,7 +420,6 @@ pub(crate) fn accept(cp: &Arc<Cp>) {
 /// above `MAX_CHUNKED_BYTES`, as for the owner's own records.
 const MAX_NATIVE_METADATA_BYTES: usize = 2 * proto::frame::MAX_FRAME_BYTES;
 
-/// The limit a native event exceeded, its size, and the kind of event.
 struct NativeExcess {
     bound: &'static str,
     limit: usize,
@@ -430,9 +429,6 @@ struct NativeExcess {
     event: String,
 }
 
-/// Returns `None` when the event's metadata fits its limit. A record is
-/// measured with its body replaced by `null`, and any other event is measured
-/// whole. A size that cannot be measured counts as exceeding the limit.
 fn native_event_excess(envelope: &crate::native::NativeEventEnvelope) -> Option<NativeExcess> {
     use crate::native::{NativeEventEnvelope, NativeEventKind};
     let (event, size) = match &envelope.event {
@@ -579,8 +575,6 @@ fn serve_shim(cp: &Arc<Cp>, stream: UnixStream) {
                         }),
                     );
                 }
-                // A peer not yet bound that opens with an oversized event is
-                // disconnected.
                 if bound.is_none() {
                     break;
                 }
@@ -987,8 +981,7 @@ impl Cp {
     }
 
     /// Records a refused, unverified connection claim only when the record is
-    /// still `Starting` and its unit is confirmed gone. `Unknown` liveness
-    /// changes nothing.
+    /// still `Starting` and its unit is confirmed gone.
     ///
     /// The two checks here are the only evidence on which `ConnectionRefused`
     /// may be applied. The launcher probe is why they cannot run inside the
@@ -1113,8 +1106,6 @@ mod tests {
         }
     }
 
-    /// A refusal can be found in the journal by the refused event's kind and
-    /// size, whether or not the peer was bound yet.
     #[test]
     fn a_native_refusal_logs_its_event_type_and_size_bound_or_not() {
         use crate::native::{NativeEventEnvelope, NativeEventKind};

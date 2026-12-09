@@ -72,7 +72,7 @@ pub const PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewHeader {
     pub token: String,
-    /// The preview kind is always `pdf`. A string rather than an enum so that a header naming
+    /// A string rather than an enum so that a header naming
     /// another kind still parses and is refused with a log line naming the
     /// kind, instead of failing as unreadable.
     pub kind: String,

@@ -10,6 +10,8 @@
 // pdf.js cannot start its worker in an opaque origin, so it falls back to the
 // main thread. That is expected and was measured to work.
 
+import { trackPinch } from '../views/pinch.js';
+
 export type ViewerMessage =
   | { t: 'ready' }
   | { t: 'rendered'; numPages: number }
@@ -69,7 +71,7 @@ interface PageSlot {
   el: HTMLElement;         // the placeholder, sized before anything is drawn
   canvas: HTMLCanvasElement | null;
   drawnAt: number;         // the zoom the canvas was drawn at, 0 when none
-  task: RenderTask | null; // the drawing in flight, if any
+  task: RenderTask | null;
   taskAt: number;          // the zoom that drawing was started at
   pending: Promise<void> | null;
 }
@@ -226,47 +228,25 @@ export function startViewer(deps: {
   // A two-finger pinch scales the pages with a CSS transform while the
   // fingers move, then redraws the visible pages at the new zoom. One finger
   // scrolls natively (`touch-action: pan-x pan-y` on the container).
-  const pointers = new Map<number, { x: number; y: number }>();
-  let pinch: { d0: number; mid: { x: number; y: number } } | null = null;
+  let mid = { x: 0, y: 0 };
   let pinchRatio = 1;
-  const distance = () => {
-    const [a, b] = [...pointers.values()];
-    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
-  };
-  const midpoint = () => {
-    const [a, b] = [...pointers.values()];
-    return a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : { x: 0, y: 0 };
-  };
-  container.addEventListener('pointerdown', (e: PointerEvent) => {
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 2) {
-      const d0 = distance();
-      if (d0 > 0) {
-        pinch = { d0, mid: midpoint() };
-        pinchRatio = 1;
-        const r = container.getBoundingClientRect();
-        container.style.transformOrigin = `${pinch.mid.x - r.left}px ${pinch.mid.y - r.top}px`;
-      }
-    }
+  trackPinch(container, {
+    begin(at) {
+      mid = at;
+      pinchRatio = 1;
+      const r = container.getBoundingClientRect();
+      container.style.transformOrigin = `${at.x - r.left}px ${at.y - r.top}px`;
+    },
+    move(ratio) {
+      pinchRatio = clampZoom(zoom * ratio) / zoom;
+      container.style.transform = `scale(${pinchRatio})`;
+    },
+    end() {
+      container.style.transform = '';
+      container.style.transformOrigin = '';
+      setZoom(zoom * pinchRatio, mid);
+    },
   });
-  container.addEventListener('pointermove', (e: PointerEvent) => {
-    if (!pointers.has(e.pointerId)) return;
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (!pinch) return;
-    pinchRatio = clampZoom((zoom * distance()) / pinch.d0) / zoom;
-    container.style.transform = `scale(${pinchRatio})`;
-  });
-  const lift = (e: PointerEvent) => {
-    pointers.delete(e.pointerId);
-    if (!pinch || pointers.size >= 2) return;
-    const { mid } = pinch;
-    pinch = null;
-    container.style.transform = '';
-    container.style.transformOrigin = '';
-    setZoom(zoom * pinchRatio, mid);
-  };
-  container.addEventListener('pointerup', lift);
-  container.addEventListener('pointercancel', lift);
 
   win.addEventListener('scroll', scheduleUpdate, { passive: true });
   // A rotation changes the fitted width, so every drawing is stale.

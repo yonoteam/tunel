@@ -122,7 +122,6 @@ fn daemon(
     (cp, launcher, root)
 }
 
-/// Wait for effective authority before testing requests that require it.
 #[track_caller]
 fn effective_authority(cp: &Cp, model_id: &str) {
     wait("the shim to register effective authority", || {

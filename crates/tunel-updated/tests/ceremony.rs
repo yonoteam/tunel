@@ -82,7 +82,7 @@ fn far_future() -> u64 {
 #[test]
 fn a_deploy_signed_by_a_candidate_key_is_refused_until_trust_promotes_it_then_accepted() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     let deploy_pub_hex = hex::encode(key.verifying_key().as_bytes());
 
     let fingerprint = ceremony::record_candidate(&store, &deploy_pub_hex)
@@ -127,10 +127,8 @@ fn promoting_a_fingerprint_with_no_filed_candidate_is_refused() {
     );
 }
 
-/// Property: recording the same key twice through
-/// `ceremony::record_candidate` returns the same fingerprint, without an error
-/// or a second fingerprint. This is `Store::trust_candidate`'s resubmission
-/// rule, reached through the delegation.
+/// This is `Store::trust_candidate`'s resubmission rule, reached through the
+/// delegation.
 ///
 /// Mutation: make `ceremony::record_candidate` derive its fingerprint from an
 /// incrementing counter instead of calling `store.trust_candidate`. Run: the two
@@ -139,7 +137,7 @@ fn promoting_a_fingerprint_with_no_filed_candidate_is_refused() {
 #[test]
 fn recording_the_identical_candidate_key_twice_is_idempotent() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     let deploy_pub_hex = hex::encode(key.verifying_key().as_bytes());
 
     let first = ceremony::record_candidate(&store, &deploy_pub_hex).unwrap();

@@ -466,7 +466,7 @@ describe('bulk-removal across all workspaces', () => {
     for (const state of ['discovered', 'running', 'cancelling']) {
       expect(blocked(state, true)).toMatch(/active/i);
     }
-    expect(blocked('handed-off')).toMatch(/keyboard/i);
+    expect(blocked('handed-off')).toMatch(/handed off/i);
     for (const state of ['unreachable', 'unknown', 'something-new']) {
       expect(blocked(state)).toMatch(/unknown/i);
     }

@@ -18,7 +18,7 @@ pub(super) struct Grants {
     workers: Mutex<HashSet<String>>,
 }
 
-/// A guard over the locked grant store. It exposes only the operations the
+/// It exposes only the operations the
 /// daemon performs on write grants.
 pub(super) struct GrantsLocked<'a>(MutexGuard<'a, GrantStore>);
 
@@ -34,8 +34,6 @@ impl Grants {
         lock_as(&self.store, GrantsLocked)
     }
 
-    /// Records one worker's claim on `operation_id`. Returns `false`, and
-    /// records nothing, when a worker already holds that claim.
     pub(super) fn claim_worker(&self, operation_id: &str) -> bool {
         self.workers
             .lock()

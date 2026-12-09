@@ -59,7 +59,7 @@ export function encodeHello(op: ClientHello['op']): string {
 export type ClientMsg =
   | { op: 'subscribe'; channel: string; after_seq: number; tail: number }
   | { op: 'send_frame'; frame: Frame }
-  | { op: 'range_request'; channel: string; from_seq: number; to_seq: number; from_part: number }
+  | { op: 'range_request'; channel: string; from_seq: number; to_seq: number; from_part: number; rid?: number }
   | { op: 'set_push_subscription'; subscription: string };
 
 export type ServerMsg =
@@ -68,7 +68,7 @@ export type ServerMsg =
   | { op: 'pair_refused'; reason: string }
   | { op: 'frame'; frame: Frame }
   | { op: 'replay_gap'; channel: string; missing_from: number; missing_to: number }
-  | { op: 'history'; channel: string; frames: Frame[] }
+  | { op: 'history'; channel: string; frames: Frame[]; rid?: number }
   // The store-served tail for `channel`, including its gap marker and following
   // records, has been relayed completely. Sent even for an empty tail.
   | { op: 'tail_complete'; channel: string }

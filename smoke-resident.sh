@@ -462,7 +462,7 @@ if [ "$NS_OK" -eq 1 ]; then
             fail "forking resident took ${elapsed}ms, at or over the 1s bar"
         fi
 
-        # Check every PID recorded in the cgroup before stop. A match on the
+        # A match on the
         # fixture's path would miss its `sleep 300` descendants, whose argv
         # contains no such path. The cgroup-wide freeze-kill-thaw sequence must
         # kill those descendants as well as the top-level script.
@@ -499,7 +499,7 @@ if [ "$NS_OK" -eq 1 ]; then
         sleep 1
         run_cp stop "$eid" || true
 
-        # Require the resident's report of a denied write. Checking only that
+        # Checking only that
         # the marker is absent once passed when the resident never ran and
         # produced no session id. File absence alone cannot prove confinement.
         trace="$SCRATCH/traces/trace%2F$eid.jsonl"
@@ -549,7 +549,6 @@ if [ "$NS_OK" -eq 1 ]; then
         else
             fail "the resident is stopped after an interrupt, which should have brought it back"
         fi
-        # Interrupt resumes the same session and must not notify its end.
         # The daemon processes disconnection in a different process from the
         # CLI's kill. It can read only the shared registry record, so interrupt
         # must record its intent before killing the resident.
@@ -682,7 +681,7 @@ if [ "$NS_OK" -eq 1 ]; then
         elif ! [ -r "/proc/$mainpid/cmdline" ]; then
             fail "/proc/$mainpid/cmdline is unreadable, so nothing about its command line was measured"
         else
-            # Replace NUL separators for grep. Require the model id so an
+            # Require the model id so an
             # empty file or the wrong process cannot pass the secret check.
             cmdline="$(tr '\0' ' ' < "/proc/$mainpid/cmdline")"
             if printf '%s' "$cmdline" | grep -qF "$pid_case"; then
@@ -696,7 +695,6 @@ if [ "$NS_OK" -eq 1 ]; then
             fi
         fi
 
-        # The property must name the credential without exposing its contents.
         loadcred="$(systemctl --user show -p LoadCredential --value "resident-$pid_case.service" 2>/dev/null || true)"
         if [ -z "$loadcred" ]; then
             fail "the unit loaded no credential, so the resident was given its prompt some other way"
@@ -707,7 +705,6 @@ if [ "$NS_OK" -eq 1 ]; then
         fi
 
         # The launcher stages the prompt for systemd to read during launch.
-        # The staging file must be absent once `start` returns.
         if compgen -G "$SCRATCH/traces/.prompt-resident-$pid_case.service" >/dev/null; then
             fail "the staged prompt file outlived the launch"
         else
@@ -783,7 +780,7 @@ if [ "$NS_OK" -eq 1 ]; then
         else
             fail "the resident outlived its memory ceiling (LoadState=$state); nothing below is about a ceiling kill"
         fi
-        # Require systemd's result for the unit. The broader `killed by the
+        # The broader `killed by the
         # OOM killer` message can also appear when the unit remains active.
         jrnl="$(journalctl --user -u "$gunit" --no-pager -o cat -n 50 2>/dev/null || true)"
         check "systemd recorded the unit's own oom-kill verdict" "$jrnl" "Failed with result 'oom-kill'."

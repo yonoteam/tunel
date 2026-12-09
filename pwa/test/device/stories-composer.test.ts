@@ -1,7 +1,6 @@
 // The chat composer showed only two lines. It must start at one line when empty,
 // grow as text is typed to four lines including wrapped lines, then scroll internally.
-// The composer must start at one line, grow to four visible lines including
-// wrapped lines, then scroll internally. Measure visible lines as client height
+// Measure visible lines as client height
 // minus vertical padding, divided by line height. jsdom cannot measure wrapping.
 // A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
 // `confirmed on device`.

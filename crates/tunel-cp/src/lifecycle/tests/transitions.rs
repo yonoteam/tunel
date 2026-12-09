@@ -204,8 +204,7 @@ fn the_approved_captions_ride_the_transitions_that_write_them() {
     );
 }
 
-/// The sentence is asserted on the transition that writes it as well as on
-/// the constant. It is all the operator is told about a resident stopped at
+/// It is all the operator is told about a resident stopped at
 /// its ceiling, and it reaches the activity map and the trace unchanged.
 #[test]
 fn a_ceiling_kill_says_so_in_the_operators_own_words() {
@@ -392,8 +391,6 @@ fn next_on_startup_deadline_passed_is_exact_for_every_state_and_liveness() {
     }
 }
 
-/// Asserts every `Swept` cell, including the three `Swept { Alive }` cells
-/// that move a record back to `Running`.
 #[test]
 fn next_on_swept_is_exact_for_every_state_and_liveness() {
     let unknown = || Liveness::Unknown("unreadable".into());

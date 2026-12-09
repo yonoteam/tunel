@@ -13,10 +13,11 @@ import {
   type TraceItem,
 } from '../src/trace.js';
 import { rootInnerString, ROOT_INNER_ACTION } from '../src/deploy-identity.js';
-import { APP_REFUSAL_SENTENCE, commandWord, refusalReason } from '../src/model/refusals.js';
+import { APP_REFUSAL_SENTENCE, commandWord, refusalSentence, REFUSAL_SENTENCE } from '../src/model/refusals.js';
 import { FOUND_REFUSAL } from '../src/model/found-words.js';
 import { FOUND_TRANSCRIPT_REFUSALS } from '../src/model/types.js';
 import { LAUNCH_REFUSAL_SENTENCE } from '../src/model/launch-outcome.js';
+import { DEPLOY_REFUSED_SENTENCE, DEPLOY_ROLLBACK_CAUSE } from '../src/views/deploy.js';
 import { KNOWN_INDEPENDENT_STATES, KNOWN_NATIVE_STATES, isKnownLifecycleWord } from '../src/model/lifecycle-facts.js';
 
 /** Rust generates protocol vectors under `crates/proto/tests/vectors/` and
@@ -172,6 +173,7 @@ const VALIDATED_KINDS = [
   'models',
   'notify_state',
   'preview_ready',
+  'preview_refused',
   'refused',
   'rename_refused',
   'request_refused',
@@ -338,6 +340,7 @@ const SHAPE_READERS: Record<string, ShapeReader> = {
   },
   marker: readsAs('lifecycle'),
   imported_record: readsAs('imported'),
+  imported_item: readsAs('imported'),
   imported_boundary: readsAs('importedBoundary'),
   approval_card: readsAs('approval', (card) => ({ ...REQUEST_AROUND_A_CARD, card })),
   deploy_inner: deployInnerReader,
@@ -345,7 +348,7 @@ const SHAPE_READERS: Record<string, ShapeReader> = {
 };
 
 /** A shape named `toString` must have no reader, rather than select an
- *  inherited function. Match the own-property rule used for wire vocabulary. */
+ *  inherited function. */
 function readerFor(shape: string): ShapeReader | undefined {
   return Object.prototype.hasOwnProperty.call(SHAPE_READERS, shape)
     ? SHAPE_READERS[shape]
@@ -539,8 +542,9 @@ describe('conformance vectors', () => {
     const minted = { command: new Set<string>(), because: new Set<string>() };
     const tables = {
       command: { published: REFUSED_COMMANDS as readonly string[], sentence: commandWord },
-      because: { published: REFUSAL_REASONS as readonly string[], sentence: refusalReason },
+      because: { published: REFUSAL_REASONS as readonly string[], sentence: refusalSentence },
     };
+    expect(Object.keys(REFUSAL_SENTENCE).sort()).toEqual([...REFUSAL_REASONS].sort());
     for (const { file, suite } of mine) {
       // Mutations can contain wrong-namespace or empty words. Check only emitted
       // exemplar vocabulary.
@@ -655,6 +659,37 @@ describe('conformance vectors', () => {
       .toBeGreaterThan(0);
     expect([...minted].sort(), 'the launch refusal sentences and the minted words have moved apart')
       .toEqual(Object.keys(LAUNCH_REFUSAL_SENTENCE).sort());
+  });
+
+  it('has a sentence for every update reason word the exemplars carry, and no sentence no exemplar mints', () => {
+    // A `refused` result names its cause in a word of
+    // `proto::update::deploy_reason::REFUSED`, a rollback in a word of
+    // `ROLLBACK`. Compare each table with the words minted, both ways.
+    const refused = new Set<string>();
+    const rollback = new Set<string>();
+    const unknown: string[] = [];
+    for (const { file, suite } of mine) {
+      const shapes = Object.entries(suite.shapes)
+        .filter(([, info]) => info.kinds.includes('deploy_result'))
+        .map(([shape]) => shape);
+      for (const c of suite.cases.filter((x) => !x.mutation && shapes.includes(x.shape))) {
+        const rec = c.input.json as Record<string, unknown>;
+        if (typeof rec.reason !== 'string') continue;
+        const isRefusal = rec.outcome === 'refused';
+        const table = isRefusal ? DEPLOY_REFUSED_SENTENCE : DEPLOY_ROLLBACK_CAUSE;
+        (isRefusal ? refused : rollback).add(rec.reason);
+        if (!Object.prototype.hasOwnProperty.call(table, rec.reason)) {
+          unknown.push(`${file}: ${c.id} carries \`${rec.reason}\`, which \`views/deploy.ts\` has no sentence for`);
+        }
+      }
+    }
+    expect(unknown).toEqual([]);
+    expect(refused.size, 'no refused deploy_result exemplar carried a reason, so this checked nothing').toBeGreaterThan(0);
+    expect(rollback.size, 'no rollback deploy_result exemplar carried a reason, so this checked nothing').toBeGreaterThan(0);
+    expect([...refused].sort(), 'the refusal sentences and the minted words have moved apart')
+      .toEqual(Object.keys(DEPLOY_REFUSED_SENTENCE).sort());
+    expect([...rollback].sort(), 'the rollback causes and the minted words have moved apart')
+      .toEqual(Object.keys(DEPLOY_ROLLBACK_CAUSE).sort());
   });
 
   it('skips a suite that does not declare this side, rather than asserting a vacuous pass', () => {
@@ -814,3 +849,210 @@ for (const { file, suite } of mine) {
     });
   });
 }
+
+
+/** Field-level agreement, beyond accept and reject. Two parsers can both
+ *  accept a body while one silently drops a field the other uses, and the
+ *  verdicts above cannot see that. These two checks bound it from this side.
+ *
+ *  Each key is `<suite> <shape>`, each path a JSON pointer with array
+ *  indexes written `*`. Both checks fail on an entry that no longer
+ *  applies, so a stale reason cannot outlive the code it describes. */
+type FieldReasons = Record<string, Record<string, string>>;
+
+/** Trace bodies pass through `toTraceItems`, which probes every record for
+ *  the store's envelope fields before dispatching on its type. They belong to
+ *  that dispatch, not to the shape. */
+const TRACE_ENVELOPE_PROBES = {
+  '/raw': 'probed by `toTraceItems` for a native-history wrapper before dispatch',
+  '/event_id': 'probed by `toTraceItems` for a native-history wrapper before dispatch',
+  '/omitted_bytes': 'probed by `toTraceItems` for an over-size placeholder before dispatch',
+};
+
+/** Values an accepted exemplar sends that are not in the parsed result. */
+const NOT_KEPT: FieldReasons = {
+  'proto.server-payload activity': {
+    '/models/*/capabilities/can_spawn': 'validated by `parseCapabilities` and left out of the projection, so it cannot authorize a control',
+  },
+  'proto.server-payload finished_children_answer': {
+    '/rows/*/capabilities/can_spawn': 'validated by `parseCapabilities` and left out of the projection, so it cannot authorize a control',
+    '/entries/*/row/capabilities/can_spawn': 'validated by `parseCapabilities` and left out of the projection, so it cannot authorize a control',
+  },
+  'proto.server-payload chat_ack': {
+    '/delivered': 'read from the raw body by `ack` in `model/chat.ts`, after correlation',
+    '/reason': 'read from the raw body by `ack` in `model/chat.ts`, for display only',
+  },
+  'proto.server-payload launch_ack': {
+    '/reason': 'read from the raw body by `noteLaunchAck` in `conn-lifecycle.ts`, for display only',
+  },
+  'proto.server-payload listing': {
+    '/nonce': 'correlated by `ConnFiles.noteListing` before parsing, so the parser does not return it',
+  },
+  'tunel-cp.imported imported_boundary': {
+    '/subtype': 'kept as the item\'s `boundary`',
+    '/type': 'the record type `toTraceItems` dispatches on',
+    '/source': '`terminal` is its one value and nothing draws it',
+    '/cause': 'translated into this app\'s own sentence through `UNREADABLE_CAUSE_LINE`',
+    '/reason': 'the server\'s English; the line drawn is this app\'s own sentence for the cause',
+    '/unreadable_lines': 'drawn as a count inside the boundary\'s sentence',
+  },
+  'tunel-cp.imported imported_record': {
+    '/type': 'the record type `toTraceItems` dispatches on',
+    '/message/content/*/type': 'selects how a content block is drawn, then dropped',
+    '/source': '`terminal` is its one value and nothing draws it',
+    '/tunel_origin': 'decides whether user text is drawn as the operator\'s words, then dropped',
+  },
+  'tunel-cp.imported imported_item': {
+    '/type': 'the record type `toTraceItems` dispatches on',
+    '/item/content/*/type': 'selects how a content block is drawn, then dropped',
+    '/source': '`terminal` is its one value and nothing draws it',
+    '/tunel_origin': 'decides whether user text is drawn as the operator\'s words, then dropped',
+    '/item/id': 'the Codex item\'s own id; a text row carries no id',
+    '/item/type': 'selects the Codex mapper branch, then dropped',
+  },
+  'tunel-cp.trace-marker marker': {
+    '/subtype': 'kept as the item\'s `mark`',
+    '/state_since': 'kept as the item\'s `at`',
+    '/type': 'the record type `toTraceItems` dispatches on',
+    '/because': 'translated through the refusal sentence tables (checked above, word by word)',
+    '/command': 'translated through the refusal sentence tables (checked above, word by word)',
+    '/reason': 'replaced by this app\'s own wording for the account of a stop',
+  },
+};
+
+/** Fields this app's validator reads that no accepted exemplar sets. A field
+ *  no exemplar sets gets no generated mutation, so neither side is checked
+ *  on it; the fix is an exemplar in the generator, not an entry here. */
+const NOT_SET: FieldReasons = {
+  'proto.server-payload chat_ack': {
+    '/result': 'the ack parser is shared with launch and resume acks; a chat ack carries no result',
+  },
+  'tunel-cp.imported imported_boundary': { ...TRACE_ENVELOPE_PROBES },
+  'tunel-cp.imported imported_record': {
+    ...TRACE_ENVELOPE_PROBES,
+    '/subtype': 'probed to tell a boundary from a record; a record has none',
+    '/item': 'probed to tell a Codex item from a transcript record; `imported_item` sets it',
+  },
+  'tunel-cp.imported imported_item': {
+    ...TRACE_ENVELOPE_PROBES,
+    '/subtype': 'probed to tell a boundary from an item; an item has none',
+    '/item/author': 'the harness\'s own item content, opaque to the writer; Codex trace tests cover it',
+    '/item/moderation': 'the harness\'s own item content, opaque to the writer; Codex trace tests cover it',
+  },
+  'tunel-cp.trace-marker marker': { ...TRACE_ENVELOPE_PROBES },
+};
+
+const pointerShape = (path: string): string => path.replace(/\/\d+(?=\/|$)/g, '/*');
+
+function acceptedExemplars(): Array<{ suite: Suite; c: Case; key: string }> {
+  return mine.filter((f) => f.suite.subject === 'json').flatMap(({ suite }) => suite.cases
+    .filter((c) => !c.mutation && c.verdict[SIDE]?.outcome === 'accept')
+    .map((c) => ({ suite, c, key: `${suite.suite} ${c.shape}` })));
+}
+
+function undeclaredAndStale(found: Map<string, Set<string>>, declared: FieldReasons): string[] {
+  const out: string[] = [];
+  for (const [key, paths] of found) {
+    for (const path of paths) {
+      if (declared[key]?.[path] === undefined) out.push(`${key} ${path}: not declared`);
+    }
+  }
+  for (const [key, paths] of Object.entries(declared)) {
+    for (const path of Object.keys(paths)) {
+      if (!found.get(key)?.has(path)) out.push(`${key} ${path}: declared but no longer the case`);
+    }
+  }
+  return out.sort();
+}
+
+describe('conformance vectors, field by field', () => {
+  it('keeps every value an accepted exemplar sends, or says why not', () => {
+    const leaves = (v: unknown, path: string, out: Array<[string, unknown]>): void => {
+      if (v === null || v === undefined) return;
+      if (Array.isArray(v)) { v.forEach((x, i) => leaves(x, `${path}/${i}`, out)); return; }
+      if (typeof v === 'object') {
+        for (const [k, x] of Object.entries(v as object)) leaves(x, `${path}/${k}`, out);
+        return;
+      }
+      out.push([path, v]);
+    };
+    // A sent value counts as kept when the parsed result holds the same value
+    // under the same member name, or its camelCase spelling. Matching by name
+    // and value rather than by path keeps the check independent of how this
+    // app nests its result, while two fields holding the same value no longer
+    // mask each other. A value moved under another name must be declared.
+    const camel = (k: string): string => k.replace(/_([a-z])/g, (_m, ch: string) => ch.toUpperCase());
+    const kept = (v: unknown, name: string, out: Set<string>, seen = new Set<unknown>()): void => {
+      if (v === null || v === undefined) return;
+      if (typeof v !== 'object') { out.add(`${name}=${JSON.stringify(v)}`); return; }
+      if (seen.has(v)) return;
+      seen.add(v);
+      if (v instanceof Map) { for (const [k, x] of v) kept(x, String(k), out, seen); return; }
+      if (v instanceof Set) { for (const x of v) kept(x, name, out, seen); return; }
+      for (const [k, x] of Object.entries(v as object)) kept(x, Array.isArray(v) ? name : k, out, seen);
+    };
+    const lastName = (path: string): string => {
+      const parts = path.split('/').filter((p) => !/^\d+$/.test(p));
+      return parts[parts.length - 1] ?? '';
+    };
+    const dropped = new Map<string, Set<string>>();
+    const all = acceptedExemplars();
+    expect(all.length, 'no accepted exemplar to compare').toBeGreaterThan(0);
+    for (const { suite, c, key } of all) {
+      const parsed = validatorFor(suite, c.shape)(artefact(suite, c));
+      expect(parsed.ok, `${c.id} is declared accepted`).toBe(true);
+      if (!parsed.ok) continue;
+      const got = new Set<string>();
+      kept(parsed.value, '', got);
+      const sent: Array<[string, unknown]> = [];
+      leaves(c.input.json, '', sent);
+      for (const [path, value] of sent) {
+        const name = lastName(path);
+        const v = JSON.stringify(value);
+        if (!got.has(`${name}=${v}`) && !got.has(`${camel(name)}=${v}`)) {
+          let paths = dropped.get(key);
+          if (!paths) dropped.set(key, (paths = new Set()));
+          paths.add(pointerShape(path));
+        }
+      }
+    }
+    expect(undeclaredAndStale(dropped, NOT_KEPT)).toEqual([]);
+  });
+
+  it('reads no field that every exemplar leaves unset, or says why', () => {
+    // Record each member the validator looks up, present or not, through a
+    // proxy over the exemplar. Functions and array internals are not fields.
+    const watch = (v: unknown, path: string, log: Set<string>): unknown => {
+      if (v === null || typeof v !== 'object') return v;
+      return new Proxy(v as object, {
+        get(target, k, receiver) {
+          const x = Reflect.get(target, k, receiver);
+          if (typeof k !== 'string' || typeof x === 'function') return x;
+          if (Array.isArray(target) && !/^\d+$/.test(k)) return x;
+          log.add(pointerShape(`${path}/${k}`));
+          return watch(x, `${path}/${k}`, log);
+        },
+      });
+    };
+    const present = (v: unknown, path: string, out: Set<string>): void => {
+      if (v === null || typeof v !== 'object') return;
+      for (const [k, x] of Object.entries(v as object)) {
+        out.add(pointerShape(`${path}/${k}`));
+        present(x, `${path}/${k}`, out);
+      }
+    };
+    const read = new Map<string, Set<string>>();
+    const set = new Map<string, Set<string>>();
+    for (const { suite, c, key } of acceptedExemplars()) {
+      if (!read.has(key)) { read.set(key, new Set()); set.set(key, new Set()); }
+      validatorFor(suite, c.shape)(watch(c.input.json, '', read.get(key)!));
+      present(c.input.json, '', set.get(key)!);
+    }
+    const unset = new Map<string, Set<string>>();
+    for (const [key, paths] of read) {
+      const never = [...paths].filter((p) => !set.get(key)!.has(p));
+      if (never.length > 0) unset.set(key, new Set(never));
+    }
+    expect(undeclaredAndStale(unset, NOT_SET)).toEqual([]);
+  });
+});

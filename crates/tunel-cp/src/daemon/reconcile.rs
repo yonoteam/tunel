@@ -422,6 +422,12 @@ impl Cp {
                 .as_deref(),
         );
         while !self.shutdown.stopping() {
+            // Read before the pass, not after it. A write another process
+            // makes while the pass runs, after the final drain has read the
+            // records, would otherwise be counted as already seen, and its
+            // mark would wait a whole interval. The pass's own writes change
+            // the file too, which costs one more drain that finds nothing.
+            let mut seen = self.registry_stamp();
             self.reconcile_records();
             // After the sweep, so a resident the sweep just found stopped shows
             // no found rows in the same pass.
@@ -436,11 +442,9 @@ impl Cp {
             // one-shot CLI left, and every one a previous daemon had not
             // performed when it stopped.
             self.drain_all_owed();
+            #[cfg(feature = "testing")]
+            self.test_hooks.reconcile_after_final_drain();
             self.apps.tick();
-            // Read after the pass, so the pass's own writes, above all the
-            // drain's, are already included, and the check below starts from
-            // the file this thread itself left.
-            let mut seen = self.registry_stamp();
             // A monotonic deadline rather than a count of slices: `park` is a
             // condvar wait, so each spurious wake would otherwise shorten the
             // interval, and the sweep's cadence is the one thing this loop must

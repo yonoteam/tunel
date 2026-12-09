@@ -1,6 +1,6 @@
 /** The module shares reported-model precedence and switch-change detection between
  * the banner title, pending arrow and send-time baseline capture. */
-import type { HarnessModelSwitch } from './types.js';
+import type { HarnessModelSwitch, LifecycleState } from './types.js';
 import type { ModelRow } from '../views/types.js';
 
 /** The function prefers the activity row to the trace capture everywhere. Row updates
@@ -35,4 +35,13 @@ export function pendingHarnessModel(
   if (!taken) return null;
   if (reported !== sw.wasReported) return null;
   return sw.asked;
+}
+
+/** Remove the switch outcome carrying this nonce, so the line on the session
+ * screen and the sheet's own line go together. A newer switch has another
+ * nonce, so an older timer never removes it. */
+export function expireModelSwitch(s: LifecycleState, nonce: string): LifecycleState {
+  const switches = new Map(s.harnessModelSwitches);
+  for (const [id, sw] of s.harnessModelSwitches) if (sw.nonce === nonce) switches.delete(id);
+  return switches.size === s.harnessModelSwitches.size ? s : { ...s, harnessModelSwitches: switches };
 }

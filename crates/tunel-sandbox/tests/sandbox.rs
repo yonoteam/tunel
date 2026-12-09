@@ -153,7 +153,6 @@ impl Run {
     }
 }
 
-/// Prefix each operation's output with its name and `ok` only on success.
 const TRY: &str = r#"try() { n=$1; shift; if out=$("$@" 2>&1); then echo "$n: ok $out"; else echo "$n: $out"; fi; }
 echo "TARGET RAN"
 "#;

@@ -143,7 +143,6 @@ fn poll<T>(
     }
 }
 
-/// Returns `None` when the probe should be called again after a tick.
 fn judge<T>(
     what: &str,
     start: Instant,
@@ -163,11 +162,80 @@ fn judge<T>(
     }
 }
 
+/// A loopback TCP address that refuses every connection for as long as this
+/// value lives.
+///
+/// Binding a listener, reading its port and dropping it frees the port, and
+/// tests run in parallel: another test's fake server can bind the same
+/// ephemeral port before the request goes out, so the "refused" address
+/// answers. This holds the port instead. The socket is bound and never
+/// listens, so the kernel keeps the port reserved (no other bind gets it) and
+/// answers a connect with a reset. Keep the value alive until the request is
+/// done.
+pub struct RefusedAddr {
+    addr: std::net::SocketAddr,
+    /// Held only so the port stays reserved until the guard drops.
+    _fd: std::os::fd::OwnedFd,
+}
+
+impl RefusedAddr {
+    pub fn new() -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain socket/bind/getsockname calls on a descriptor this
+        // function creates and immediately owns; the sockaddr buffers are
+        // local and correctly sized.
+        unsafe {
+            let raw = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(raw >= 0, "socket: {}", std::io::Error::last_os_error());
+            let fd = std::os::fd::OwnedFd::from_raw_fd(raw);
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let rc = libc::bind(raw, &sa as *const _ as *const libc::sockaddr, len);
+            assert!(rc == 0, "bind: {}", std::io::Error::last_os_error());
+            let mut got: libc::sockaddr_in = std::mem::zeroed();
+            let mut got_len = len;
+            let rc =
+                libc::getsockname(raw, &mut got as *mut _ as *mut libc::sockaddr, &mut got_len);
+            assert!(rc == 0, "getsockname: {}", std::io::Error::last_os_error());
+            let port = u16::from_be(got.sin_port);
+            Self {
+                addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                _fd: fd,
+            }
+        }
+    }
+
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Default for RefusedAddr {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_refused_address_refuses_and_cannot_be_bound_while_held() {
+        let held = RefusedAddr::new();
+        let err = std::net::TcpStream::connect(held.addr()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        let err = std::net::TcpListener::bind(held.addr()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
 
     #[test]
     fn a_workspace_binary_that_was_not_built_says_how_to_build_it() {

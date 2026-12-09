@@ -8,10 +8,9 @@
 // parallel.
 //
 // Claude receives `/model <alias>` on stdin and reports its model in each turn's `init`.
-// The fake harness changes that report only after receiving the command. Its offered
-// aliases differ from reported ids, so no Claude row is selected. The Codex story also
-// checks a selected row to prevent the negative Claude assertion passing with selection
-// rendering deleted.
+// The fake harness changes that report only after receiving the command. It offers the
+// measured catalogue, whose aliases differ from reported ids. The sheet's wheel opens on
+// the entry that resolves to, or is, the reported id, and Switch sends the centred row.
 //
 // Codex receives `model` on the next `turn/start`. The request bytes in
 // `Stack.codexJournal()` verify delivery more directly than a report in the trace.
@@ -26,8 +25,10 @@ import { test, expect } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { binariesBuilt, until, type Stack } from './server.js';
+import { MODEL_SHEET_SENTENCE } from '../../src/model/server-words.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
+import { launchFromTheApp } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
@@ -78,8 +79,20 @@ async function openModelSheet(phone: Phone, modelId: string): Promise<void> {
   await phone.until('the model sheet opens', () => phone.$(`[data-model-sheet="${modelId}"]`), 5000);
 }
 
+/** The sheet's wheel rows, top to bottom. Scope to the sheet: the launch panel
+ *  draws the same wheel. */
 function offeredModels(phone: Phone): (string | null)[] {
-  return phone.all('[data-harness-model]').map((b) => b.getAttribute('data-harness-model'));
+  return phone.all('[data-model-sheet] [data-wheel-row]').map((b) => b.getAttribute('data-wheel-row'));
+}
+
+function sheetCentred(phone: Phone): string | null {
+  return phone.$('[data-model-sheet] [data-wheel-row][data-centred]')?.getAttribute('data-wheel-row') ?? null;
+}
+
+async function switchTo(phone: Phone, harnessModel: string): Promise<void> {
+  phone.tap(`[data-model-sheet] [data-wheel-row="${harnessModel}"]`);
+  await phone.until(`${harnessModel} is in the band`, () => sheetCentred(phone) === harnessModel, 5000);
+  phone.tap('[data-model-sheet] [data-model-sheet-switch]');
 }
 
 /** The registry shared by the daemon and CLI persists the chosen model independently of
@@ -89,50 +102,6 @@ function registryRecord(stack: Stack, modelId: string): { harness_model?: string
   if (!existsSync(registryPath)) return undefined;
   const raw = JSON.parse(readFileSync(registryPath, 'utf8')) as Record<string, { harness_model?: string }>;
   return raw[modelId];
-}
-
-/** Launch through the app for stop stories: outside systemd, the daemon can confirm a
- * child's death only if it launched the process and retained its handle. A CLI-launched
- * resident returned "Nothing was running to stop." in the pick-up scenario. The helper is
- * copied from `launchFromTheApp` because importing a test file runs its stories twice. */
-async function launchClaude(phone: Phone, folder: string): Promise<string> {
-  phone.tap('[data-new-resident]');
-  await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'), 10000);
-  phone.typeInto('[data-resident-name]', folder);
-  phone.typeInto('[data-new-dir]', folder);
-  phone.tap('[data-harness="claude-code"]');
-  phone.tap('[data-create-launch]');
-  await phone.until('the new session opens', () => phone.$('[data-chat]'), 30000);
-  const modelId = phone.$('[data-session]')?.getAttribute('data-session');
-  if (!modelId) throw new Error(`the launched session's screen carries no model id; it reads: ${phone.screen().slice(0, 400)}`);
-  // Wait for `running`: chat sent before the shim reconnects is refused as not connected
-  // and is not queued.
-  await phone.untilTakesMessages(modelId);
-  say(phone, 'still there');
-  await phone.until('the resident answers on the newly opened session',
-    () => phone.screen().includes('echo: still there'), 20000);
-  return modelId;
-}
-
-/** This helper follows the Codex launch flow in `stories-codex.test.ts`. Importing that
- * test file would run its stories twice. */
-async function launchCodex(phone: Phone, folder: string): Promise<string> {
-  phone.tap('[data-new-resident]');
-  await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'), 10000);
-  phone.typeInto('[data-resident-name]', folder);
-  phone.typeInto('[data-new-dir]', folder);
-  phone.tap('[data-harness="codex"]');
-  phone.tap('[data-create-launch]');
-  await phone.until('the new session opens', () => phone.$('[data-chat]'), 30000);
-  const modelId = phone.$('[data-session]')?.getAttribute('data-session');
-  if (!modelId) throw new Error(`the launched session's screen carries no model id; it reads: ${phone.screen().slice(0, 400)}`);
-  // The launch acknowledgement precedes the shim's connection. Wait for `running`, since
-  // chat arriving before that connection is refused and is not queued.
-  await phone.untilTakesMessages(modelId);
-  say(phone, 'still there');
-  await phone.until('the resident answers on the newly opened session',
-    () => phone.screen().includes('echo: still there'), 20000);
-  return modelId;
 }
 
 
@@ -154,21 +123,35 @@ runIf('a Claude session names its model, and a tap on the banner switches what t
     await phone.until('the session names the model it is running',
       () => eyebrow(phone).includes('claude-opus-5'), 20000);
 
+    // The resident asks Claude for its catalogue at spawn, and the row carries each
+    // offered model with Claude's name for it, beside the ids a switch sends. The fake
+    // answers with Claude 2.1.332's measured catalogue.
+    await phone.until('the row carries the catalogue by name',
+      () => Array.isArray(phone.activityRow(modelId)?.harness_model_entries), 20000);
+    const row = phone.activityRow(modelId)!;
+    const entries = row.harness_model_entries as { id: string; label: string; resolved?: string }[];
+    expect(entries[0]).toEqual({ id: 'opus', label: 'Opus 5.5', resolved: 'claude-opus-5-5' });
+    expect(entries.find((e) => e.id === 'claude-opus-4-8')?.label).toBe('Opus 4.8');
+    expect(row.harness_models, 'the ids stay beside the names, in the same order')
+      .toEqual(entries.map((e) => e.id));
+
     await openModelSheet(phone, modelId);
-    // The current-model line preserves the reported id without mapping it to an alias.
+    // The now line names the entry the reported id matches, as the wheel does, and
+    // keeps the reported id beside it. This fake reports `claude-opus-5`, which the
+    // catalogue offers by exact id beside the `opus` alias that resolves elsewhere.
     expect(phone.$('[data-model-now]')?.getAttribute('data-model-now')).toBe('claude-opus-5');
+    expect(phone.$('[data-model-now]')?.textContent).toBe('Opus 5');
     expect(phone.$('[data-model-none]'), 'a session that has reported is not shown the never-reported sentence')
       .toBeNull();
-    expect(offeredModels(phone)).toEqual(['opus', 'sonnet', 'haiku', 'fable']);
-    // Offered aliases differ from the reported id. The Codex story checks positive
-    // selection too, so deleting selection rendering cannot satisfy both stories.
-    expect(phone.all('[data-model-current]'), 'a Claude row was ticked against an id it cannot equal')
-      .toHaveLength(0);
+    // The sheet draws the launch wheel: every offered model, by name, ordered by name.
+    expect([...offeredModels(phone)].sort()).toEqual(entries.map((e) => e.id).sort());
+    const labels = phone.all('[data-model-sheet] [data-wheel-row]').map((b) => b.textContent ?? '');
+    expect(labels).toEqual(entries.map((e) => e.label).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+    expect(sheetCentred(phone), 'the wheel did not open on the running model').toBe('claude-opus-5');
+    expect(phone.$('[data-model-sheet] .model-tick'), 'the tick the wheel replaces is still drawn').toBeNull();
 
-    phone.tap('[data-harness-model="sonnet"]');
-    // Choosing a model submits immediately, matching the harness chooser's single-tap
-    // interaction.
-    await phone.until('the sheet closes on the tap that picks',
+    await switchTo(phone, 'sonnet');
+    await phone.until('the sheet closes on Switch',
       () => phone.$('[data-model-sheet-wrap]') === null, 5000);
 
     // The arrow shows the reported model and accepted choice while the change is pending
@@ -215,15 +198,15 @@ runIf('a model chosen from the phone comes back after a stop and a pick-up', asy
   await story('model-survives-a-stop', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    const modelId = await launchClaude(phone, 'beta');
+    const modelId = await launchFromTheApp(phone, 'beta');
     await settleTurn(phone, modelId, 'good morning');
 
     await phone.until('the session names the model it is running',
       () => eyebrow(phone).includes('claude-opus-5'), 20000);
 
     await openModelSheet(phone, modelId);
-    phone.tap('[data-harness-model="haiku"]');
-    await phone.until('the sheet closes on the tap that picks',
+    await switchTo(phone, 'haiku');
+    await phone.until('the sheet closes on Switch',
       () => phone.$('[data-model-sheet-wrap]') === null, 5000);
 
     await phone.until('the harness says what it was asked to do',
@@ -283,14 +266,13 @@ runIf('a model this session does not offer is refused, in the server\'s own word
     // on this phone.
     phone.asThisDevice((conn) => conn.sendSetHarnessModel(modelId, 'gpt-5-fake'));
 
-    await openModelSheet(phone, modelId);
     await phone.until('the server refuses the switch',
-      () => phone.$('[data-model-result="refused"]'), 30000);
-    expect(phone.$('[data-model-status]')?.getAttribute('data-model-status')).toBe('acknowledged');
+      () => phone.$('[data-model-switch="acknowledged"]'), 30000);
+    expect(phone.$('[data-model-sheet-wrap]'), 'the sheet was open').toBeNull();
     // Preserve the server's sentence, which distinguishes the refusal reasons.
-    expect(phone.screen()).toContain('That model is not one this session offers.');
-    expect(phone.screen(), 'the other refusal\'s sentence was shown for this condition')
-      .not.toContain('has not said which models it offers');
+    expect(phone.screen()).toContain('This resident does not offer that model.');
+    expect(phone.screen(), 'the other refusal\'s line was shown for this condition')
+      .not.toContain(MODEL_SHEET_SENTENCE.error);
     // A refused choice schedules no model change, so showing a pending arrow would
     // misrepresent it.
     expect(pendingArrow(phone)).toBeNull();
@@ -306,7 +288,7 @@ runIf('a session that named no models offers none, and every switch is refused w
     await story('model-refused-no-list', async (stack) => {
       const phone = new Phone(stack);
       await phone.open();
-      const modelId = await launchCodex(phone, 'codex-nolist');
+      const modelId = await launchFromTheApp(phone, 'codex-nolist', 'codex');
 
       // The reply to `thread/start` reports the running model independently of the
       // available-model list. The sheet must represent both facts.
@@ -315,18 +297,21 @@ runIf('a session that named no models offers none, and every switch is refused w
       await openModelSheet(phone, modelId);
       expect(phone.$('[data-model-now]')?.getAttribute('data-model-now')).toBe('gpt-5-fake');
       expect(offeredModels(phone), 'a session that reported no list still offered rows').toHaveLength(0);
+      expect(phone.$('[data-model-sheet] [data-model-sheet-switch]'), 'Switch with nothing to switch to').toBeNull();
       // With no offered models, dismissal is the only way out of this modal.
       expect(phone.$('[data-model-sheet-no]')).not.toBeNull();
 
       // An absent list causes refusal even when the requested name matches the running
       // model.
       phone.asThisDevice((conn) => conn.sendSetHarnessModel(modelId, 'gpt-5-fake'));
+      phone.tap('[data-model-sheet-no]');
+      await phone.until('the sheet closes', () => phone.$('[data-model-sheet-wrap]') === null, 5000);
       await phone.until('the server refuses the switch',
-        () => phone.$('[data-model-result="refused"]'), 30000);
-      expect(phone.screen()).toContain('This session has not said which models it offers yet.');
-      expect(phone.screen()).toContain('stop and start it to change the model.');
-      expect(phone.screen(), 'the other refusal\'s sentence was shown for this condition')
-        .not.toContain('That model is not one this session offers.');
+        () => phone.$('[data-model-switch="acknowledged"]'), 30000);
+      expect(phone.$('[data-model-sheet-wrap]'), 'the sheet was open').toBeNull();
+      expect(phone.screen()).toContain(MODEL_SHEET_SENTENCE.error);
+      expect(phone.screen(), 'the other refusal\'s line was shown for this condition')
+        .not.toContain(MODEL_SHEET_SENTENCE.notOffered);
     });
   } finally {
     delete process.env.FAKE_CODEX_MODEL_LIST;
@@ -335,14 +320,14 @@ runIf('a session that named no models offers none, and every switch is refused w
 
 
 // Check the actual `turn/start` request in `codexJournal()`. A visible name alone does
-// not establish delivery to the harness. Codex also verifies positive row selection,
-// without which Claude's no-selection assertion could pass with selection rendering
-// deleted.
-runIf('a Codex session offers the models it listed, ticks the one it runs, and a switch reaches the next turn', async () => {
+// not establish delivery to the harness. Codex offers and reports ids in one vocabulary,
+// so its wheel opens on the reported id itself, where Claude's opens through the
+// catalogue's names.
+runIf('a Codex session offers the models it listed, opens on the one it runs, and a switch reaches the next turn', async () => {
   await story('model-switch-codex', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
-    const modelId = await launchCodex(phone, 'codex-model');
+    const modelId = await launchFromTheApp(phone, 'codex-model', 'codex');
 
     await phone.until('the session names the model it is running',
       () => eyebrow(phone).includes('gpt-5-fake'), 20000);
@@ -354,11 +339,10 @@ runIf('a Codex session offers the models it listed, ticks the one it runs, and a
     expect(offeredModels(phone)).toEqual(['gpt-5-fake', 'gpt-5-fake-mini']);
     expect(phone.screen(), 'a display name reached the operator instead of an id')
       .not.toContain('GPT-5 Fake Mini');
-    expect(phone.all('[data-model-current]')).toHaveLength(1);
-    expect(phone.$('[data-model-current]')?.getAttribute('data-harness-model')).toBe('gpt-5-fake');
+    expect(sheetCentred(phone), 'the wheel did not open on the running model').toBe('gpt-5-fake');
 
-    phone.tap('[data-harness-model="gpt-5-fake-mini"]');
-    await phone.until('the sheet closes on the tap that picks',
+    await switchTo(phone, 'gpt-5-fake-mini');
+    await phone.until('the sheet closes on Switch',
       () => phone.$('[data-model-sheet-wrap]') === null, 5000);
 
     // The choice applies on the next fresh `turn/start`, without changing a turn in

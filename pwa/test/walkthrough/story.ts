@@ -5,6 +5,7 @@
 import { afterEach, expect } from 'vitest';
 import { startStack, type Stack, type StackOptions } from './server.js';
 import { openPhones } from './phone.js';
+import { assertVisibleProse } from './visible-prose.js';
 
 /** Close phone connections and sockets before stopping the stack they use. */
 function disposeOpenPhones(): void {
@@ -36,6 +37,13 @@ export async function story(
   live = stack;
   try {
     await f(stack);
+    const findings: string[] = [];
+    openPhones.forEach((phone, index) => {
+      if (!phone.root.isConnected) return;
+      try { assertVisibleProse(phone.root, `${name}, phone ${index + 1}`); }
+      catch (error) { findings.push((error as Error).message); }
+    });
+    if (findings.length) throw new Error(findings.join('\n'));
   } finally {
     disposeOpenPhones();
     live = null;

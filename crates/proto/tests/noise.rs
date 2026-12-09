@@ -91,3 +91,15 @@ fn xx_carries_payload_and_agrees_on_hash_after_msg2() {
     let m3 = ini.write_payload(payload).unwrap();
     assert_eq!(res.read_payload(&m3).unwrap(), payload);
 }
+
+/// A Noise static private key must be exactly 32 bytes. `snow` 0.9 accepted a
+/// 31-byte key and zero-padded it into a different key (measured on 0.9.6
+/// before the move to 0.10: `xx_responder` returned `Ok`), so a damaged
+/// `noise_priv` in a keys file produced a working handshake under the wrong
+/// identity. `snow` 0.10 refuses it when the handshake is built, and this pins
+/// that refusal. Mutation: zero-padding the key to 32 bytes inside
+/// `xx_responder`, as 0.9 did, failed this test.
+#[test]
+fn a_short_local_key_is_refused() {
+    assert!(Handshake::xx_responder(&[7u8; 31]).is_err());
+}

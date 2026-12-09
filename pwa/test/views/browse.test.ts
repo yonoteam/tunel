@@ -3,15 +3,19 @@ import { test, expect, vi, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import * as browseModule from '../../src/views/browse.js';
-import { renderBrowser, crumbsFor, validateFolderName, validateResidentName } from '../../src/views/browse.js';
+import { renderBrowser, crumbsFor, validateFolderName, validateResidentName, LAUNCH_WORDS } from '../../src/views/browse.js';
 import { registeredNames } from '../../src/model/default-name.js';
 import type { ActivityRow } from '../../src/model/types.js';
+import { browseError } from '../../src/model/server-words.js';
 
 const APP_CSS = readFileSync(path.join(__dirname, '../../public/app.css'), 'utf8');
 
+/** The launch buttons stay focusable and take a tap. They are blocked by aria-disabled, not by the disabled attribute. */
+const blocked = (b: Element | null): boolean => b?.getAttribute('aria-disabled') === 'true' && !b.hasAttribute('disabled');
+
 const h = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(),
+  onSetNotify: vi.fn(),
   onOpenBrowser: vi.fn(), onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(),
@@ -112,12 +116,65 @@ function chooseHarness(root: HTMLElement, harness: 'claude-code' | 'codex' = 'cl
   input.dispatchEvent(new Event('change'));
 }
 
+test('the picker shows no absolute path under the crumbs', () => {
+  const root = document.createElement('div');
+  renderBrowser(root, {
+    path: '/home/op/Programs/my_projects', parent: '/home/op/Programs', root: '/home/op', entries: [],
+  } as never, h);
+  expect(root.querySelector('[data-browse-path]')).toBeNull();
+  const crumbs = root.querySelector('.crumbs-slot') as HTMLElement;
+  expect(crumbs.textContent).toBe('~/Programs/my_projects');
+  expect(root.textContent).not.toContain('/home/op');
+});
+
+test('an unknown browse word shows This folder could not be read. with the server\'s words behind the ▸', () => {
+  const root = document.createElement('div');
+  const error = 'reading /home/op/tmp/Unlistable: Permission denied';
+  const { line, detail } = browseError('frozen', error);
+  renderBrowser(root, {
+    path: '/home/op', parent: null, root: '/home/op', entries: [], error: line, errorDetail: detail,
+  } as never, h);
+  const box = root.querySelector('[data-browse-error]') as HTMLElement;
+  expect(box.classList.contains('browse-error')).toBe(true);
+  const disclosure = box.querySelector('details.unfold') as HTMLDetailsElement;
+  expect(disclosure.querySelector('.unfold-msg')?.textContent).toBe('This folder could not be read.');
+  expect(disclosure.getAttribute('data-unfold')).toBe(`browse-error:/home/op:reason: frozen\nerror: ${error}`);
+  expect(disclosure.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`The folder could not be listed.\n\nreason: frozen\nerror: ${error}`);
+  const known = browseError('missing', 'there is nothing at that path');
+  renderBrowser(root, {
+    path: '/home/op', parent: null, root: '/home/op', entries: [], error: known.line, errorDetail: known.detail,
+  } as never, h);
+  const plain = root.querySelector('[data-browse-error]') as HTMLElement;
+  expect(plain.textContent).toBe('That folder does not exist.');
+  expect(plain.querySelector('details.unfold')).toBeNull();
+});
+
+test('a launch refusal the app has no words for unfolds the server\'s text in the picker\'s notice', () => {
+  const root = document.createElement('div');
+  const reason = 'reading /home/op/elsewhere: Permission denied';
+  renderBrowser(root, {
+    path: '/home/op', parent: null, root: '/home/op', entries: [],
+    notice: 'reporter not started.', noticeDetail: reason,
+  } as never, h);
+  const box = root.querySelector('[data-browse-notice]') as HTMLElement;
+  const disclosure = box.querySelector('details.unfold') as HTMLDetailsElement;
+  expect(disclosure.querySelector('.unfold-msg')?.textContent).toBe('reporter not started.');
+  expect(disclosure.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`The launch was refused with this reason.\n\n${reason}`);
+  renderBrowser(root, {
+    path: '/home/op', parent: null, root: '/home/op', entries: [], notice: 'Starting reporter…',
+  } as never, h);
+  expect(root.querySelector('[data-browse-notice]')?.textContent).toBe('Starting reporter…');
+  expect(root.querySelector('[data-browse-notice] details.unfold')).toBeNull();
+});
+
 test('a folder row says when it changed and who is in it', () => {
   const root = document.createElement('div');
   renderBrowser(root, view as never, h, NOW);
   const row = root.querySelector('[data-dir="tunel"]') as HTMLElement;
   expect(row.textContent).toContain('4 minutes ago');
-  expect(row.textContent).toContain('1 session');
+  expect(row.textContent).toContain('1 resident');
   const quiet = root.querySelector('[data-dir="archive"]') as HTMLElement;
   expect(quiet.textContent).toContain('180 days ago');
   expect(quiet.textContent).not.toContain('session');
@@ -138,7 +195,7 @@ test('an occupied but unstattable directory still shows the session count, with 
   const root = document.createElement('div');
   renderBrowser(root, { ...view, entries: [{ name: 'busy', sessions: 2, modified: 0 }] } as never, h, NOW);
   const row = root.querySelector('[data-dir="busy"]') as HTMLElement;
-  expect(row.textContent).toContain('2 sessions');
+  expect(row.textContent).toContain('2 residents');
   expect(row.textContent).not.toContain('changed');
   expect(row.querySelector('.sep')).toBeNull();
 });
@@ -150,46 +207,15 @@ test('an occupied folder is still a place you can navigate into', () => {
   expect(h.onBrowse).toHaveBeenCalledWith('/home/op/Programs/my_projects/tunel');
 });
 
-test('an occupied workspace says so once and still allows a launch', () => {
+// The picker draws no warning about an occupied folder: launching beside
+// another resident is allowed and needs no word of caution.
+test('an occupied workspace draws no warning and still allows a launch', () => {
   const root = document.createElement('div');
   renderBrowser(root, { ...view, path: '/home/op/Programs/my_projects/tunel',
-    here_sessions: 1, occupied_workspace: true, entries: [] } as never, h, NOW);
-  const warn = root.querySelector('[data-occupied-warning]') as HTMLElement;
-  expect(warn.textContent).toContain('already has a resident');
-  expect(warn.textContent).not.toContain('will not prevent overwrites');
-  expect(warn.querySelector('em')?.textContent).toBe('This workspace already has a resident.');
-  expect(warn.querySelector('strong')).toBeNull();
-  expect(root.querySelector('[data-launch-consent]')).toBeNull();
-  expect(root.querySelector('[data-launch-here]')).not.toBeNull();
-});
-
-// Opening the occupant's session gives access to its Stop and handoff actions.
-test('an occupied folder offers the session that holds it', () => {
-  const root = document.createElement('div');
-  const opened: string[] = [];
-  renderBrowser(root, { ...view, path: '/home/op/Programs/my_projects/tunel',
-    here_sessions: 1, occupant: 'tunel-2f3a', entries: [] } as never,
-  { ...h, onOpenModel: (id: string) => opened.push(id) }, NOW);
-  const open = root.querySelector('[data-open-occupant]') as HTMLElement;
-  // The `btn--wide` width of 100% consumed the banner's flex row and wrapped
-  // its text into a 536px column, pushing the listing off screen.
-  // Use the banner action class to avoid repeating that layout failure.
-  expect(open.classList.contains('b-act')).toBe(true);
-  expect(open.classList.contains('btn--wide')).toBe(false);
-  expect(APP_CSS).toMatch(/\.banner \.b-act\s*\{/);
-  open.click();
-  expect(opened).toEqual(['tunel-2f3a']);
-});
-
-// Directory spellings may differ between the server and session rows,
-// preventing an occupant match. Preserve the occupancy notice and launch
-// action, but omit a session button without a known target.
-test('an occupied folder whose resident cannot be named still says so', () => {
-  const root = document.createElement('div');
-  renderBrowser(root, { ...view, path: '/home/op/Programs/my_projects/tunel',
-    here_sessions: 1, entries: [] } as never, h, NOW);
-  expect(root.querySelector('[data-occupied-warning]')).toBeTruthy();
+    here_sessions: 1, occupied_workspace: true, occupant: 'tunel-2f3a', entries: [] } as never, h, NOW);
+  expect(root.querySelector('[data-occupied-warning]')).toBeNull();
   expect(root.querySelector('[data-open-occupant]')).toBeNull();
+  expect(root.querySelector('[data-launch-consent]')).toBeNull();
   expect(root.querySelector('[data-launch-here]')).not.toBeNull();
 });
 
@@ -256,19 +282,19 @@ test('the create button is dead until the name is usable, and says why', () => {
   const btn = root.querySelector('[data-create-launch]') as HTMLButtonElement;
   const hint = root.querySelector('[data-new-dir-hint]') as HTMLElement;
 
-  expect(btn.disabled).toBe(true);
+  expect(blocked(btn)).toBe(true);
 
   input.value = 'tunel';
   input.dispatchEvent(new Event('input'));
-  expect(btn.disabled).toBe(true);
+  expect(blocked(btn)).toBe(true);
   expect(hint.textContent).toContain('already exists');
 
   input.value = 'new_project';
   input.dispatchEvent(new Event('input'));
-  expect(btn.disabled).toBe(true);
+  expect(blocked(btn)).toBe(true);
   expect(hint.textContent).toBe('');
   chooseHarness(root);
-  expect(btn.disabled).toBe(false);
+  expect(blocked(btn)).toBe(false);
 
   btn.click();
   expect(h.onLaunch).toHaveBeenCalledWith('/home/op/Programs/my_projects/new_project', true, 'claude-code', 'Resident', false);
@@ -317,7 +343,7 @@ test('typing a name does not lose it when a listing arrives', () => {
   expect(after).toBe(input);
   expect(after.value).toBe('half_typed');
   expect(document.activeElement).toBe(after);
-  expect((root.querySelector('[data-create-launch]') as HTMLButtonElement).disabled).toBe(false);
+  expect(blocked(root.querySelector('[data-create-launch]'))).toBe(false);
 });
 
 test('the final launch action stays disabled until name and harness are selected', () => {
@@ -325,12 +351,12 @@ test('the final launch action stays disabled until name and harness are selected
   renderBrowser(root, { ...view, here_sessions: 0 } as never, h, NOW);
   fillResidentName(root);
   const launch = root.querySelector('[data-launch-here]') as HTMLButtonElement;
-  expect(launch.disabled).toBe(true);
+  expect(blocked(launch)).toBe(true);
   launch.click();
   expect(h.onLaunch).not.toHaveBeenCalled();
   expect(root.querySelector('[data-harness-sheet]')).toBeNull();
   chooseHarness(root, 'codex');
-  expect(launch.disabled).toBe(false);
+  expect(blocked(launch)).toBe(false);
   launch.click();
   expect(h.onLaunch).toHaveBeenCalledExactlyOnceWith(
     '/home/op/Programs/my_projects', false, 'codex', 'Resident', false,
@@ -401,17 +427,17 @@ test('selected launch choices survive the re-render a heartbeat causes', () => {
   expect(h.onLaunch).toHaveBeenCalledWith('/home/op/Programs/my_projects', false, 'codex', 'Resident', true);
 });
 
-test('a workspace that becomes occupied shows the note and leaves the launch ready', () => {
+test('a workspace that becomes occupied draws no note and leaves the launch ready', () => {
   const root = document.createElement('div');
   renderBrowser(root, { ...view, here_sessions: 0 } as never, h, NOW);
   fillResidentName(root, 'Review');
   chooseHarness(root, 'codex');
-  expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(false);
+  expect(blocked(root.querySelector('[data-launch-here]'))).toBe(false);
 
   renderBrowser(root, { ...view, here_sessions: 1, occupied_workspace: true, occupant: 'tunel-2f3a' } as never, h, NOW);
-  expect(root.querySelector('[data-occupied-warning]')).not.toBeNull();
+  expect(root.querySelector('[data-occupied-warning]')).toBeNull();
   expect(root.querySelector('[data-launch-consent]')).toBeNull();
-  expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(false);
+  expect(blocked(root.querySelector('[data-launch-here]'))).toBe(false);
 });
 
 test('launch choices name the resident harnesses in the composition', () => {
@@ -419,7 +445,7 @@ test('launch choices name the resident harnesses in the composition', () => {
   renderBrowser(root, { ...view, here_sessions: 0 } as never, h, NOW);
   const claude = root.querySelector('[data-harness="claude-code"]') as HTMLInputElement;
   const codex = root.querySelector('[data-harness="codex"]') as HTMLInputElement;
-  expect(claude.closest('label')?.textContent).toContain('Claude Code');
+  expect(claude.closest('label')?.textContent).toContain('Claude');
   expect(codex.closest('label')?.textContent).toContain('Codex');
 });
 
@@ -431,18 +457,18 @@ test('a typed name must be unique, and the launch submits the visible coordinato
   const name = root.querySelector('[data-resident-name]') as HTMLInputElement | null;
   expect(name).not.toBeNull();
   expect(name!.required).toBe(false);
-  expect(root.querySelector('[data-create-launch]')?.hasAttribute('disabled')).toBe(true);
+  expect(blocked(root.querySelector('[data-create-launch]'))).toBe(true);
 
   name!.value = 'Build';
   name!.dispatchEvent(new Event('input'));
   expect(root.querySelector('[data-resident-name-hint]')?.textContent).toContain('already used');
-  expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(true);
+  expect(blocked(root.querySelector('[data-launch-here]'))).toBe(true);
 
   name!.value = 'Release lead';
   name!.dispatchEvent(new Event('input'));
   chooseHarness(root, 'claude-code');
   const launch = root.querySelector('[data-launch-here]') as HTMLButtonElement;
-  expect(launch.disabled).toBe(false);
+  expect(blocked(launch)).toBe(false);
   const coordinator = root.querySelector('[data-coordinator]') as HTMLInputElement;
   expect(coordinator.closest('label')?.textContent).toContain('Coordinator');
   coordinator.checked = true;
@@ -486,7 +512,7 @@ test('a second top-level resident in the same workspace launches without a conse
   name.dispatchEvent(new Event('input'));
   chooseHarness(root, 'claude-code');
   const launch = root.querySelector('[data-launch-here]') as HTMLButtonElement;
-  expect(launch.disabled).toBe(false);
+  expect(blocked(launch)).toBe(false);
   launch.click();
   expect(h.onLaunch).toHaveBeenCalledWith(
     '/home/op/Programs/my_projects/tunel', false, 'claude-code', 'Review', false,
@@ -505,7 +531,7 @@ test('creating a new child inside an occupied workspace launches it there', () =
   folder.dispatchEvent(new Event('input'));
   chooseHarness(root, 'codex');
   const create = root.querySelector('[data-create-launch]') as HTMLButtonElement;
-  expect(create.disabled).toBe(false);
+  expect(blocked(create)).toBe(false);
   create.click();
   expect(h.onLaunch).toHaveBeenCalledExactlyOnceWith(
     '/home/op/Programs/my_projects/shared/new-child', true, 'codex', 'Review', false,
@@ -526,7 +552,7 @@ test('an occupancy change keeps the launch choices already made', () => {
   renderBrowser(root, { ...first, here_sessions: 2, occupant: 'resident-b' } as never, h, NOW);
   expect((root.querySelector('[data-harness="codex"]') as HTMLInputElement).checked).toBe(true);
   expect((root.querySelector('[data-resident-name]') as HTMLInputElement).value).toBe('Review');
-  expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(false);
+  expect(blocked(root.querySelector('[data-launch-here]'))).toBe(false);
 });
 
 test('moving to another workspace clears the old name and harness', () => {
@@ -545,7 +571,7 @@ test('moving to another workspace clears the old name and harness', () => {
   } as never, h, NOW);
   expect((root.querySelector('[data-harness="claude-code"]') as HTMLInputElement).checked).toBe(false);
   expect((root.querySelector('[data-resident-name]') as HTMLInputElement).value).toBe('');
-  expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(true);
+  expect(blocked(root.querySelector('[data-launch-here]'))).toBe(true);
 });
 
 test('unoccupied directories launch without the shared-workspace note', () => {
@@ -576,8 +602,8 @@ test('launch choices are visible before the final action and the action launches
   expect(root.textContent).toContain('Name (optional)');
   expect(claude).not.toBeNull();
   expect(codex).not.toBeNull();
-  expect(launch.disabled).toBe(true);
-  expect(root.querySelector('[data-launch-harness-hint]')?.textContent).toBe('Choose a harness.');
+  expect(blocked(launch)).toBe(true);
+  expect(root.querySelector('[data-launch-harness-hint]')?.textContent, 'no harness is asked for before a tap').toBe('');
 
   resident.value = 'Release lead';
   resident.dispatchEvent(new Event('input'));
@@ -588,7 +614,7 @@ test('launch choices are visible before the final action and the action launches
   coordinator.dispatchEvent(new Event('change'));
   expect(claude.disabled).toBe(false);
   expect(codex.disabled).toBe(false);
-  expect(launch.disabled).toBe(false);
+  expect(blocked(launch)).toBe(false);
 
   launch.click();
   expect(h.onLaunch).toHaveBeenCalledExactlyOnceWith(
@@ -605,20 +631,27 @@ test('valid resident and harness choices do not repeat values already visible in
   const residentInput = root.querySelector('[data-resident-name]') as HTMLInputElement;
   const launch = root.querySelector('[data-launch-here]') as HTMLButtonElement;
 
-  expect(residentHint.textContent).toBe('Leave empty to use “my_projects”.');
-  expect(harnessHint.textContent).toBe('Choose a harness.');
+  expect(residentHint.textContent).toBe('');
+  expect(harnessHint.textContent).toBe('');
+  const limit = root.querySelector('button[data-help="Name"]') as HTMLButtonElement;
+  expect(limit.closest('[hidden]')).not.toBeNull();
   residentInput.value = 'x'.repeat(81);
   residentInput.dispatchEvent(new Event('input'));
-  expect(residentHint.textContent).toContain('at most 80 characters');
-  expect(launch.disabled).toBe(true);
+  expect(residentHint.textContent).not.toBe('');
+  expect(residentHint.className).toContain('is-halt');
+  expect(limit.closest('[hidden]')).toBeNull();
+  expect(limit.closest('.help-row')!.contains(residentInput)).toBe(true);
+  expect(root.querySelector('[data-help-text="Name"]')!.textContent).toContain('80');
+  expect(blocked(launch)).toBe(true);
   fillResidentName(root, 'Release lead');
   expect(residentHint.textContent).toBe('');
-  expect(launch.disabled).toBe(true);
+  expect(limit.closest('[hidden]')).not.toBeNull();
+  expect(blocked(launch)).toBe(true);
 
   chooseHarness(root, 'codex');
   expect(harnessHint.textContent).toBe('');
   expect(root.querySelector('[data-harness="codex"]')?.closest('label')?.textContent).toContain('Codex');
-  expect(launch.disabled).toBe(false);
+  expect(blocked(launch)).toBe(false);
   expect(residentHint.textContent).not.toContain('Release lead');
   expect(harnessHint.textContent).not.toContain('Codex');
 });
@@ -632,22 +665,22 @@ test('optional launch help opens accessibly without hiding name validation or th
   const launch = root.querySelector('[data-launch-here]') as HTMLButtonElement;
   const resident = root.querySelector('[data-resident-name]') as HTMLInputElement;
   const hint = root.querySelector('[data-resident-name-hint]') as HTMLElement;
-  const helpButton = root.querySelector('[data-launch-help]') as HTMLButtonElement;
-  const help = root.querySelector('[data-launch-help-content]') as HTMLElement;
+  const helpButton = root.querySelector('button[data-help="Coordinator"]') as HTMLButtonElement;
+  const help = root.querySelector('[data-help-text="Coordinator"]') as HTMLElement;
 
-  expect(launch.disabled).toBe(true);
-  expect(hint.textContent).toBe('Leave empty to use “shared”.');
+  expect(blocked(launch)).toBe(true);
+  expect(hint.textContent).toBe('');
   expect(helpButton.getAttribute('aria-expanded')).toBe('false');
   expect(help.hidden).toBe(true);
   helpButton.click();
   expect(helpButton.getAttribute('aria-expanded')).toBe('true');
   expect(help.hidden).toBe(false);
-  expect(root.querySelector('[data-occupied-warning]')?.textContent).toBe('This workspace already has a resident.');
+  expect(root.querySelector('[data-occupied-warning]')).toBeNull();
 
   resident.value = 'Build';
   resident.dispatchEvent(new Event('input'));
   expect(hint.textContent).toContain('already used');
-  expect(launch.disabled).toBe(true);
+  expect(blocked(launch)).toBe(true);
 });
 
 // An empty name delegates allocation to the server. The placeholder and
@@ -666,7 +699,7 @@ test.each([
   expect(input.required).toBe(false);
   expect(root.querySelector('.launch-field-label')?.textContent).toContain('Name (optional)');
   const hint = root.querySelector('[data-resident-name-hint]') as HTMLElement;
-  expect(hint.textContent).toBe(`Leave empty to use “${predicted}”.`);
+  expect(hint.textContent).toBe('');
   expect(hint.classList.contains('is-halt')).toBe(false);
 });
 
@@ -686,7 +719,6 @@ test('a found row does not take its name from a launch in the folder of the same
   const hint = root.querySelector('[data-resident-name-hint]') as HTMLElement;
   expect(hint.classList.contains('is-halt')).toBe(false);
   expect(hint.textContent).not.toContain('already used');
-  // A registered resident still reserves the name.
   const held = [...rows, { id: 'r2', name: 'run-17', state: 'stopped' }] as unknown as ActivityRow[];
   renderBrowser(root, { ...here, path: '/home/op/run-17', resident_names: registeredNames(held) } as never, h, NOW);
   expect(input.placeholder).toBe('run-17 2');
@@ -705,9 +737,9 @@ test('with the name field empty, a harness is enough to launch, and no name is s
   const root = document.createElement('div');
   renderBrowser(root, { ...here, resident_names: ['tunel'] } as never, h, NOW);
   const launch = root.querySelector('[data-launch-here]') as HTMLButtonElement;
-  expect(launch.disabled).toBe(true);
+  expect(blocked(launch)).toBe(true);
   chooseHarness(root, 'codex');
-  expect(launch.disabled).toBe(false);
+  expect(blocked(launch)).toBe(false);
   launch.click();
   // Send no name: allocation belongs to the server, not the prediction.
   expect(h.onLaunch).toHaveBeenCalledExactlyOnceWith(
@@ -724,35 +756,41 @@ test('a typed name keeps its validation, with the short invalid-character senten
   fillResidentName(root, 'Build');
   expect(hint.textContent).toContain('already used');
   expect(hint.classList.contains('is-halt')).toBe(true);
-  expect(launch.disabled).toBe(true);
+  expect(blocked(launch)).toBe(true);
   fillResidentName(root, 'Build\uD800');
   expect(hint.textContent).toBe('That name has an invalid character.');
-  expect(launch.disabled).toBe(true);
+  expect(blocked(launch)).toBe(true);
   fillResidentName(root, '   ');
-  expect(hint.textContent).toBe('Leave empty to use “tunel”.');
-  expect(launch.disabled).toBe(false);
+  expect(hint.textContent).toBe('');
+  expect(blocked(launch)).toBe(false);
 });
 
 test('launching beside another resident asks for no consent tick', () => {
   const root = document.createElement('div');
   renderBrowser(root, { ...here, here_sessions: 1, occupied_workspace: true,
     resident_names: ['tunel'] } as never, h, NOW);
-  expect(root.querySelector('[data-occupied-warning]')?.textContent).toBe('This workspace already has a resident.');
+  expect(root.querySelector('[data-occupied-warning]')).toBeNull();
   expect(root.querySelector('[data-launch-consent]')).toBeNull();
   expect(root.querySelector('[data-overwrite-acceptance]')).toBeNull();
   expect(root.textContent).not.toContain('will not prevent overwrites');
   chooseHarness(root, 'claude-code');
   const launch = root.querySelector('[data-launch-here]') as HTMLButtonElement;
-  expect(launch.disabled).toBe(false);
+  expect(blocked(launch)).toBe(false);
   launch.click();
   expect(h.onLaunch).toHaveBeenCalledOnce();
 });
 
-test('the coordinator help is one short sentence', () => {
+// Mutation: put the ring back in the Launch options heading; it no longer
+// ends the Coordinator row.
+test('the coordinator ? ends the Coordinator row, and the panel has no other', () => {
   const root = document.createElement('div');
   renderBrowser(root, here as never, h, NOW);
-  expect(root.querySelector('[data-launch-help-content]')?.textContent)
-    .toBe('A coordinator can message other residents.');
+  const q = root.querySelector('button[data-help="Coordinator"]') as HTMLButtonElement;
+  expect(q.parentElement!.querySelector('[data-coordinator]')).not.toBeNull();
+  expect(q.parentElement!.lastElementChild).toBe(q);
+  expect(root.querySelector('.launch-heading button')).toBeNull();
+  expect(Array.from(root.querySelectorAll('button[data-help]')).filter((b) => b.closest('[hidden]') === null))
+    .toEqual([q]);
 });
 
 // Transparent 44px inputs over the smaller drawings keep label taps
@@ -825,8 +863,6 @@ test('a tap on a choice\'s drawing or its words toggles it, and so does the key 
   root.remove();
 });
 
-// For an unnamed Create & launch, predict from the new folder while its
-// field is nonblank and from the current folder when it is cleared.
 test('the predicted name follows the new-folder field while it has text', () => {
   const root = document.createElement('div');
   renderBrowser(root, { ...here, resident_names: ['tunel', 'scratch'] } as never, h, NOW);
@@ -835,16 +871,16 @@ test('the predicted name follows the new-folder field while it has text', () => 
   const folder = root.querySelector('[data-new-dir]') as HTMLInputElement;
   const type = (value: string) => { folder.value = value; folder.dispatchEvent(new Event('input')); };
   expect(input.placeholder).toBe('tunel 2');
-  expect(hint.textContent).toBe('Leave empty to use “tunel 2”.');
+  expect(hint.textContent).toBe('');
   type('fresh');
   expect(input.placeholder).toBe('fresh');
-  expect(hint.textContent).toBe('Leave empty to use “fresh”.');
+  expect(hint.textContent).toBe('');
   type('scratch');
   expect(input.placeholder).toBe('scratch 2');
-  expect(hint.textContent).toBe('Leave empty to use “scratch 2”.');
+  expect(hint.textContent).toBe('');
   type('  ');
   expect(input.placeholder).toBe('tunel 2');
-  expect(hint.textContent).toBe('Leave empty to use “tunel 2”.');
+  expect(hint.textContent).toBe('');
 });
 
 test('a re-render keeps predicting from the folder name already typed', () => {
@@ -856,9 +892,6 @@ test('a re-render keeps predicting from the folder name already typed', () => {
   renderBrowser(root, { ...here, resident_names: ['scratch'] } as never, h, NOW);
   expect((root.querySelector('[data-resident-name]') as HTMLInputElement).placeholder).toBe('scratch 2');
 });
-
-// Offer a model wheel for every harness, with the local-provider row
-// labeled Ollama.
 
 const ROW_PX = 44;
 const asking = { ...h, onAskLaunchModels: vi.fn() };
@@ -898,7 +931,7 @@ beforeEach(() => { asking.onAskLaunchModels.mockClear(); document.body.replaceCh
 test('the third harness row reads Ollama', () => {
   const root = mountBrowser();
   const labels = [...root.querySelectorAll('[data-harness]')].map((i) => i.closest('label')?.textContent);
-  expect(labels).toEqual(['Claude Code', 'Codex', 'Ollama']);
+  expect(labels).toEqual(['Claude', 'Codex', 'Ollama']);
 });
 
 test('choosing a harness row asks for that row’s models', () => {
@@ -916,13 +949,13 @@ test('while the list is asked for, Claude Code and Codex launch with no model', 
   for (const r of [CLAUDE, CODEX]) {
     choose(root, r);
     answer(root, { row: r, state: 'asking' });
-    expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(false);
+    expect(blocked(root.querySelector('[data-launch-here]'))).toBe(false);
     launch(root);
     expect(h.onLaunch).toHaveBeenLastCalledWith('/p', false, r.harness, '', false);
   }
   // Ollama has no harness default, so launch requires a model selection.
   choose(root, OLLAMA);
-  expect((root.querySelector('[data-launch-here]') as HTMLButtonElement).disabled).toBe(true);
+  expect(blocked(root.querySelector('[data-launch-here]'))).toBe(true);
 });
 
 test('launch carries the centred model, and the provider only for Ollama', () => {
@@ -976,7 +1009,6 @@ test('a render with the same answer keeps the wheel node and its scroll position
   const node = scroller(root);
   const row = root.querySelector('[data-wheel-row="c"]');
   node.scrollTop = 2 * ROW_PX;
-  // Simulate an unrelated redraw with the same model list.
   answer(root, list);
   answer(root, { ...list, models: [...list.models] });
   expect(scroller(root)).toBe(node);
@@ -996,10 +1028,10 @@ test('an answer for another harness row is not drawn', () => {
   expect(h.onLaunch).toHaveBeenLastCalledWith('/p', false, 'claude-code', '', false);
 });
 
-test('a refused ask ends the wait with the reason’s existing words', () => {
+test('a refused ask ends the wait with the sentence the model gives it', () => {
   const root = mountBrowser();
   choose(root, CODEX);
-  const sentence = 'it was signed too long ago — send it again';
+  const sentence = 'Couldn’t load the models. Try again.';
   answer(root, { row: CODEX, state: 'refused', sentence });
   const line = root.querySelector('[data-launch-models-refused]');
   expect(line?.textContent).toBe(sentence);
@@ -1051,4 +1083,67 @@ test('the wheel opens on the newest recent model, else the harness default', () 
   expect(root.querySelector('[data-centred]')?.getAttribute('data-wheel-row')).toBe('opus');
   launch(root);
   expect(lastLaunchOn()).toEqual([{ harnessModel: 'opus' }]);
+});
+
+// A launch with no harness chosen is blocked with aria-disabled so a tap still
+// reaches it and can say why.
+function tap(b: HTMLElement): void { b.click(); }
+
+test('the launch buttons are aria-disabled, never disabled, until a launch can start', () => {
+  const root = document.createElement('div');
+  renderBrowser(root, { ...view, here_sessions: 0, resident_names: [] } as never, h, NOW);
+  for (const sel of ['[data-launch-here]', '[data-create-launch]']) {
+    const b = root.querySelector(sel) as HTMLButtonElement;
+    expect(b.hasAttribute('disabled')).toBe(false);
+    expect(b.getAttribute('aria-disabled')).toBe('true');
+  }
+  chooseHarness(root, 'claude-code');
+  const here = root.querySelector('[data-launch-here]') as HTMLButtonElement;
+  expect(here.hasAttribute('aria-disabled')).toBe(false);
+  expect(root.querySelector('[data-create-launch]')?.getAttribute('aria-disabled')).toBe('true');
+});
+
+test('a tap on Launch with no harness chosen says to choose one, and launches nothing', () => {
+  const root = document.createElement('div');
+  renderBrowser(root, { ...view, here_sessions: 0, resident_names: [] } as never, h, NOW);
+  const hint = root.querySelector('[data-launch-harness-hint]') as HTMLElement;
+  expect(hint.textContent).toBe('');
+  tap(root.querySelector('[data-launch-here]') as HTMLElement);
+  expect(hint.textContent).toBe(LAUNCH_WORDS.chooseHarness);
+  expect(hint.classList.contains('is-halt')).toBe(true);
+  expect(h.onLaunch).not.toHaveBeenCalled();
+  chooseHarness(root, 'codex');
+  expect(hint.textContent).toBe('');
+});
+
+test('a tap on Launch blocked for another reason does not ask for a harness', () => {
+  const root = document.createElement('div');
+  renderBrowser(root, { ...view, here_sessions: 0, resident_names: ['Build'] } as never, h, NOW);
+  chooseHarness(root, 'codex');
+  fillResidentName(root, 'Build');
+  tap(root.querySelector('[data-launch-here]') as HTMLElement);
+  expect(root.querySelector('[data-launch-harness-hint]')?.textContent).toBe('');
+  expect(h.onLaunch).not.toHaveBeenCalled();
+});
+
+test('the folder field and its button use the approved words, and the folder hint is drawn once', () => {
+  const root = document.createElement('div');
+  renderBrowser(root, { ...view, here_sessions: 0, resident_names: [] } as never, h, NOW);
+  const field = root.querySelector('[data-new-dir]') as HTMLInputElement;
+  expect(field.closest('label')?.firstChild?.textContent).toBe(LAUNCH_WORDS.folderLabel);
+  expect(field.getAttribute('aria-label')).toBe(LAUNCH_WORDS.folderLabel);
+  expect(root.querySelector('[data-create-launch]')?.textContent).toBe(LAUNCH_WORDS.create);
+  expect(root.querySelectorAll('[data-new-dir-hint]')).toHaveLength(1);
+  expect(root.querySelector('[data-resident-name-hint]')?.textContent, 'the placeholder already says the default').toBe('');
+});
+
+test('the picker has a bar with Back to Workspaces and its title', () => {
+  const root = document.createElement('div');
+  renderBrowser(root, { ...view, here_sessions: 0 } as never, h, NOW);
+  const bar = root.querySelector('.session-top') as HTMLElement;
+  expect(bar.querySelector('[data-close-browser]')?.textContent).toContain('Workspaces');
+  expect(bar.querySelector('h2')?.textContent).toBe(LAUNCH_WORDS.title);
+  const loading = document.createElement('div');
+  renderBrowser(loading, { ...view, path: '', entries: [] } as never, h, NOW);
+  expect(loading.querySelector('.session-top h2')?.textContent).toBe(LAUNCH_WORDS.title);
 });

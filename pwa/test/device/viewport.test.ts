@@ -3,8 +3,9 @@
 // real pinch or resume gestures. Separation prevents a stubbed condition
 // from being mistaken for a reproduced phone gesture.
 import { test, expect, afterEach } from 'vitest';
-import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
+import { deviceStory, deviceReady, teardownLiveDeviceStory, IPHONE_11_KEYBOARD, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { EDGE_PX } from '../../src/views/session-tail.js';
 
 // A timeout can leave `deviceStory` suspended in an await before its `finally`
 // runs. This hook provides teardown then. See `live` in `screen.ts`.
@@ -110,13 +111,8 @@ runIf('the trace pane is sized by what the reader can see, not by the CSS viewpo
   });
 }, 180_000);
 
-// Use the iPhone 11 portrait keyboard height with suggestion bar. Half the
-// viewport exceeds the operator's keyboard height and tests unrealistically
-// harsh geometry.
-const IPHONE_11_KEYBOARD = 336;
-
 async function columnMetrics(screen: Screen) {
-  return screen.page.evaluate(() => {
+  return screen.page.evaluate((edge) => {
     const rect = (sel: string) => {
       const e = document.querySelector(sel);
       if (!e) throw new Error(`no ${sel} on screen`);
@@ -133,11 +129,10 @@ async function columnMetrics(screen: Screen) {
       stopBottom: rect('.stop-slot').bottom,
       tailHeight: tail.clientHeight,
       tailScrollable: tail.scrollHeight > tail.clientHeight,
-      // Match the bottom-pin tolerance used by `refreshTail`.
-      tailAtBottom: tail.scrollHeight - tail.scrollTop - tail.clientHeight < 8,
+      tailAtBottom: tail.scrollHeight - tail.scrollTop - tail.clientHeight < edge,
       visible: window.visualViewport!.height,
     };
-  });
+  }, EDGE_PX);
 }
 
 // The operator reported a header above the visible screen and a grey gap
@@ -154,7 +149,6 @@ runIf('the keyboard leaves the top anchored to the top and the sliders on the ke
     for (let i = 0; i < 30; i++) await stack.emitRecord(modelId, `line ${i}`);
     await screen.waitForText('line 29', 30_000);
 
-    // Establish full-screen anchoring before raising the keyboard.
     const rest = await columnMetrics(screen);
     expect(rest.columnTop).toBeGreaterThanOrEqual(-1);
     expect(rest.columnTop).toBeLessThanOrEqual(1);
@@ -169,7 +163,6 @@ runIf('the keyboard leaves the top anchored to the top and the sliders on the ke
     const typing = await columnMetrics(screen);
     await screen.shot('keyboard-anchored', { fullPage: false });
 
-    // Require the bar at the visible top, neither above it nor displaced below it.
     expect(
       typing.barTop,
       `the top of the screen is ${Math.round(vis.visibleTop - typing.barTop)}px beyond the top of the phone`,
@@ -182,7 +175,6 @@ runIf('the keyboard leaves the top anchored to the top and the sliders on the ke
       typing.stopBottom,
       `${Math.round(vis.visibleBottom - typing.stopBottom)}px of dead space between the sliders and the keyboard`,
     ).toBeGreaterThanOrEqual(vis.visibleBottom - 2);
-    // The controls must also remain above the keys.
     expect(
       typing.stopBottom,
       `the controls run ${Math.round(typing.stopBottom - vis.visibleBottom)}px under the keyboard`,
@@ -207,7 +199,6 @@ runIf('the keyboard leaves the top anchored to the top and the sliders on the ke
     // Dismissing the keyboard must restore full-screen anchoring.
     await screen.lowerKeyboard();
     const after = await columnMetrics(screen);
-    // Restore bottom clearance when the home indicator becomes exposed again.
     // An indicator-covered flag left set would silently remove that spacing.
     expect(
       parseFloat(await screen.computed('.stop-slot', 'padding-bottom')),

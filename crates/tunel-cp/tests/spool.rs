@@ -1,6 +1,5 @@
 use tunel_cp::spool::Spool;
 
-/// The spool creates no file when every record was delivered directly.
 #[test]
 fn a_spool_that_was_never_needed_creates_no_file() {
     let dir = tempfile::tempdir().unwrap();

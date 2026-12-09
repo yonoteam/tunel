@@ -56,6 +56,7 @@ fn app_for(dir: &Path, wg_helper_socket: PathBuf) -> tunneld::App {
         registry_path: dir.join("registry.json"),
         cp_tx,
         updater_tx,
+        deploy_decisions: Default::default(),
         direct: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         dictation_direct: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         answers: Default::default(),

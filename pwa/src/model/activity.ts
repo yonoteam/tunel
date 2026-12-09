@@ -6,6 +6,9 @@ import type { ActivityRow, DiskWarning, Transition } from './types.js';
 export interface LaunchNotice {
   readonly text: string;
   readonly key: string;
+  /** The server's words behind the notice's disclosure, when its line could
+   * not carry them. */
+  readonly detail?: string;
 }
 
 /** The state retains launch feedback across navigation until another attempt
@@ -27,7 +30,7 @@ export function applySnapshot(s: ActivityState, body: unknown): Transition<Activ
   if (!parsed.ok) {
     return {
       state: s,
-      effects: [{ kind: 'report-error', message: `the session list could not be read: ${parsed.reason}` }],
+      effects: [{ kind: 'report-error', message: `the resident list could not be read: ${parsed.reason}` }],
       ok: false,
     };
   }

@@ -35,10 +35,8 @@ use serde_json::{json, Value};
 /// git and sqlite first. Bounded, because without a bound a resident can wait
 /// indefinitely with no trace record giving the reason. A long-running call
 /// sets its own deadline through `request_within` rather than changing this
-/// value. Only this file's tests use it: every caller in `session` sets its
-/// own deadline. The `dead_code` allow is on this item rather than on the
-/// module, so the first non-test use requires removing it.
-#[cfg_attr(not(test), allow(dead_code))]
+/// value.
+#[cfg(test)]
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// One outstanding request and what to do with its reply.
@@ -85,17 +83,11 @@ impl<W: Write> Rpc<W> {
         }
     }
 
-    /// Sends a request with the default deadline and returns the id its reply
-    /// will carry.
-    ///
-    /// Only this file's tests call it, as [`DEFAULT_DEADLINE`] explains.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn request(&mut self, method: &str, params: Value) -> anyhow::Result<u64> {
         self.request_within(method, params, DEFAULT_DEADLINE)
     }
 
-    /// Sends a request with the deadline `within` and returns the id its reply
-    /// will carry.
     pub fn request_within(
         &mut self,
         method: &str,
@@ -156,8 +148,6 @@ impl<W: Write> Rpc<W> {
         self.write_line(&json!({ "id": id, "error": { "code": code, "message": message } }))
     }
 
-    /// Removes and returns the outstanding request a reply belongs to.
-    ///
     /// A `None` result means no request is waiting on that id: the reply arrived after
     /// its request had been swept as expired, or it answers a request this
     /// client never sent. The caller reports either case rather than acting
@@ -187,9 +177,9 @@ impl<W: Write> Rpc<W> {
             .collect()
     }
 
-    /// The number of requests still waiting for a reply. Only this file's
-    /// tests call it, to check the outstanding map against what was sent.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The number of requests still waiting for a reply, which the tests check
+    /// against what was sent.
+    #[cfg(test)]
     pub fn outstanding(&self) -> usize {
         self.outstanding.len()
     }
@@ -209,8 +199,6 @@ impl<W: Write> Rpc<W> {
         self.outstanding.values().any(|p| p.method == method)
     }
 
-    /// Writes one message as one line and flushes it.
-    ///
     /// The `jsonrpc` key is deliberately absent: this server omits it, and its
     /// own documentation says to omit it.
     fn write_line(&mut self, message: &Value) -> anyhow::Result<()> {
@@ -220,8 +208,6 @@ impl<W: Write> Rpc<W> {
     }
 }
 
-/// Inserts `params` unless it is null.
-///
 /// Several methods on this protocol declare their params as `undefined`, which
 /// on the wire is an absent key, not a null one. The server refuses a null
 /// where it expects a struct with a type error.
@@ -236,8 +222,10 @@ fn insert_params(message: &mut serde_json::Map<String, Value>, params: Value) {
 /// This client sends numbers, and the server was measured to echo them as
 /// numbers. A string spelling the same number is accepted too: `RequestId` is
 /// `string | number` on this protocol, and refusing the string form would drop
-/// every reply from a build that uses it, with no error reported.
-fn our_id(id: &Value) -> Option<u64> {
+/// every reply from a build that uses it, with no error reported. The session
+/// reads ids with this function too: an id that resolved a request here and
+/// not there would lose the state stored against that request.
+pub(super) fn our_id(id: &Value) -> Option<u64> {
     match id {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => s.parse().ok(),
@@ -256,6 +244,10 @@ pub enum Incoming {
         id: Value,
         code: i64,
         message: String,
+        /// The error's `data`, `Null` when absent. Codex puts its structured
+        /// reason here (`codexErrorInfo`), which the message alone does not
+        /// always carry.
+        data: Value,
     },
     Notification {
         method: String,
@@ -274,8 +266,6 @@ pub enum Incoming {
     },
 }
 
-/// Classifies one line of app-server output.
-///
 /// **The order of the checks is what matters in this function.** A line with
 /// both `method` and `id` is a request the server is blocked on, and `method`
 /// alone is a notification. With the checks reversed, a server request is
@@ -313,6 +303,7 @@ pub fn classify(line: &str) -> Incoming {
                 // Without a `message`, the whole error object is reported, so a
                 // reader sees whatever the server sent.
                 .unwrap_or_else(|| error.to_string()),
+            data: error.get("data").cloned().unwrap_or(Value::Null),
         };
     }
     if let Some(result) = message.get("result") {
@@ -357,7 +348,9 @@ mod tests {
         // reading of the probe concluded it was absent.
         let line = r#"{"error":{"code":-32600,"message":"Invalid request"},"id":8}"#;
         match classify(line) {
-            Incoming::Failure { id, code, message } => {
+            Incoming::Failure {
+                id, code, message, ..
+            } => {
                 assert_eq!(id, json!(8));
                 assert_eq!(code, -32600);
                 assert_eq!(message, "Invalid request");

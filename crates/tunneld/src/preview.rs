@@ -619,7 +619,6 @@ struct OneFdCmsg([u8; ONE_FD_CMSG_BYTES]);
 
 const _: () = assert!(std::mem::align_of::<libc::cmsghdr>() <= 8);
 
-/// Refuse if the platform's ancillary space exceeds the fixed buffer.
 fn one_fd_cmsg_space() -> io::Result<usize> {
     // SAFETY: `CMSG_SPACE` is const arithmetic over its argument — it reads no
     // memory and dereferences nothing. It is `unsafe` only because libc emits

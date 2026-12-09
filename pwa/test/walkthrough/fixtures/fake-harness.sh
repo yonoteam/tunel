@@ -77,6 +77,16 @@ for arg in "$@"; do
     _prev="$arg"
 done
 
+# `--replay-user-messages`, which the shim passes only where echo acceptance
+# is on: Claude then writes every line it reads on stdin back to stdout as a
+# `type:"user"` record with the same `message`, `parent_tool_use_id: null`
+# and `isReplay: true` (measured on 2.1.332, 30 November 2026). Read off argv
+# for the same reason `--model` is: it is the flag the shim actually passes.
+REPLAY_INPUT=0
+for arg in "$@"; do
+    if [ "$arg" = "--replay-user-messages" ]; then REPLAY_INPUT=1; fi
+done
+
 # The stack id prevents collisions across walkthrough stacks, and this
 # process suffix prevents two independent residents in the same stack from
 # accidentally sharing one fake transcript. A resumed terminal must keep the
@@ -93,10 +103,21 @@ done
 DOT_PNG='iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC'
 
 # `opus` -> `claude-opus-5`. The harness answers in full ids and is switched by
-# aliases, which is exactly why no row in the model sheet is ever ticked for
-# this harness — the sheet ticks only where the two strings are equal, and here
-# they never are. A name that already looks like an id is reported unchanged.
+# aliases, so the reported id never equals the alias that was asked for. A
+# name that already looks like an id is reported unchanged.
+#
+# `FAKE_CLAUDE_RESOLVED_MODELS=1` reports each alias as the `resolvedModel`
+# Claude 2.1.332's catalogue gives it (the catalogue `list_models` answers
+# below), so `opus` runs `claude-opus-5-5` and the sheet can name it Opus 5.5.
 reported_model() {
+    if [ "${FAKE_CLAUDE_RESOLVED_MODELS:-}" = "1" ]; then
+        case "$1" in
+            opus) printf 'claude-opus-5-5'; return ;;
+            sonnet) printf 'claude-sonnet-5-5'; return ;;
+            haiku) printf 'claude-haiku-5-5'; return ;;
+            fable) printf 'claude-fable-5-2'; return ;;
+        esac
+    fi
     case "$1" in
         claude-*) printf '%s' "$1" ;;
         *) printf 'claude-%s-5' "$1" ;;
@@ -105,6 +126,14 @@ reported_model() {
 
 # `sonnet` -> `Sonnet 5`: the display name the measured answer quotes back.
 display_model() {
+    if [ "${FAKE_CLAUDE_RESOLVED_MODELS:-}" = "1" ]; then
+        case "$1" in
+            opus) printf 'Opus 5.5'; return ;;
+            sonnet) printf 'Sonnet 5.5'; return ;;
+            haiku) printf 'Haiku 5.5'; return ;;
+            fable) printf 'Fable 5.2'; return ;;
+        esac
+    fi
     case "$1" in
         opus) printf 'Opus 5' ;;
         sonnet) printf 'Sonnet 5' ;;
@@ -163,6 +192,13 @@ emit_permission_request() {
     printf '{"type":"control_request","request_id":"walkthrough-req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"echo the-command-in-question"},"description":"Say hi","decision_reason_type":"rule","tool_use_id":"toolu_1"}}\n'
 }
 
+# The same request, with an always-allow rule offered and
+# `suppress_always_allow_rule: true`: Claude says it will not save that rule
+# if the answer carries it, so the phone must not offer it.
+emit_permission_request_without_rule() {
+    printf '{"type":"control_request","request_id":"walkthrough-req-7","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"echo the-command-in-question"},"description":"Say hi","decision_reason_type":"rule","tool_use_id":"toolu_7","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"echo:*"}],"behavior":"allow","destination":"localSettings"}],"suppress_always_allow_rule":true}}\n'
+}
+
 # Answers this shim's own `get_context_usage` poll — see the header for why
 # this is opt-in. The four numbers a sheet needs, plus `isAutoCompactEnabled`,
 # which governs whether the fifth (the threshold) means anything at all
@@ -214,7 +250,11 @@ emit_compact() {
     # draws as "unrecognised record": a fixture that omits it puts a defect on
     # the screen in every transcript, which no assertion here was looking at.
     # It was found by opening a screenshot.
-    printf '%s\n' '{"type":"result","subtype":"success","result":"Compacted","duration_ms":51259}'
+    # Claude since then also names the command: the live compaction of 27
+    # November 2026 ended with `"local_command": "compact"` and an empty
+    # `result`, and the conversation draws nothing for that record, because
+    # the compaction's own bubble says it.
+    printf '%s\n' '{"type":"result","subtype":"success","result":"","local_command":"compact","duration_ms":51259}'
 }
 
 # The measured answer to a `/model <name>` message: an assistant message and a
@@ -305,6 +345,14 @@ handle_line() {
             respond_usage "$line"
             return 0
             ;;
+        # The launch picker's catalogue request (`launch_models/claude.rs`),
+        # sent the same way on the same lean start. Answered with Claude
+        # 2.1.332's measured catalogue, the one the control plane's own tests
+        # read, so the wheel shows its display names.
+        *'"subtype":"list_models"'*)
+            cat "$(dirname "$0")/../../../../crates/tunel-cp/tests/fixtures/claude-catalog-2.1.332.json"
+            return 0
+            ;;
         *'"subtype":"get_context_usage"'*)
             # See the header: unanswered unless a story opts in, so every
             # existing story keeps seeing exactly nothing in reply to a poll
@@ -315,13 +363,19 @@ handle_line() {
             return 0
             ;;
     esac
+    # The replayed copy of a line read on stdin, written before the line is
+    # acted on, as Claude does under `--replay-user-messages`.
+    if [ "$REPLAY_INPUT" = "1" ] && [[ "$line" == *'"type":"user"'* ]]; then
+        printf '%s,"parent_tool_use_id":null,"isReplay":true}\n' "${line%\}}"
+    fi
     text=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
     if [ -z "$text" ]; then return 0; fi
     if [ -n "${FAKE_CLAUDE_SYNTHETIC_MCP_CALLER:-}" ] && [[ "$text" == *'Fixture coordinator message:'* ]]; then
         # The exact user record is the fake harness's deterministic receipt
         # that it accepted the coordinator injection. The shim consumes it as
         # the matching ResidentMessageOutcome rather than tracing it twice.
-        printf '%s\n' "$line"
+        # Under `--replay-user-messages` the replayed copy above is that echo.
+        if [ "$REPLAY_INPUT" != "1" ]; then printf '%s\n' "$line"; fi
         printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Fixture coordinator message received"}]}}\n'
         printf '%s\n' '{"type":"result","subtype":"success","result":"Fixture coordinator message received","duration_ms":12}'
         return 0
@@ -337,7 +391,7 @@ handle_line() {
         # Return the exact incoming user line so the real Claude shim records
         # the transport-accepted coordinator outcome, then reply over the
         # separate real MCP relay and require the real server's accepted ack.
-        printf '%s\n' "$line"
+        if [ "$REPLAY_INPUT" != "1" ]; then printf '%s\n' "$line"; fi
         node "$FAKE_CLAUDE_SYNTHETIC_MCP_CALLER" reply_message "$reply_args" --require-accepted-message >/dev/null
         printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Fixture reply to exchange %s accepted"}]}}\n' "$exchange_id"
         printf '%s\n' '{"type":"result","subtype":"success","result":"Fixture coordinator reply accepted","duration_ms":12}'
@@ -456,6 +510,19 @@ handle_line() {
                 printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}\n'
             done
             ;;
+        *work-quietly*)
+            # Progress reported the way a live Claude Code session does
+            # between replies: hundreds of `task_progress` records, none of
+            # which draws a row, then one reply. No `task_id`, so the shim
+            # keeps them on the conversation's own channel rather than
+            # attributing them to a sub-agent. More quiet
+            # records than the phone's per-channel cache holds, so a phone
+            # that was away while they arrived holds almost nothing readable.
+            for n in $(seq -w 1 600); do
+                printf '{"type":"system","subtype":"task_progress","description":"step-%s","session_id":"%s"}\n' "$n" "$SESSION_ID"
+            done
+            printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"quiet-work-done"}]}}\n'
+            ;;
         *say-a-long-token*)
             # The defect the operator actually reported, at the size it
             # actually occurs: a signed URL, an encoded blob, a long path.
@@ -481,6 +548,12 @@ handle_line() {
             # parses it). A story that needs a disclosure on a live trace has
             # no other way to get one — the echo below only ever produces text.
             printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}\n'
+            ;;
+        *ask-without-a-rule*)
+            # A permission request offering a rule Claude says it will not
+            # save.
+            emit_permission_request_without_rule
+            await_decision
             ;;
         *ask-permission*)
             # Asks, and then stops. The echo at the bottom of this function is

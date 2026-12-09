@@ -1,19 +1,14 @@
 // @vitest-environment jsdom
 //
-// The store drops a channel's oldest records past `trace_cap_bytes` to bound disk use
-// without stopping the resident. The gap marker reports unavailable records.
-//
-// Pagination into an evicted sequence span receives an empty page. The app must terminate
-// it in `advance` in `conn-gap.ts`, rather than repeatedly requesting data that no longer
-// exists. These stories verify that behavior against a real evicting store. Separate
-// files let vitest run stories in parallel.
+// A front-evicted span can vanish after the phone opens. A correlated
+// empty read of the remaining older interval confirms the available start.
 import { test, expect } from 'vitest';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { binariesBuilt, type Stack } from './server.js';
+import { binariesBuilt, channelFile, type Stack } from './server.js';
 import { story } from './story.js';
-import { testWindow } from '../helpers/test-window.js';
 import { Phone } from './phone.js';
+import { added, demand, keys, start } from './history-demand.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
@@ -30,14 +25,9 @@ function say(phone: Phone, text: string): void {
   phone.slide('[data-send]');
 }
 
-/** Inspect the server's trace file independently of the phone's cached view. Channel
- * filenames percent-encode bytes outside `[A-Za-z0-9_-]`, making the slash in
- * `trace/<model_id>` become `%2F`. */
-function storeHolds(stack: Stack): { bytes: number; lo: number; hi: number; records: number } {
-  const traces = path.join(stack.dir, 'traces');
-  const name = readdirSync(traces).find((f) => f.startsWith('trace%2F'));
-  if (name === undefined) throw new Error('the resident has not written a trace yet');
-  const file = path.join(traces, name);
+/** Inspect the server's trace file independently of the phone's cached view. */
+function storeHolds(stack: Stack, modelId: string): { bytes: number; lo: number; hi: number; records: number } {
+  const file = channelFile(path.join(stack.dir, 'traces'), `trace/${modelId}`);
   const seqs = readFileSync(file, 'utf8')
     .split('\n')
     .filter((l) => l.length > 0)
@@ -82,10 +72,10 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
     // 600-record fixture exceeds the configured cap several times.
     await first.until(
       'the store comes down to its cap',
-      () => storeHolds(stack).bytes <= CAP,
+      () => storeHolds(stack, modelId).bytes <= CAP,
       20000,
     );
-    const held = storeHolds(stack);
+    const held = storeHolds(stack, modelId);
     expect(held.lo, 'nothing was evicted, so the rest of this proves nothing')
       .toBeGreaterThan(1);
     expect(held.records, 'less than an opening tail survived, so no marker can appear')
@@ -106,47 +96,22 @@ runIf('a conversation outgrows the store, and the walk into what is gone stops',
     // The store has evicted the beginning, rather than merely leaving it outside the
     // rendered tail.
     expect(second.screen()).not.toContain('record-001');
-    expect(second.$('.gapmark'), 'the phone was not told anything is missing').toBeTruthy();
+    expect(start(second)).toBe(false);
 
     // A record larger than the cap evicts all preceding records in one append, making the
-    // marker refer entirely to unavailable history.
-    const topBefore = storeHolds(stack).hi;
+    // opening range refer entirely to unavailable history.
+    const topBefore = storeHolds(stack, modelId).hi;
     say(second, 'say-something-enormous');
     await second.until(
       'the store has evicted past everything the marker names',
-      () => storeHolds(stack).lo > topBefore,
+      () => storeHolds(stack, modelId).lo > topBefore,
       60000,
     );
 
-    // Every range request the app sends passes through `requestRange`, so counting its
-    // calls covers all retries without changing their behavior. Retrying an empty page
-    // indefinitely would make this count keep increasing.
-    let asks = 0;
-    second.asThisDevice((conn) => {
-      const conn_ = conn as unknown as {
-        requestRange: (c: string, f: number, t: number, p?: number) => void;
-      };
-      const real = conn_.requestRange.bind(conn_);
-      conn_.requestRange = (c, f, t, p): void => {
-        asks += 1;
-        real(c, f, t, p);
-      };
-    });
-
-    // Either offered expansion control must terminate when its range has been evicted.
-    const control = second.$('[data-expand-all]') ?? second.$('[data-expand-some]');
-    expect(control, 'the marker offered nothing to tap').toBeTruthy();
-    second.tap(second.$('[data-expand-all]') ? '[data-expand-all]' : '[data-expand-some]');
-
-    // Allow requests until an empty response establishes that the span is unavailable.
-    // After that response, retries must stop across further heartbeats.
-    await testWindow(1000, 'a bounded walk has done all its asking inside this');
-    const afterOneSecond = asks;
-    expect(afterOneSecond, 'the tap started no walk at all').toBeGreaterThan(0);
-    await testWindow(3000, 'nothing may ask again in this');
-    expect(asks, 'the walk into an evicted span never stopped asking').toBe(afterOneSecond);
-    expect(asks, 'the walk asked far more times than a bounded walk could')
-      .toBeLessThan(10);
+    const boundary = keys(second);
+    demand(second);
+    await added(second, boundary);
+    expect(start(second), 'an empty correlated interval confirms the retained floor').toBe(true);
 
     // An unavailable history range must not prevent reading retained conversation text.
     expect(second.screen()).toContain('BEGIN-');

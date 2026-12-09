@@ -1,5 +1,5 @@
 import { PROTO_V, type Frame } from './wire.js';
-import { correlate } from './conn-correlate.js';
+import { correlate, PendingRequests } from './conn-correlate.js';
 import type { ConnCore } from './conn-core.js';
 import { signedBody, hex } from './identity.js';
 import { loadDeployKey } from './store.js';
@@ -10,6 +10,7 @@ import { parseDeployCard, parseDeployFingerprint, parseRootCard, parseRootResult
 /** Deploy cards, root commands and the deploy key: enrolment, the
  * fingerprint answer, deploy and root responses, and the deploy commit. */
 export class ConnDeploy {
+  private readonly declines = new PendingRequests<string, string>();
   // Keep only the newest enrolment nonce so an older fingerprint cannot
   // update a new attempt. This connection has no enrolment timer: the
   // app owns its deadline and the ceremony's empty/pending presentation.
@@ -32,6 +33,40 @@ export class ConnDeploy {
   private rootResponseTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly core: ConnCore) {}
+
+  async sendDeployDecline(requestId: string): Promise<boolean> {
+    if (!this.core.transport || !this.core.session) return false;
+    const nonce = hex(crypto.getRandomValues(new Uint8Array(8)));
+    this.declines.arm(nonce, requestId,
+      setTimeout(() => this.expireDeployDecline(nonce), this.core.approvalAckTimeoutMs));
+    try {
+      this.core.txSend({ op: 'send_frame', frame: {
+        v: PROTO_V, channel: 'update', seq: 0, ts: this.core.now(),
+        type: 'deploy_decline', content_type: 'application/json', body: { request_id: requestId, nonce },
+      } });
+      return true;
+    } catch {
+      this.declines.cancel(nonce);
+      return false;
+    }
+  }
+
+  noteDeclineAnswer(frame: Frame): boolean {
+    if (frame.channel !== 'update' || frame.type !== 'deploy_decline_answer') return false;
+    const b = frame.body as { nonce?: unknown; request_id?: unknown; result?: unknown } | null;
+    if (!b || typeof b.nonce !== 'string' || typeof b.request_id !== 'string'
+      || (b.result !== 'cancelled' && b.result !== 'refused')) return true;
+    const requestId = this.declines.take(b.nonce, id => id === b.request_id);
+    if (requestId !== undefined) this.core.emit({ kind: 'deploy-decline-answer', requestId, result: b.result });
+    return true;
+  }
+
+  expireDeployDecline(nonce: string): boolean {
+    const requestId = this.declines.take(nonce);
+    if (requestId === undefined) return false;
+    this.core.emit({ kind: 'deploy-decline-answer', requestId, result: 'unanswered' });
+    return true;
+  }
 
   /** Send a deploy commit only when the model's `commitSaw` permits it.
    * This unsigned body names the request, while `tunneld` stamps the
@@ -67,8 +102,7 @@ export class ConnDeploy {
   }
 
   /** The deploy-card parser keeps the latest parsed identity for signing
-   * received hash and serial rather than caller-supplied values. An unreadable
-   * card leaves the previous identity unchanged. */
+   * received hash and serial rather than caller-supplied values. */
   noteDeployCard(frame: Frame): void {
     const parsed = parseDeployCard(frame.body);
     if (!parsed.ok) return;
@@ -78,7 +112,7 @@ export class ConnDeploy {
   }
 
   /** The root-card parser retains a parsed root command and directory.
-   * Invalid cards leave the previous card unchanged. Conflicting contents under the current
+   * Conflicting contents under the current
    * request id invalidate both versions and reject that id, matching the
    * model's removal of the card from view. */
   noteRootCard(frame: Frame): void {
@@ -100,7 +134,6 @@ export class ConnDeploy {
     return held !== null && command.request_id !== this.distrustedRootId && sameRootCommand(held, command);
   }
 
-  /** Settle only this device's pending response for the result's request. */
   noteRootResult(frame: Frame): void {
     const parsed = parseRootResult(frame.body);
     if (!parsed.ok) return;
@@ -268,6 +301,7 @@ export class ConnDeploy {
   }
 
   dispose(): void {
+    this.declines.cancelAll();
     this.settleRootResponse();
     this.pendingDeployEnrolls.clear();
   }

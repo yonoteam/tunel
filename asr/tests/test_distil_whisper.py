@@ -27,9 +27,17 @@ class FakeNumpy(types.SimpleNamespace):
         return FakeArray(bytes(pcm))
 
 
+class FakeTokenizer:
+    """One token per whitespace-separated word."""
+    def encode(self, text, add_special_tokens=True):
+        assert add_special_tokens is False
+        return types.SimpleNamespace(ids=text.split())
+
+
 class FakeModel:
     init = None
     call = None
+    hf_tokenizer = FakeTokenizer()
     def __init__(self, *args, **kwargs):
         type(self).init = (args, kwargs)
     def transcribe(self, audio, **kwargs):
@@ -68,8 +76,8 @@ class DistilTest(unittest.TestCase):
         self.assertEqual(FakeModel.init, ((str(root),), {"device": "cuda", "compute_type": "int8_float16", "num_workers": 1}))
         audio, kwargs = FakeModel.call
         self.assertIsInstance(audio, FakeArray)
-        self.assertEqual(kwargs, {"language": "en", "beam_size": 1,
-                                  "initial_prompt": "left words", "hotwords": "math src/lib"})
+        # The text around the caret is never passed as a prompt.
+        self.assertEqual(kwargs, {"language": "en", "beam_size": 1, "hotwords": "math src/lib"})
         self.assertEqual(result.text, " words")
         self.assertEqual(result.segments[0].end_ms, 1250)
         decoder.assert_not_called()
@@ -99,8 +107,32 @@ class DistilTest(unittest.TestCase):
             backend = DistilWhisperBackend(root, lock)
             backend.transcribe(memoryview(b"\0\0"), DecodeContext("x" * 5000, "suffix", ("y" * 200,)), True)
         self.assertEqual(FakeModel.call[1]["beam_size"], 5)
-        self.assertLessEqual(len(FakeModel.call[1]["initial_prompt"].encode()), 4096)
+        self.assertNotIn("initial_prompt", FakeModel.call[1])
         self.assertLessEqual(len(FakeModel.call[1]["hotwords"].encode()), 8192)
+        temp.cleanup()
+
+    def test_vocabulary_stays_within_a_quarter_of_the_decoder_window(self):
+        # The largest vocabulary the protocol admits: whole terms are kept in
+        # order until the next one would pass the budget, so speech keeps
+        # three quarters of Whisper's window.
+        temp, root, lock = self.model_dir(); np = FakeNumpy()
+        modules = self.modules(np)
+        vocabulary = tuple(f"term{i} two" for i in range(128))
+        with patch("tunel_asr.distil_whisper.import_module", side_effect=modules.__getitem__):
+            backend = DistilWhisperBackend(root, lock)
+            backend.transcribe(memoryview(b"\0\0"), DecodeContext("left " * 800, "", vocabulary), False)
+        hotwords = FakeModel.call[1]["hotwords"]
+        self.assertEqual(len(hotwords.split()), 112)
+        self.assertEqual(hotwords, " ".join(vocabulary[:56]))
+        temp.cleanup()
+
+    def test_no_vocabulary_sends_no_hotwords(self):
+        temp, root, lock = self.model_dir(); np = FakeNumpy()
+        modules = self.modules(np)
+        with patch("tunel_asr.distil_whisper.import_module", side_effect=modules.__getitem__):
+            backend = DistilWhisperBackend(root, lock)
+            backend.transcribe(memoryview(b"\0\0"), DecodeContext("left", "", ()), False)
+        self.assertIsNone(FakeModel.call[1]["hotwords"])
         temp.cleanup()
 
     def test_verification_rejects_extra_missing_symlink_and_hash_before_constructor(self):

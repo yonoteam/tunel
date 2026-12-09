@@ -221,9 +221,7 @@ impl Cp {
                 proto::frame::now_ms(),
             )?;
         for model_id in model_ids {
-            self.trace.forget_context_usage(model_id);
-            self.trace.forget_harness_model(model_id);
-            self.trace.clear_settling(model_id);
+            self.trace.forget_resident_state(model_id);
         }
         daemon
             .retirement()
@@ -429,9 +427,7 @@ impl Cp {
                         )?;
                 }
                 crate::retirement::RetirementPhase::RegistryRemoved => {
-                    self.trace.forget_context_usage(model_id);
-                    self.trace.forget_harness_model(model_id);
-                    self.trace.clear_settling(model_id);
+                    self.trace.forget_resident_state(model_id);
                     daemon
                         .retirement()
                         .lock()
@@ -736,9 +732,7 @@ impl Cp {
             self.drop_pending_approvals(model_id);
             self.store.remove_channel(&format!("trace/{model_id}"))?;
             self.registry.with(|registry| registry.remove(model_id))?;
-            self.trace.forget_context_usage(model_id);
-            self.trace.forget_harness_model(model_id);
-            self.trace.clear_settling(model_id);
+            self.trace.forget_resident_state(model_id);
         }
         // The next activity-map fold clears any observation for the removed
         // record.

@@ -149,20 +149,19 @@ export type OpenedFrom =
   | { readonly kind: 'chat' }
   | { readonly kind: 'file'; readonly path: string }
   | { readonly kind: 'app' };
+export type Origin = Exclude<OpenedFrom, { readonly kind: 'app' }>;
 
-/** Where a leave from the editor goes once the save, if any, has ended.
- * A `file` target may say whether the new file opens on its rendered view. */
+/** Where a leave from the editor goes once the save, if any, has ended. */
 export type LeaveTarget =
   | { readonly kind: 'back' }
-  | { readonly kind: 'forward' }
   | { readonly kind: 'chat' }
   | { readonly kind: 'resident'; readonly modelId: string }
-  | { readonly kind: 'file'; readonly path: string; readonly rendered?: boolean }
+  | { readonly kind: 'open'; readonly path: string; readonly from: Origin; readonly screen: string }
   | { readonly kind: 'rendered' }
   /** The app view's Back while its source is in the editor: stop the app. */
   | { readonly kind: 'close-app' }
   /** A path typed into the file screen's path field: the explorer opens it. */
-  | { readonly kind: 'path'; readonly path: string }
+  | { readonly kind: 'path'; readonly path: string; readonly screen: string }
   /** The app is hidden or about to reload: save, and stay on the file. */
   | { readonly kind: 'stay' };
 
@@ -191,7 +190,6 @@ export interface EditorDoc {
   readonly loaded: string;
   /** UTF-8 bytes of `loaded`: the offset of the next window. */
   readonly bytes: number;
-  /** Every byte has arrived. */
   readonly complete: boolean;
   /** A later window was refused. The file is read-only from then on and
    * is never saved, because a save would write a truncated file. */
@@ -247,6 +245,7 @@ export interface EditorDoc {
 /** One ask for a PDF to draw in the in-app viewer. */
 export interface PdfAsk {
   readonly token?: string;
+  readonly refused?: string;
   readonly unanswered?: true;
 }
 
@@ -263,21 +262,26 @@ export interface FilesState {
   readonly file?: FileSpanState;
   readonly truncated?: number;
   readonly error?: string;
+  readonly errorDetail?: string;
   readonly loading?: boolean;
   /** Recheck a resolved link, then its parents if needed. Preserve the initial
    * refusal when a parent folder listing succeeds. */
-  readonly pathLink?: { readonly path: string; readonly error?: string };
+  readonly pathLink?: { readonly path: string; readonly error?: string; readonly errorDetail?: string };
   /** The reader shows a file the editor would not take. Back from it returns
    * where the file was opened from, with the files below it, and closes the
    * listing when it was made only to hold this reader. */
   readonly readerReturn?: {
-    readonly from: OpenedFrom;
+    readonly from: Origin;
     readonly stack: NavigationState['fileStack'];
     readonly createdListing: boolean;
   };
-  /** A path typed into a path field, waiting for its answer. A text file
-   * the editor takes opens in the editor rather than the reader. */
-  readonly typed?: string;
+  /** A typed path awaiting its answer and the screen it may open. Preserve
+   * the file left behind so Back can reopen it after the answer. */
+  readonly typed?: {
+    readonly path: string;
+    readonly screen: string;
+    readonly left?: { readonly path: string; readonly stack: NavigationState['fileStack'] };
+  };
 }
 
 /** Preview state is readonly and independent of the view module, with
@@ -285,11 +289,13 @@ export interface FilesState {
  * The listing supplies `path` and `total` for display before an answer. Replies
  * contain neither. The server supplies `token` and content-derived `kind`
  * together. The token authorizes fetching that document.
- * Local size rejection sets `refused` without a send. Remote failures set
- * `unanswered`, since no preview-specific refusal details reach this state. */
+ * Local size rejection and correlated server refusals set `refused`.
+ * A lost answer or generic refusal from an older server sets `unanswered`. */
 export interface PreviewState {
   readonly modelId: string;
   readonly path: string;
+  readonly from: Origin;
+  readonly checking?: true;
   readonly total?: number;
   readonly kind?: string;
   readonly token?: string;
@@ -310,7 +316,7 @@ export type AppBoundaryReason = Extract<ConnEvent, { kind: 'app-refused-boundary
  * Keep `refused`, `boundary`, and `unanswered` mutually exclusive and clear
  * them on a new open attempt. They distinguish app refusals, boundary
  * refusals, and missing responses.
- * Retain the `returnTo` screen underneath for Back without a request. The
+ * Keep the file's `from` origin for Back through the unified file route. The
  * `path` names the tapped page or a folder's `tunel-app.toml`. A present
  * `source` reads that file in the reader over the hidden, still-loaded app,
  * for a file the editor would not take. */
@@ -321,11 +327,12 @@ export interface AppScreenState {
   readonly openNonce: string;
   readonly name?: string;
   readonly origin?: string;
+  readonly manifest?: boolean;
   readonly refused?: { readonly reason: AppRefusal; readonly detail?: string };
   readonly boundary?: AppBoundaryReason;
   readonly unanswered?: true;
   readonly generation: number;
-  readonly returnTo: 'files' | 'preview';
+  readonly from: Origin;
   readonly source?: AppSourceState;
 }
 
@@ -346,8 +353,9 @@ export interface AppSourceState {
  * The explorer overlays `openModel`, retaining the conversation for Back.
  * Discard its listing on close but persist its path outside this state, so
  * reopening reads the same location afresh.
- * Preview overlays the retained explorer listing. Store it beside `files`,
- * not within it, so a late folder response cannot remove an open document. */
+ * File screens retain their origin: conversation, listing, or stacked file.
+ * Preview lives beside `files`, so a late folder response cannot remove an
+ * open document. */
 export interface NavigationState {
   readonly openModel: string | null;
   /** Route state holds the Conversation/Spawned selection so refreshes
@@ -367,7 +375,7 @@ export interface NavigationState {
   readonly browsing: BrowseView | null;
   readonly files: FilesState | null;
   readonly preview: PreviewState | null;
-  /** Frame the app over its retained `returnTo` screen. */
+  /** Frame the app while retaining its originating file or listing. */
   readonly app?: AppScreenState;
   /** The field tracks a closed Source's pending read. Drop its answer, deadline, and
    * queued follow-up instead of replacing the explorer listing with a reader.
@@ -395,21 +403,10 @@ export interface NavigationState {
 }
 
 // Trace metadata lives in this model. Frames remain in the bounded, evicting
-// `TraceCache` outside it. Track gaps per channel. Key `harnessModels` by bare
+// `TraceCache` outside it. Key `harnessModels` by bare
 // model id to match render lookups. Readonly collections reject in-place
 // mutations in transitions and require new maps for updates.
-export interface Gap {
-  readonly channel: string;
-  readonly from: number;
-  readonly to: number;
-  readonly count: number;
-}
-
 export interface TraceState {
-  /** The map tracks gaps independently so a `control` heartbeat sequence jump cannot
-   * replace the open trace's missing-history marker. Match `Conn`'s per-channel
-   * gap tracking. */
-  readonly gaps: ReadonlyMap<string, Gap>;
   readonly harnessModels: ReadonlyMap<string, string>;
   readonly coordinatorMessages: ReadonlyMap<string, CoordinatorProjection>;
   /** Owners with unidentified-channel content other than `tool_progress`
@@ -627,13 +624,12 @@ export type Effect =
   // Fold the page into the screen according to the request's cursor kind.
   | { kind: 'found-page'; answer: FoundAnswer }
   | { kind: 'found-silence'; foundId: string }
-  // Request history when the reader reaches the top with no request
-  // pending, or when a queued history request is released.
-  | { kind: 'found-history-wanted'; foundId: string }
   | { kind: 'subscribe'; channel: string; mode: 'live' | 'from-zero' }
   | { kind: 'report-error'; message: string }
   // Use the `send-` prefix consistently for outbound request effects.
   | { kind: 'send-browse'; path: string }
+  // Returning to a chat refetches each record that was shown as unjoined.
+  | { kind: 'refetch-unjoined'; modelId: string }
   | { kind: 'send-finished-list'; parentId: string; topId: string; after?: string }
   | { kind: 'send-finished-ids'; topId: string; ids: readonly string[] }
   // An absent offset lets the server resolve either a directory or file.
@@ -671,11 +667,6 @@ export type Effect =
   | { kind: 'save-explorer-location'; modelId: string; path: string }
   // Remove persisted explorer references when their session is removed.
   | { kind: 'forget-explorer-location'; modelId: string }
-  // Emit `reserve-cache` before `expand-gap`. Pagination fetches oldest-first,
-  // so front eviction can discard fetched pages as subsequent pages arrive.
-  // Reserve once per expansion, not once per page. See `expandGap` in `model/trace.ts`.
-  | { kind: 'reserve-cache'; channel: string; count: number }
-  | { kind: 'expand-gap'; channel: string; limit?: number }
   // Return the synchronously minted nonce to the caller for chat correlation.
   // See `perform`'s overload in `app.ts`.
   | { kind: 'send-chat'; modelId: string; text: string; nativeGeneration?: number }

@@ -272,7 +272,7 @@ if [ -n "$THROWAWAY" ]; then
         echo "       $RUN_OUT"
     fi
 
-    # Require failure with insufficient capabilities. Unrestricted root would
+    # Unrestricted root would
     # pass the positive checks even if the manager never applied the set.
     echo "-- the same two syscalls under the set that shipped broken"
     rm -f "$PROBE_SOCK"

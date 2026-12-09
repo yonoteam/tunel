@@ -13,8 +13,8 @@ use proto::link::{CpToTun, TunToCp};
 use proto::testing::{wait, wait_past, PROCESS_START};
 use tunel_cp::testing::{CollectedLink, CpBuilder};
 use tunel_cp::usage::{
-    cache_ms_for, check_all, parse_claude_usage, parse_codex_rate_limits, HarnessLimits,
-    UsageProbeConfig, Window, CACHE_MS,
+    cache_ms_for, check_all, error_sentence, parse_claude_usage, parse_codex_rate_limits,
+    HarnessLimits, UsageProbeConfig, Window, CACHE_MS,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -98,7 +98,7 @@ fn usage_a_refusal_from_either_harness_is_an_error_and_no_window() {
     // without a weekly window.
     assert_eq!(
         claude.error.as_deref(),
-        Some("Claude Code couldn't report its limits: not supported")
+        Some("Claude couldn't report its limits: not supported")
     );
     assert_eq!((claude.weekly, claude.five_hour), (None, None));
     let codex = parse_codex_rate_limits(&serde_json::json!({
@@ -124,7 +124,7 @@ fn usage_an_answer_with_no_weekly_window_says_so_rather_than_drawing_a_number() 
     assert_eq!(claude.weekly, None);
     assert_eq!(
         claude.error.as_deref(),
-        Some("Claude Code doesn't report a weekly limit for this account.")
+        Some(error_sentence::NO_WEEKLY_LIMIT)
     );
 }
 
@@ -287,12 +287,36 @@ fn usage_a_harness_that_is_not_installed_says_so() {
     );
     let got = check_all(&cfg, real_clock);
     for (name, h, said) in [
-        ("claude", &got.claude_code, "Claude Code isn't installed."),
-        ("codex", &got.codex, "Codex isn't installed."),
+        ("claude", &got.claude_code, error_sentence::NOT_INSTALLED),
+        ("codex", &got.codex, error_sentence::NOT_INSTALLED),
     ] {
         assert_eq!(h.error.as_deref(), Some(said), "{name}");
         assert_eq!((h.weekly, h.five_hour), (None, None), "{name}");
     }
+}
+
+#[test]
+fn usage_an_unusable_executable_and_invalid_config_produce_no_readings_or_codex_start() {
+    let f = Fakes::new();
+    let cfg = f.config(
+        f.dir.path().display().to_string(),
+        f.codex("", "codex-rate-limits-prolite.json"),
+    );
+    std::fs::write(cfg.codex_home.join("config.toml"), "[invalid").unwrap();
+    let got = check_all(&cfg, real_clock);
+    assert_eq!(
+        got.claude_code.error.as_deref(),
+        Some(error_sentence::COULD_NOT_START)
+    );
+    assert_eq!(
+        got.codex.error.as_deref(),
+        Some(error_sentence::CONFIG_UNREADABLE)
+    );
+    for reading in [&got.claude_code, &got.codex] {
+        assert_eq!((reading.weekly, reading.five_hour), (None, None));
+        assert!(reading.checked_at_ms > 0);
+    }
+    assert_eq!(f.spawns("codex"), 0);
 }
 
 /// Advance the injected clock past the deadline only after the fixture
@@ -324,7 +348,7 @@ fn usage_a_harness_that_never_answers_is_abandoned_and_its_whole_group_killed() 
     let got = check_all(&cfg, clock);
     assert_eq!(
         got.claude_code.error.as_deref(),
-        Some("Claude Code didn't answer.")
+        Some(error_sentence::DID_NOT_ANSWER)
     );
     assert_eq!(got.claude_code.weekly, None);
     let pid = |name: &str| -> i32 {
@@ -380,7 +404,6 @@ fn usage_a_shorter_configured_cache_is_honoured() {
     assert_eq!((f.spawns("claude"), f.spawns("codex")), (2, 2));
 }
 
-/// Concurrent callers must share a probe rather than each starting harnesses.
 #[test]
 fn usage_concurrent_callers_share_one_check() {
     let f = Fakes::new();
@@ -507,9 +530,7 @@ fn usage_codex_with_a_server_that_cannot_be_named_is_not_started() {
     let got = check_all(&cfg, real_clock);
     assert_eq!(
         got.codex.error.as_deref(),
-        Some(
-            "Codex wasn't checked: an MCP server in its config can't be turned off for the check."
-        )
+        Some(error_sentence::SERVER_CANNOT_BE_TURNED_OFF)
     );
     assert_eq!(f.spawns("codex"), 0);
     assert_eq!(got.claude_code.error, None, "Claude is still asked");

@@ -71,7 +71,6 @@ use proto::update::{root_inner_string, RootCard, RootOutcome, RootResult, Update
 use crate::store::{LogEntry, LogEvent, Store};
 use crate::verify::{self, VerifyError};
 
-/// The fixed name of the transient unit a root command runs in.
 pub const ROOT_COMMAND_UNIT: &str = "tunel-root-command";
 
 /// How much of each of stdout and stderr is kept. The rest is read and
@@ -171,7 +170,6 @@ pub trait CommandRunner: Send + Sync {
     fn capture(&self, argv: &[String], limit: Duration) -> anyhow::Result<RunOutput>;
 }
 
-/// The real process runner.
 pub struct ProcessRunner {
     /// See [`OUTPUT_GRACE_AFTER_EXIT`].
     pub output_grace: Duration,
@@ -239,7 +237,7 @@ impl Captured {
     fn collect(self, grace_ends: Instant) -> (Vec<u8>, bool) {
         let wait = grace_ends.saturating_duration_since(Instant::now());
         let ended = self.done.recv_timeout(wait).is_ok();
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = crate::lock_recover(&self.kept);
         (kept.0.clone(), kept.1 || !ended)
     }
 }
@@ -256,7 +254,7 @@ fn capped_reader(mut source: impl std::io::Read + Send + 'static) -> Captured {
             match source.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let mut kept = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut kept = crate::lock_recover(&shared);
                     let room = ROOT_OUTPUT_CAP.saturating_sub(kept.0.len());
                     if n > room {
                         kept.1 = true;
@@ -284,8 +282,6 @@ impl SystemdRootRunner {
         Self::in_store_with(Arc::new(ProcessRunner::default()), store_dir)
     }
 
-    /// A runner over `commands` whose unit writes [`ROOT_STDOUT_FILE`] and
-    /// [`ROOT_STDERR_FILE`] in `store_dir`.
     pub fn in_store_with(commands: Arc<dyn CommandRunner>, store_dir: &Path) -> Self {
         Self::with_output_files(
             commands,
@@ -294,12 +290,10 @@ impl SystemdRootRunner {
         )
     }
 
-    /// A runner over `commands` in the default store directory.
     pub fn with_commands(commands: Arc<dyn CommandRunner>) -> Self {
         Self::in_store_with(commands, Path::new(crate::store::DEFAULT_STORE_DIR))
     }
 
-    /// A runner whose unit writes its output to these two files.
     pub fn with_output_files(
         commands: Arc<dyn CommandRunner>,
         stdout_path: impl Into<PathBuf>,
@@ -386,22 +380,14 @@ pub fn systemd_run_argv(
     v
 }
 
-/// The probe [`SystemdRootRunner::active`] runs. `--no-ask-password`, as on
-/// [`systemd_run_argv`]: run by anyone but root it fails at once rather than
-/// asking polkit for a desktop password dialog.
 pub fn active_probe_argv() -> Vec<String> {
-    [
-        "systemctl",
-        "--no-ask-password",
+    crate::install::systemctl(&[
         "show",
         "tunel-root-command.service",
         "-p",
         "ActiveState",
         "--value",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    ])
 }
 
 /// Reads the probe's answer. Only `inactive` or `failed` from a probe that
@@ -485,7 +471,6 @@ pub struct RootConfig {
 /// Starts `job` on a thread of its own.
 pub type Spawner = fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>;
 
-/// Production's [`Spawner`].
 pub fn spawn_root_thread(job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("root-command".to_string())
@@ -542,7 +527,6 @@ pub enum RootAnswer {
     Withdrawn,
 }
 
-/// Why a request was not registered.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegisterError {
     /// A request is on the phone, a command is running, or the unit may be.
@@ -644,13 +628,12 @@ impl RootSlot {
         InstallMark(&self.installing)
     }
 
-    /// Whether a deploy is being installed or checked right now.
     fn deploy_in_progress(&self) -> bool {
         self.installing.load(Ordering::SeqCst) > 0 || self.store.watchdog_state_exists()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        crate::lock_recover(&self.inner)
     }
 
     pub fn config(&self) -> &RootConfig {
@@ -1242,8 +1225,7 @@ mod tests {
 
     /// Rule: the argument list reaches `systemd-run` after `--`, element for
     /// element and byte for byte, with variable expansion turned off. The unit
-    /// reads nothing and writes its own output to the two fixed files. The test
-    /// compares the whole command line.
+    /// reads nothing and writes its own output to the two fixed files.
     ///
     /// Mutation: drop `--expand-environment=no`, or join `argv` into one
     /// string, or put `--pipe` back. Run: the vector differs and the
@@ -1403,8 +1385,6 @@ mod tests {
         assert_eq!(*commands.modes.lock().unwrap(), vec![0o600, 0o600]);
     }
 
-    /// Rule: a `systemd-run` that cannot be started is an error, never a run.
-    ///
     /// Mutation: map the client's spawn error to a `RunOutput`. Run: `run`
     /// returns `Ok` and the assertion fails.
     #[test]
@@ -1428,7 +1408,7 @@ mod tests {
     /// Mutation: return `false` for anything but `active`. Run: the
     /// `activating`, `deactivating`, `reloading`, unknown, empty, non-zero
     /// exit, timeout and spawn-failure cases fail. Dropping
-    /// `--no-ask-password` from `active_probe_argv` fails the exact-vector
+    /// `--no-ask-password` from `install::systemctl` fails the exact-vector
     /// assertion at the end.
     #[test]
     fn active_is_false_only_for_a_positive_end() {
@@ -1492,8 +1472,6 @@ mod tests {
         );
     }
 
-    /// Rule: output past `ROOT_OUTPUT_CAP` is read and dropped, and marked.
-    ///
     /// Mutation: stop reading at the cap. Run: the child blocks on a full
     /// pipe and the run reports a timeout instead of exit 0.
     #[test]
@@ -1574,8 +1552,7 @@ mod tests {
         );
         let (ours, theirs) = UnixStream::pair().unwrap();
         slot.register(record("r1"), ours).unwrap();
-        // Verification has passed (it reads only the record). The caller now
-        // disconnects before the transition.
+        // Verification has passed (it reads only the record).
         let snapshot = slot.pending_record("r1").expect("still pending");
         assert_eq!(snapshot.request_id, "r1");
         drop(theirs);
@@ -1586,8 +1563,6 @@ mod tests {
         assert!(!matches!(slot.lock().state, SlotState::Running { .. }));
     }
 
-    /// Rule: silence is not a hang-up, data waiting is not a hang-up, a
-    /// half-close is.
     #[test]
     fn hung_up_reads_only_a_close_or_a_half_close() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();

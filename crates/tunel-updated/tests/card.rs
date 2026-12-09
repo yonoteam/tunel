@@ -21,7 +21,7 @@ use tunel_updated::card::CardConfig;
 use tunel_updated::store::{
     LogEvent, RollbackFailedFlag, StagedMeta, Store, WatchdogPhase, WatchdogState,
 };
-use tunel_updated::watchdog::{Restarter, SystemClock, INSTALL_FAILED};
+use tunel_updated::watchdog::{Restarter, SystemClock};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -201,8 +201,6 @@ impl Client {
         self.writer.flush().await.unwrap();
     }
 
-    /// The next frame, or `None` if nothing arrives within [`WAIT`] or the
-    /// connection closes.
     async fn recv(&mut self) -> Option<UpdaterToTun> {
         self.recv_timeout(WAIT).await
     }
@@ -230,8 +228,7 @@ impl Client {
         }
     }
 
-    /// Whether the connection reached a clean EOF within [`WAIT`]. The server
-    /// closes the connection this way after refusing a malformed line.
+    /// The server closes the connection this way after refusing a malformed line.
     async fn closed(&mut self) -> bool {
         let mut buf = [0u8; 1];
         use tokio::io::AsyncReadExt as _;
@@ -254,7 +251,6 @@ async fn client_reports_eof_as_closed() {
     ));
 }
 
-/// A malformed frame retains both the actual line and its decode reason.
 #[tokio::test]
 async fn client_reports_invalid_frame_as_error() {
     let (stream, mut peer) = UnixStream::pair().unwrap();
@@ -479,7 +475,7 @@ async fn enroll_produces_exactly_one_fingerprint_and_no_card() {
         .send(&TunToUpdater::Enroll {
             device_id: "phone-1".to_string(),
             deploy_pub: hex::encode(
-                SigningKey::generate(&mut rand::rngs::OsRng)
+                proto::identity::new_signing_key()
                     .verifying_key()
                     .as_bytes(),
             ),
@@ -604,7 +600,7 @@ async fn a_forged_response_cannot_install_without_a_valid_signature() {
     let _initial = client.recv().await; // the Card
 
     // No signer is pinned, so a signature from any key fails verification.
-    let forged_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let forged_key = proto::identity::new_signing_key();
     let payload = signed_payload(&meta, store.peek_next_serial().unwrap(), &forged_key);
     client
         .send(&TunToUpdater::Response {
@@ -617,6 +613,12 @@ async fn a_forged_response_cannot_install_without_a_valid_signature() {
     match reply {
         UpdaterToTun::Result(result) => {
             assert_eq!(result.outcome, DeployOutcome::Refused);
+            // Mutation: leave `reason` unset in `card::refusal_result`. Run:
+            // this assertion fails.
+            assert_eq!(
+                result.reason.as_deref(),
+                Some(proto::update::deploy_reason::KEY_NOT_TRUSTED)
+            );
             assert!(
                 result.outstanding_rollback_failure,
                 "a refusal carries the failed-rollback flag like every other result"
@@ -667,13 +669,12 @@ async fn a_malformed_frame_closes_the_connection_and_the_server_keeps_serving() 
         "a malformed frame must close the connection"
     );
 
-    // A new connection is still served.
     let mut second = Client::connect(&socket).await;
     second
         .send(&TunToUpdater::Enroll {
             device_id: "phone-2".to_string(),
             deploy_pub: hex::encode(
-                SigningKey::generate(&mut rand::rngs::OsRng)
+                proto::identity::new_signing_key()
                     .verifying_key()
                     .as_bytes(),
             ),
@@ -730,7 +731,7 @@ async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
     let deploy_pub = hex::encode(
-        SigningKey::generate(&mut rand::rngs::OsRng)
+        proto::identity::new_signing_key()
             .verifying_key()
             .as_bytes(),
     );
@@ -816,6 +817,36 @@ async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_
     );
 }
 
+// Approval records that the producer owns this gate. Joining it afterwards
+// waits for durable file work before starting the bounded socket receive.
+async fn join_approved_install(
+    store: &std::sync::Arc<Store>,
+    gate: &std::sync::Arc<Mutex<()>>,
+    request_id: &str,
+) {
+    let store = store.clone();
+    let gate = gate.clone();
+    let request_id = request_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        wait("this request's install producer to record Approved", || {
+            let entries = store.log_entries().map_err(|e| e.to_string())?;
+            if entries
+                .iter()
+                .any(|e| e.request_id == request_id && e.event == LogEvent::Approved)
+            {
+                return Ok(Some(()));
+            }
+            if !entries.is_empty() {
+                return Err(format!("unexpected log before approval: {entries:?}"));
+            }
+            Ok(None)
+        });
+        drop(gate.lock().unwrap());
+    })
+    .await
+    .unwrap();
+}
+
 /// Property: a valid approval installs under the watchdog. The live build is
 /// copied aside, `tunel-cp` and then `tunneld` restart, and only after both
 /// does the connection receive `awaiting_commit` carrying the bundle's build
@@ -828,7 +859,7 @@ async fn a_response_faster_than_the_minimum_interval_is_refused_before_touching_
 async fn a_valid_response_installs_restarts_in_order_then_publishes_awaiting_commit() {
     let dir = tempfile::tempdir().unwrap();
     let store_owned = Store::open(dir.path()).unwrap();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "happy-path");
     let store = std::sync::Arc::new(store_owned);
@@ -845,7 +876,9 @@ async fn a_valid_response_installs_restarts_in_order_then_publishes_awaiting_com
     // The poller also publishes `awaiting_commit` from the state file. A long
     // poll interval ensures the frame received came from the install path.
     config.poll_interval = Duration::from_secs(60);
-    let socket = spawn_server(std::sync::Arc::clone(&store), config).await;
+    let install_gate = std::sync::Arc::new(Mutex::new(()));
+    let socket =
+        spawn_server_with_gate(std::sync::Arc::clone(&store), config, install_gate.clone()).await;
 
     let mut client = Client::connect(&socket).await;
     let _initial = client.recv().await; // the Card
@@ -858,6 +891,7 @@ async fn a_valid_response_installs_restarts_in_order_then_publishes_awaiting_com
         })
         .await;
 
+    join_approved_install(&store, &install_gate, &meta.request_id).await;
     let reply = client.recv().await.expect("a Result reply");
     match &reply {
         UpdaterToTun::Result(result) => {
@@ -913,7 +947,7 @@ async fn serve_card_with_config_and_gate_speaks_the_ordinary_protocol() {
         .send(&TunToUpdater::Enroll {
             device_id: "phone-gate".to_string(),
             deploy_pub: hex::encode(
-                SigningKey::generate(&mut rand::rngs::OsRng)
+                proto::identity::new_signing_key()
                     .verifying_key()
                     .as_bytes(),
             ),
@@ -949,7 +983,7 @@ async fn serve_card_with_config_and_gate_speaks_the_ordinary_protocol() {
 async fn card_response_is_blocked_by_the_cross_socket_gate_until_released() {
     let dir = tempfile::tempdir().unwrap();
     let store_owned = Store::open(dir.path()).unwrap();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "card-gate-block");
     let store = std::sync::Arc::new(store_owned);
@@ -1002,6 +1036,7 @@ async fn card_response_is_blocked_by_the_cross_socket_gate_until_released() {
     release_tx.send(()).unwrap();
     holder.await.unwrap();
 
+    join_approved_install(&store, &cross_socket_gate, &meta.request_id).await;
     let reply = client
         .recv()
         .await
@@ -1109,6 +1144,81 @@ async fn cancel_is_blocked_by_the_cross_socket_gate_for_the_whole_install() {
     assert_eq!(ack["cleared"], serde_json::Value::Bool(true));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_queued_behind_an_install_reports_not_cleared_and_never_withdraws() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
+    let key = proto::identity::new_signing_key();
+    pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
+    let meta = stage_real_bundle(&store, "cancel-race");
+    let payload = signed_payload(&meta, store.peek_next_serial().unwrap(), &key);
+    let gate = std::sync::Arc::new(Mutex::new(()));
+    let root = std::sync::Arc::new(idle_root_slot(&store));
+    let mut notices = root.subscribe();
+    let socket_dir = tempfile::tempdir().unwrap();
+    let path = socket_dir.path().join("stage.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    tokio::spawn(tunel_updated::stage::serve_stage_with_config_and_gate(
+        store.clone(),
+        listener,
+        Default::default(),
+        gate.clone(),
+        root,
+    ));
+    let bin_dir = tempfile::tempdir().unwrap();
+    let pwa_dir = tempfile::tempdir().unwrap();
+    let watchdog = short_config(bin_dir.path().to_path_buf(), pwa_dir.path().to_path_buf())
+        .watchdog(store.clone(), gate.clone());
+    let (release, released) = std::sync::mpsc::channel();
+    let (acquired, ready) = std::sync::mpsc::channel();
+    let install_store = store.clone();
+    let installer = tokio::task::spawn_blocking(move || {
+        let _guard = gate.lock().unwrap();
+        acquired.send(()).unwrap();
+        released.recv_timeout(WAIT).unwrap();
+        let verified = tunel_updated::verify::verify_deploy(&install_store, &payload).unwrap();
+        let serial = install_store.next_serial().unwrap();
+        let (_, retained) = install_store.consume_pending(serial).unwrap();
+        let mut outcomes = Vec::new();
+        watchdog.install_holding_gate(&verified, retained, &mut |r| outcomes.push(r));
+        assert_eq!(
+            outcomes.last().unwrap().outcome,
+            DeployOutcome::AwaitingCommit
+        );
+    });
+    ready.recv_timeout(WAIT).unwrap();
+    let id = meta.request_id.clone();
+    let cancel = tokio::spawn(async move {
+        let stream = UnixStream::connect(path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut line = serde_json::to_vec(&json!({ "verb": "cancel", "request_id": id })).unwrap();
+        line.push(b'\n');
+        write.write_all(&line).await.unwrap();
+        let mut answer = String::new();
+        BufReader::new(read).read_line(&mut answer).await.unwrap();
+        serde_json::from_str::<serde_json::Value>(&answer).unwrap()
+    });
+    window_async(
+        Duration::from_millis(200),
+        "cancel cannot finish with the install gate held",
+    )
+    .await;
+    assert!(!cancel.is_finished());
+    release.send(()).unwrap();
+    installer.await.unwrap();
+    let answer = tokio::time::timeout(WAIT, cancel).await.unwrap().unwrap();
+    assert_eq!(answer, json!({ "ok": true, "cleared": false }));
+    assert!(matches!(
+        notices.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(store.pending().is_none());
+    assert_eq!(
+        std::fs::read(bin_dir.path().join("tunneld")).unwrap(),
+        b"tunneld-cancel-race"
+    );
+}
+
 /// Property: cancelling the pending stage over `stage.sock` tells a connected
 /// phone (over `card.sock`) that the card is gone, in a `withdrawn` result
 /// naming the cancelled request. Without it the phone keeps the card until
@@ -1205,7 +1315,7 @@ async fn a_cancelled_stage_is_withdrawn_from_a_connected_phone() {
 fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() {
     let dir = tempfile::tempdir().unwrap();
     let store_owned = Store::open(dir.path()).unwrap();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "shutdown");
     let store = std::sync::Arc::new(store_owned);
@@ -1285,7 +1395,7 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
 /// returns the overrun error text) after every file step succeeded leads
 /// directly to a rollback. The copy is put back, both daemons are restarted
 /// again in order, the connection receives `rolled_back` with reason
-/// `install_failed`, the log records `RolledBack`, and a new connection
+/// `restart_failed`, the log records `RolledBack`, and a new connection
 /// receives the same result on replay.
 ///
 /// Mutation: in `Watchdog::install_holding_gate`, ignore a restart's result.
@@ -1295,7 +1405,7 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
 async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
     let dir = card_scratch_in("../../tmp");
     let store_owned = Store::open(dir.path()).unwrap();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "restart-fails");
     let store = std::sync::Arc::new(store_owned);
@@ -1310,10 +1420,11 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
         std::sync::Arc::clone(&restarter),
     );
     config.poll_interval = Duration::from_secs(60);
+    let install_gate = std::sync::Arc::new(Mutex::new(()));
     let (socket, listener) = spawn_server_with_gate_and_handle(
         std::sync::Arc::clone(&store),
         config,
-        std::sync::Arc::new(Mutex::new(())),
+        install_gate.clone(),
     )
     .await;
 
@@ -1330,6 +1441,7 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
         })
         .await;
 
+    join_approved_install(&store, &install_gate, &meta.request_id).await;
     let received = client.receive(WAIT).await;
     let reply = match received {
         Ok(ReceiveOutcome::Frame(reply @ UpdaterToTun::Result(_))) => reply,
@@ -1367,7 +1479,10 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
     match &reply {
         UpdaterToTun::Result(result) => {
             assert_eq!(result.outcome, DeployOutcome::RolledBack);
-            assert_eq!(result.reason.as_deref(), Some(INSTALL_FAILED));
+            assert_eq!(
+                result.reason.as_deref(),
+                Some(proto::update::deploy_reason::RESTART_FAILED)
+            );
             assert!(result.message.contains("tunneld"), "{}", result.message);
         }
         other => panic!("expected Result, got {other:?}"),
@@ -1389,7 +1504,10 @@ async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
     match second_client.recv().await.expect("the replay") {
         UpdaterToTun::Result(result) => {
             assert_eq!(result.outcome, DeployOutcome::RolledBack);
-            assert_eq!(result.reason.as_deref(), Some(INSTALL_FAILED));
+            assert_eq!(
+                result.reason.as_deref(),
+                Some(proto::update::deploy_reason::RESTART_FAILED)
+            );
         }
         other => panic!("expected the rollback on replay, got {other:?}"),
     }
@@ -1481,7 +1599,7 @@ async fn the_rate_limit_survives_a_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
     let deploy_pub = hex::encode(
-        SigningKey::generate(&mut rand::rngs::OsRng)
+        proto::identity::new_signing_key()
             .verifying_key()
             .as_bytes(),
     );
@@ -1812,20 +1930,32 @@ async fn the_card_carries_watchdog_and_the_failed_rollback_flag() {
 /// `installed` result arrives and the `expect` panics.
 #[tokio::test]
 async fn a_commit_over_card_sock_confirms_the_install() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = card_scratch_in("../../tmp");
     let store_owned = Store::open(dir.path()).unwrap();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "commit");
     let store = std::sync::Arc::new(store_owned);
-    let bin_dir = tempfile::tempdir().unwrap();
-    let pwa_dir = tempfile::tempdir().unwrap();
-    let mut config = short_config(bin_dir.path().to_path_buf(), pwa_dir.path().to_path_buf());
+    let bin_dir = card_scratch_in("../../tmp");
+    let pwa_dir = card_scratch_in("../../tmp");
+    let bin_path = bin_dir.path().to_path_buf();
+    let pwa_path = pwa_dir.path().to_path_buf();
+    let restarter = std::sync::Arc::new(FakeRestarter::default());
+    let mut config = config_with(bin_path.clone(), pwa_path.clone(), restarter.clone());
     config.poll_interval = Duration::from_secs(60);
-    let socket = spawn_server(std::sync::Arc::clone(&store), config).await;
+    let install_gate = std::sync::Arc::new(Mutex::new(()));
+    let socket = spawn_server_with_gate(store.clone(), config, install_gate.clone()).await;
 
     let mut client = Client::connect(&socket).await;
-    let _card = client.recv().await;
+    let initial = client.receive(WAIT).await;
+    if !matches!(&initial, Ok(ReceiveOutcome::Frame(UpdaterToTun::Card(card)))
+        if card.request_id == meta.request_id)
+    {
+        let store_path = dir.keep();
+        let bin_path = bin_dir.keep();
+        let pwa_path = pwa_dir.keep();
+        panic!("initial card={initial:?}; request={}; store={store_path:?}; bin={bin_path:?}; pwa={pwa_path:?}", meta.request_id);
+    }
     let serial = store.peek_next_serial().unwrap();
     client
         .send(&TunToUpdater::Response {
@@ -1833,7 +1963,29 @@ async fn a_commit_over_card_sock_confirms_the_install() {
             payload: signed_payload(&meta, serial, &key),
         })
         .await;
-    let awaiting = client.recv().await.expect("awaiting_commit");
+    // The real durable install is a prerequisite to testing the commit;
+    // the socket deadline bounds publication after that producer finishes.
+    join_approved_install(&store, &install_gate, &meta.request_id).await;
+    let received = client.receive(WAIT).await;
+    if !matches!(&received, Ok(ReceiveOutcome::Frame(UpdaterToTun::Result(result)))
+        if result.outcome == DeployOutcome::AwaitingCommit && result.request_id == meta.request_id)
+    {
+        let watchdog = store.watchdog_state();
+        let log = store.log_entries();
+        let rollback = store.rollback_failed_flag();
+        let calls = match restarter.calls.try_lock() {
+            Ok(calls) => format!("{calls:?}"),
+            Err(error) => format!("unavailable: {error}"),
+        };
+        let store_path = dir.keep();
+        let bin_path = bin_dir.keep();
+        let pwa_path = pwa_dir.keep();
+        panic!("expected this request's awaiting result; request={}; receive={received:?}; watchdog={watchdog:?}; log={log:?}; rollback={rollback:?}; calls={calls}; preserved store={store_path:?}; bin={bin_path:?}; pwa={pwa_path:?}", meta.request_id);
+    }
+    let awaiting = match received {
+        Ok(ReceiveOutcome::Frame(frame)) => frame,
+        _ => unreachable!("checked above"),
+    };
     assert!(matches!(
         awaiting,
         UpdaterToTun::Result(ref r) if r.outcome == DeployOutcome::AwaitingCommit
@@ -1872,7 +2024,7 @@ async fn a_commit_over_card_sock_confirms_the_install() {
 async fn an_approval_while_a_deploy_is_guarded_is_refused_without_consuming_anything() {
     let dir = tempfile::tempdir().unwrap();
     let store_owned = Store::open(dir.path()).unwrap();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "guarded");
     // Written after staging, because `record_stage` refuses while
@@ -1900,6 +2052,10 @@ async fn an_approval_while_a_deploy_is_guarded_is_refused_without_consuming_anyt
         UpdaterToTun::Result(result) => {
             assert_eq!(result.outcome, DeployOutcome::Refused);
             assert_eq!(result.request_id, meta.request_id);
+            assert_eq!(
+                result.reason.as_deref(),
+                Some(proto::update::deploy_reason::PREVIOUS_PENDING)
+            );
         }
         other => panic!("expected a refusal, got {other:?}"),
     }

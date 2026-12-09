@@ -99,7 +99,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ ${#cmd[@]} -gt 0 || -n $logs ]] || usage
 # The `--load` driver wraps a single command, so it cannot combine with a
-# gate mode. The `--cpu` and `--io` options only adjust a `--load` run.
+# gate mode.
 if [[ -n $load ]]; then
     [[ $mode == command ]] || usage
     mode=load
@@ -149,8 +149,6 @@ fi
 
 mkdir -p "$RUN_DIR" || exit 2
 
-# Substitute a missing cache only when its parent is not writable.
-# Report each substitution once per run on stderr.
 unwritable() {
     if [[ -e $1 ]]; then
         [[ ! -w $1 ]]
@@ -289,7 +287,6 @@ else
             "$(describe_holder)" $(((EPOCHSECONDS - wait_start) / 60)) >&2
     done
 fi
-# After acquiring the lock, signals must use the `locked` handler.
 phase=locked
 
 # A stack still running while this runner holds the lock was left by an
@@ -311,8 +308,7 @@ commit=$(git -C "$top" rev-parse --short HEAD 9>&- 2>/dev/null)
 base=''
 if [[ $mode == affected ]]; then
     base=${cmd[2]:-$(git -C "$top" merge-base main HEAD 9>&- 2>/dev/null)}
-    # Resolve annotated tags to commits. Retain the supplied base if commit
-    # resolution fails.
+    # Resolve annotated tags to commits.
     resolved=$(git -C "$top" rev-parse --short "$base^{commit}" 9>&- 2>/dev/null) && base=$resolved
 fi
 dirty=no
@@ -323,7 +319,6 @@ mkdir -p "$log" || exit 2
 export TUNEL_RUN_MANIFEST="$log/manifest"
 
 # Run load workers inside the command's containment so they stop with it.
-# Usage: load_driver RUNS CPUS IOS DIR TALLY <command>...
 # Workers signal readiness after setting their process names. Wait for every
 # signal before starting the first run so the requested load is present.
 # Stop workers before printing the tally so normal completion leaves none.
@@ -416,8 +411,7 @@ while :; do
 done
 phase=cleanup
 
-# After command completion or an interrupt, report leftover processes. In
-# scope mode, also stop the scope before releasing the lock.
+# In scope mode, also stop the scope before releasing the lock.
 left=()
 case $containment in
     scope)

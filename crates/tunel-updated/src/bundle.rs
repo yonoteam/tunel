@@ -348,8 +348,7 @@ fn read_capped<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: u64) -> io::Resu
     Ok(())
 }
 
-/// The path check requires nonempty paths whose parsed components are all
-/// normal. Inspect components to reject roots and `..` even after an allowed
+/// Inspect components to reject roots and `..` even after an allowed
 /// text prefix.
 /// The path iterator normalizes repeated separators and interior `.` segments.
 fn check_relative_path(path: &Path, display: &str) -> Result<(), BundleError> {
@@ -365,7 +364,7 @@ fn check_relative_path(path: &Path, display: &str) -> Result<(), BundleError> {
     Ok(())
 }
 
-/// Join previously validated normal components with `/`. Non-UTF-8 components
+/// Non-UTF-8 components
 /// return `None` and are rejected as outside the string-based allowlist.
 fn canonical_str(path: &Path) -> Option<String> {
     let mut out = String::new();

@@ -32,9 +32,7 @@ impl ResidentLauncher for InertLauncher {
 
 /// Separate previously delivered records from later keyboard work with this stop timestamp.
 const STOPPED_AT: u64 = 1_786_713_000_000;
-/// Timestamp a previously delivered turn before stop.
 const WATCHED_AT: u64 = STOPPED_AT - 60_000;
-/// Timestamp keyboard work after stop.
 const KEYBOARD_AT: u64 = STOPPED_AT + 60_000;
 
 const MODEL: &str = "proj-codex";
@@ -694,7 +692,7 @@ fn only_the_last_exchange_is_delivered_and_the_rest_waits_behind_the_gap() {
             "resumed",
         ],
         "the whole held period was delivered live, which floods a screen nobody \
-         opened rather than leaving it behind the gap marker"
+         opened rather than leaving it in older history"
     );
 }
 

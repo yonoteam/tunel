@@ -93,7 +93,7 @@ export function contextGauge(
 ): HTMLElement {
   const pct = row?.context_pct;
   const known = pct !== undefined;
-  const btn = el('button', { className: 'ctx-gauge' }) as HTMLButtonElement;
+  const btn = el('button', { className: 'icon-btn ctx-gauge' }) as HTMLButtonElement;
   btn.setAttribute('data-context-gauge', modelId);
   // Expose the rendered value for tests without parsing the numeral's text.
   btn.setAttribute('data-context-pct', known ? String(pct) : 'none');
@@ -104,10 +104,6 @@ export function contextGauge(
       ? `Context ${pct}% used${canCompact ? '. Compact this conversation' : ''}`
       : `Context not reported${canCompact ? '. Compact this conversation' : ''}`,
   );
-  btn.style.cssText =
-    'display:inline-flex;align-items:center;justify-content:center;'
-    + 'flex:none;width:44px;height:44px;border-radius:11px;'
-    + 'margin-left:auto;margin-right:2px;color:var(--accent);';
 
   btn.appendChild(ringGlyph(pct));
   btn.addEventListener('click', () => onTap(modelId));

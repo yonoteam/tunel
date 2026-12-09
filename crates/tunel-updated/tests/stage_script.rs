@@ -141,8 +141,7 @@ fn list_tar_entries(bundle_path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Inspect the generated archive as well as the daemon's acknowledgement. The
-/// bundle parser refuses directory entries, compression, and `./` prefixes.
+/// The bundle parser refuses directory entries, compression, and `./` prefixes.
 /// Predicted mutation, not recorded as run: changing the script's `find` to
 /// `find . -type f` would introduce `./` prefixes, failing the entry-list
 /// assertion and staging with `PathEscape`.
@@ -213,8 +212,7 @@ fn tunel_stage_sh_stages_a_full_bundle_and_reports_all_four_targets() {
             "no entry may carry a './' prefix: {entry}"
         );
     }
-    // Check the gzip magic bytes directly. A successful `tar tf` does not
-    // establish that the archive is uncompressed because tar can detect
+    // A successful `tar tf` does not establish that the archive is uncompressed because tar can detect
     // compression.
     let bytes = std::fs::read(kept_bundle.path()).unwrap();
     assert_ne!(
@@ -442,7 +440,6 @@ fn tunel_stage_sh_refuses_an_empty_pwa_dist_locally() {
     );
 }
 
-/// The test binds a listener and checks whether the script connected to it.
 fn run_stage_script_with_option(arg: &str) -> (std::process::Output, bool) {
     let repo_dir = tempfile::tempdir().unwrap();
     build_fake_repo(repo_dir.path());
@@ -487,8 +484,6 @@ fn tunel_stage_sh_refuses_an_unknown_option_and_stages_nothing() {
     assert!(!connected, "an unknown option must never reach stage.sock");
 }
 
-/// A sandbox mismatch must report the desk update command before connecting.
-/// With a matching sandbox, the script must reach the socket attempt instead.
 /// No daemon runs, so these diagnostics are the script's.
 /// Observed mutation: bypassing the script's sandbox-interface comparison
 /// removed the expected mismatch diagnostic.

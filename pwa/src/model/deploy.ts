@@ -89,6 +89,8 @@ export interface DeployState {
    * state is device-local. Other devices retain the card until a result.
    * Older updaters without a watchdog leave this null. */
   readonly checking: string | null;
+  /** A decline waits for withdrawal, or resets on refusal or silence. */
+  readonly declining: string | null;
   /** The shown installed-result ids are stored oldest first, capped by
    * `INSTALLED_SEEN_KEEP`. The shell persists them through `remember-installed`
    * so reload or reconnect does not repeat the success line. */
@@ -110,7 +112,7 @@ export interface DeployState {
 
 export type KeyStage = 'none' | 'unsent' | 'unconfirmed' | 'set';
 
-export const KEY_MISMATCH = 'The server recorded a different key. Set up the key again.';
+export const KEY_MISMATCH = 'The computer has a different key. Set up the key again.';
 
 export const KEY_NOT_CREATED = 'The key could not be created. Try again.';
 
@@ -133,7 +135,7 @@ export const initialDeploy: DeployState = {
   card: null, result: null, fingerprint: null, verifying: false, pinError: false,
   hasKey: false, keyStage: 'none', keyPublicHex: null, ownFingerprint: null, enrollBusy: false, enrollResend: false, enrollProgress: null, enrollError: null, pendingNonce: null,
   enrollAttempt: 0, checking: null, installedSeen: [], installedPending: null, installedShowing: null,
-  approvedRequest: null, lapsed: null,
+  approvedRequest: null, lapsed: null, declining: null,
 };
 
 /** Installed results remain drawable while pending first display
@@ -195,7 +197,7 @@ export function cardReceived(s: DeployState, body: unknown): Transition<DeploySt
   return {
     state: {
       ...s, card,
-      ...(isNewRequest ? { result: null, verifying: false, pinError: false, checking: null, approvedRequest: null, lapsed: null } : {}),
+      ...(isNewRequest ? { result: null, verifying: false, pinError: false, checking: null, approvedRequest: null, lapsed: null, declining: null } : {}),
     },
     // Expire unanswered cards even if the updater sends no withdrawal.
     // The shell measures the lifetime from receipt rather than using the
@@ -205,6 +207,17 @@ export function cardReceived(s: DeployState, body: unknown): Transition<DeploySt
       : [],
     ok: true,
   };
+}
+
+/** The operator asked to decline the staged deploy; the answer is pending. */
+export function deployDeclining(s: DeployState): DeployState {
+  if (!s.card || s.declining || s.verifying || s.checking || s.approvedRequest) return s;
+  return { ...s, declining: s.card.request_id };
+}
+
+/** The decline was refused or unanswered; the card continues. */
+export function deployDeclineFailed(s: DeployState): DeployState {
+  return s.declining === null ? s : { ...s, declining: null };
 }
 
 /** Remove expired, unacted-on cards without replacement text. Defer
@@ -220,7 +233,7 @@ export function deployCardExpired(s: DeployState, requestId: string): DeployStat
     return s.lapsed === requestId ? s : { ...s, lapsed: requestId };
   }
   if (s.result?.request_id === requestId && s.result.outcome === 'awaiting_commit') return s;
-  return { ...s, card: null, verifying: false, pinError: false };
+  return { ...s, card: null, verifying: false, pinError: false, declining: null };
 }
 
 /** The transition applies refusals only to the card they name. Other results for a
@@ -243,12 +256,13 @@ export function resultReceived(s: DeployState, body: unknown): Transition<Deploy
   }
   const result = parsed.value;
   // A `withdrawn` result removes its cancelled or expired card without
-  // a status line. Ignore it for other cards or while checking this approval.
+  // a status line, even when another device has already sent an approval.
   if (result.outcome === 'withdrawn') {
-    if (s.card?.request_id !== result.request_id || s.checking === result.request_id) {
+    if (s.card?.request_id !== result.request_id) {
       return { state: s, effects: [], ok: true };
     }
-    return { state: { ...s, card: null, result: null, verifying: false, pinError: false }, effects: [], ok: true };
+    return { state: { ...s, card: null, result: null, verifying: false, pinError: false,
+      checking: null, approvedRequest: null, lapsed: null, declining: null }, effects: [], ok: true };
   }
   // Refusals apply only to the matching displayed card. The ring
   // replays results to all devices, so a refusal without its card would
@@ -258,14 +272,14 @@ export function resultReceived(s: DeployState, body: unknown): Transition<Deploy
   }
   if (s.card && s.card.request_id !== result.request_id) {
     if (result.serial < s.card.serial) return { state: s, effects: [], ok: true };
-    const t = noteInstalled({ ...s, card: null, result, verifying: false, pinError: false, checking: null }, s, result);
+    const t = noteInstalled({ ...s, card: null, result, verifying: false, pinError: false, checking: null, declining: null }, s, result);
     return { ...t, ok: true };
   }
   // Remove cards on terminal install outcomes. Keeping the card would
   // re-arm approval for an installed build after its success line expires.
   if (s.card && SETTLES_REQUEST.has(result.outcome)) {
     const t = noteInstalled({
-      ...s, card: null, result, verifying: false, pinError: false, checking: null, approvedRequest: null, lapsed: null,
+      ...s, card: null, result, verifying: false, pinError: false, checking: null, approvedRequest: null, lapsed: null, declining: null,
     }, s, result);
     return { ...t, ok: true };
   }
@@ -367,13 +381,11 @@ export function enrolling(s: DeployState): DeployState {
   };
 }
 
-/** The transition prevents creation of a second key while another enrolment is busy. */
 export function enrollSubmitted(s: DeployState): DeployState {
   if (s.enrollBusy) return s;
   return { ...enrolling(s), enrollAttempt: s.enrollAttempt + 1 };
 }
 
-/** The resend transition requires an idle attempt and a stored public key. */
 export function resendSubmitted(s: DeployState): DeployState {
   if (s.enrollBusy || s.keyPublicHex === null) return s;
   return { ...resending(s), enrollAttempt: s.enrollAttempt + 1 };
@@ -390,7 +402,7 @@ export function enrollExpired(s: DeployState, attempt: number): DeployState {
   return enrollUnanswered(s, s.pendingNonce);
 }
 
-/** The transition records progress only. The shell coalesces redraws through
+/** The shell coalesces redraws through
  * `coalesceRerender` instead of rendering each derivation callback. */
 export function enrollProgressed(s: DeployState, fraction: number): DeployState {
   return { ...s, enrollProgress: fraction };
@@ -423,16 +435,16 @@ export function enrollFailed(s: DeployState, message: string): DeployState {
 }
 
 /** The transition shows local Argon2id PIN verification as progress rather than an
- * unresponsive approve control. Clear a previous PIN error for the new
- * attempt. */
+ * unresponsive approve control. */
 export function approving(s: DeployState): DeployState {
   return { ...s, verifying: true, pinError: false };
 }
 
 /** A sent approval establishes local PIN success, not server
- * acceptance. Retire local verification and error state. Watchdog cards
+ * acceptance. Watchdog cards
  * remain in `checking` until a result, while older updater cards do not. */
 export function approved(s: DeployState): DeployState {
+  if (!s.card) return s;
   const checking = s.card?.watchdog ? s.card.request_id : null;
   return { ...s, verifying: false, pinError: false, checking, approvedRequest: s.card?.request_id ?? null };
 }
@@ -440,6 +452,7 @@ export function approved(s: DeployState): DeployState {
 /** A failed unwrap returns null from `Conn.sendDeployResponse`
  * before frame construction. Report a local PIN error, not server refusal. */
 export function pinFailed(s: DeployState): DeployState {
+  if (!s.card) return s;
   if (s.card && s.lapsed === s.card.request_id) {
     return { ...s, card: null, verifying: false, pinError: false, lapsed: null };
   }
@@ -498,7 +511,6 @@ export function commitSaw(
           };
         }
       } else {
-        // Any other result ends the `awaiting_commit` state.
         next = { ...next, awaiting: null, committed: false, moved: false };
       }
     }

@@ -94,6 +94,12 @@ fn tool_arguments_decode_to_the_closed_request_vocabulary() {
         McpRequest::ListResidents
     );
     assert_eq!(
+        mcp::decode_tool_call("list_residents", json!({"after":"cursor-1"})).unwrap(),
+        McpRequest::ListResidentsAfter {
+            after: "cursor-1".into()
+        }
+    );
+    assert_eq!(
         mcp::decode_tool_call("send_message", json!({"to":"resident-a","text":"hello"})).unwrap(),
         McpRequest::SendMessage {
             to: "resident-a".into(),
@@ -139,6 +145,11 @@ fn unknown_tools_and_malformed_or_extra_arguments_are_refused() {
         ("delete_resident", json!({})),
         ("send_message", json!({"to":"resident-a"})),
         ("list_residents", json!({"model_id":"caller"})),
+        ("list_residents", json!({"after":7})),
+        (
+            "list_residents",
+            json!({"after":"cursor-1","model_id":"caller"}),
+        ),
         (
             "launch_resident",
             json!({"name":"x","harness":"other","dir":"/","prompt":""}),
@@ -547,20 +558,18 @@ fn app_guide_returns_the_guide() {
 fn refusal_sentence(refusal: proto::app::AppRefusal) -> Option<&'static str> {
     use proto::app::AppRefusal::*;
     Some(match refusal {
-        NotAnApp => "This folder has no tunel-app.toml.",
-        BadManifest => "tunel-app.toml could not be read: ",
-        StartFailed => "The app's command could not be started.",
-        ResourceSafetyUnavailable => "Tunel could not establish the shared resident safety boundary. No App was started.",
-        DiskEmergency => "A writable filesystem is at Tunel’s emergency reserve. No App was started. Free space, then try again.",
-        DiskSafetyUnavailable => "Tunel could not read the disk safety status. No App was started. Try again shortly.",
-        Exited => "The app stopped while starting.",
+        NotAnApp => "This folder is not an app.",
+        BadManifest => "The app’s settings file has a mistake.",
+        StartFailed => "The app’s command could not be started.",
+        ResourceSafetyUnavailable => "Safety limits could not be set up. No app was started.",
+        DiskEmergency => "The disk is almost full. No app was started. Free space, then try again.",
+        DiskSafetyUnavailable => "The disk could not be checked. No app was started. Try again.",
+        Exited => "Stopped while starting.",
         NotReady => "The app started but did not answer in time.",
-        EntryFailed => "The app answered, but its first page did not load.",
-        ListensBeyondLoopback => {
-            "The app was listening on your home network, so it was stopped. It must listen on 127.0.0.1 only."
-        }
-        RefusesFraming => "This app refuses to be shown inside tunel.",
-        PortUnavailable => "The app's address is in use by something else.",
+        EntryFailed => "Its first page did not load.",
+        ListensBeyondLoopback => "The app was reachable from your network, so it was stopped.",
+        RefusesFraming => "This app can’t be shown here.",
+        PortUnavailable => "The app’s address is in use by something else.",
         NoFreePort => "Too many apps have been opened, and no address is free.",
         Superseded => return None,
     })

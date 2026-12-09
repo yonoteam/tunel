@@ -8,22 +8,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use tunel_cp::launcher::ChildLauncher;
 use tunel_cp::registry::ResidentState;
+use tunel_cp::store::TraceStore;
 use tunel_cp::testing::CpBuilder;
-
-/// The helper matches `TraceStore::file_for`: it percent-encodes every byte outside `[A-Za-z0-9_-]` so
-/// `trace/<id>` cannot collide with `trace_<id>`. The slash becomes `%2F`, not `_`.
-fn encoded_channel_file(channel: &str) -> String {
-    let mut flat = String::with_capacity(channel.len());
-    for b in channel.bytes() {
-        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-            flat.push(b as char);
-        } else {
-            flat.push('%');
-            flat.push_str(&format!("{b:02X}"));
-        }
-    }
-    format!("{flat}.jsonl")
-}
 
 #[test]
 fn a_chat_message_is_delivered_to_the_named_resident() {
@@ -52,7 +38,9 @@ fn a_chat_message_is_delivered_to_the_named_resident() {
     tunel_cp::testing::send_to_resident(&cp, &id, "second turn").unwrap();
 
     // The fake harness echoes what it read on stdin into its trace records.
-    let path = store_dir.join(encoded_channel_file(&format!("trace/{id}")));
+    let path = TraceStore::open(&store_dir, u64::MAX)
+        .unwrap()
+        .channel_path(&format!("trace/{id}"));
     wait("the chat message to reach the resident's trace", || {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         Ok(text.contains("second turn").then_some(()))

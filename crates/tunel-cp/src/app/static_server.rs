@@ -110,7 +110,6 @@ pub fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port))
 }
 
-/// Serves `root` on an already bound listener.
 pub fn serve_listener(
     listener: TcpListener,
     root: &Path,

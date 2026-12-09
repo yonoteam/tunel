@@ -18,7 +18,7 @@ export function applyNotifyState(
   if (!parsed.ok) {
     return {
       state: s,
-      effects: [{ kind: 'report-error', message: `this device's alerts could not be read: ${parsed.reason}` }],
+      effects: [{ kind: 'report-error', message: `this device’s alerts could not be read: ${parsed.reason}` }],
       ok: false,
     };
   }

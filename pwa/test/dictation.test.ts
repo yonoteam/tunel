@@ -38,7 +38,6 @@ function target(value: string): ComposerTarget {
   return { kind: 'composer', shell, input, button, status };
 }
 
-/** A tap on the microphone. */
 function tap(controller: DictationController, t: DictationTarget, pointerId = 7): PointerEvent {
   const event = pointer('pointerdown', pointerId);
   controller.tap('resident-a', t, event);
@@ -546,8 +545,6 @@ describe('DictationController', () => {
     expect(controller.state).toBe('idle');
     expect([t.input.selectionStart, t.input.selectionEnd]).toEqual([2, 10]);
 
-    // An admission `busy` failure before any partial must restore the selection,
-    // as visibility cancellation does.
     visibility = 'visible';
     const second = new DictationController({
       conn: { sendDictateBegin: vi.fn(() => 'nonce'), retireDictation: vi.fn() }, visibilityDocument,
@@ -579,7 +576,6 @@ describe('DictationController', () => {
     expect(stop).toHaveBeenCalledTimes(1);
     expect(transport.finish).toHaveBeenCalledTimes(1);
 
-    // An interruption after ordinary finish must not trigger another terminal operation.
     interruption.resolve('context'); await Promise.resolve();
     expect(cancel).not.toHaveBeenCalled();
     expect(transport.cancel).not.toHaveBeenCalled();
@@ -728,7 +724,6 @@ describe('DictationController', () => {
     tap(f.controller, t);
     await Promise.resolve(); f.pcm(new Uint8Array([1])); await Promise.resolve();
     expect(f.controller.state).toBe('recording');
-    // Another microphone is refused while this one records.
     const other = target('other');
     tap(f.controller, other, 9);
     expect(other.status.textContent).toBe('Transcription is busy.');
@@ -800,7 +795,6 @@ describe('DictationController', () => {
       expect(f.controller.state).toBe('recording');
       expect(f.transport.begins).toEqual([['one\ntwo', ' three\nfour']]);
 
-      // Typing is held while the words arrive.
       const typing = new InputEvent('beforeinput', { inputType: 'insertText', data: 'x', cancelable: true, bubbles: true });
       host.querySelector('.cm-content')!.dispatchEvent(typing);
       expect(typing.defaultPrevented).toBe(true);
@@ -808,7 +802,6 @@ describe('DictationController', () => {
       f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 1,
         text: ' big', audioThroughMs: 10 });
       expect(editor.text()).toBe('one\r\ntwo big three\r\nfour');
-      // The caret follows the arriving words.
       expect(editor.selection()).toEqual({ from: 11, to: 11 });
       f.controller.accept({ kind: 'dictation-partial', modelId: 'resident-a', requestId: 'request-1', revision: 2,
         text: ' big red', audioThroughMs: 20 });
@@ -822,7 +815,7 @@ describe('DictationController', () => {
       // The words land at the caret in the file's own line ends, with no
       // marker, and the caret ends after them.
       expect(editor.text()).toBe('one\r\ntwo big red fox\r\nand three\r\nfour');
-      expect(editor.text()).not.toContain('[Phone dictation');
+      expect(editor.text()).not.toContain('[Dictation');
       expect(editor.selection()).toEqual({ from: 7 + ' big red fox\nand'.length, to: 7 + ' big red fox\nand'.length });
       expect(view.hasFocus).toBe(false);
       expect(document.activeElement).toBe(outside);
@@ -962,7 +955,6 @@ describe('DictationController', () => {
         text: ' big red' });
       await Promise.resolve(); await Promise.resolve();
       expect(editor.text()).toBe('one typed big red two');
-      // Once the recording is over, the keyboard undoes again.
       const after = new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true });
       host.querySelector('.cm-content')!.dispatchEvent(after);
       expect(editor.text()).toBe('one typed two');
@@ -978,7 +970,6 @@ describe('DictationController', () => {
       expect(f.controller.state).toBe('idle');
       expect(f.cancel).toHaveBeenCalledTimes(1);
       expect(f.transport.cancel).toHaveBeenCalledTimes(1);
-      // A late result has nowhere to go.
       f.controller.accept({ kind: 'dictation-final', modelId: 'resident-a', requestId: 'request-1', revision: 3,
         text: ' late' });
       expect(editor.text()).toBe('one two');

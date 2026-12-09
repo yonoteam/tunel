@@ -119,9 +119,21 @@ fn main() -> anyhow::Result<()> {
     // both. A log line on stdout would corrupt that data, and a resident this
     // process spawns inherits the stream, so its logging would be interleaved
     // with the data too.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .init();
+    //
+    // `RUST_LOG` narrows or widens the filter and defaults to `info`. The
+    // ceiling of `fmt()` itself is opened so that `trace` can take effect.
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let targets =
+            tunel_cp::logging::log_targets(std::env::var("RUST_LOG").ok().as_deref(), "info");
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::TRACE)
+            .finish()
+            .with(targets)
+            .init();
+    }
     let cli = Cli::parse();
     // The command `serve-static` runs inside an app's unit, which needs no config and may
     // not be able to read one.

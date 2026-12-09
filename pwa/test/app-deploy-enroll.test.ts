@@ -3,8 +3,7 @@
 // Argon2id. Concurrent submissions must not create competing keys, and an unanswered
 // enrolment must stop showing pending state.
 //
-// Mock the connection and key store to control sends and deadlines. Real IndexedDB
-// needs a macrotask to settle, which conflicts with the fake timeout clock.
+// Real IndexedDB needs a macrotask to settle, which conflicts with the fake timeout clock.
 // Promise-based store mocks let crypto finish without advancing the enrolment deadline.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
@@ -15,7 +14,7 @@ import type { Frame } from '../src/wire.js';
 import type { Handlers } from '../src/views/types.js';
 import type { DeployEnrollView } from '../src/views/deploy-enroll.js';
 import { deployFingerprintOfHex } from '../src/deploy-identity.js';
-import { ENROLL_FINGERPRINT_TIMEOUT_MS } from '../src/model/deploy.js';
+import { ENROLL_FINGERPRINT_TIMEOUT_MS, KEY_MISMATCH } from '../src/model/deploy.js';
 
 document.body.innerHTML = '<div id="app"></div>';
 
@@ -56,7 +55,7 @@ vi.mock('../src/conn.js', () => ({
     sendListDevices(): void {}
     sendUsageLimits(): string { return 'n'; }
     sendRevoke(): string { return ''; }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -71,6 +70,8 @@ vi.mock('../src/store.js', () => ({
   loadDisplayPrefs: () => Promise.resolve({ formatMessages: true, thinkingAnimation: true }),
   DEFAULT_DISPLAY_PREFS: { formatMessages: true, thinkingAnimation: true },
   saveDisplayPrefs: vi.fn(() => Promise.resolve()),
+  loadDiagnostics: async () => null,
+  saveDiagnostics: async () => {},
   loadDeployKey: (...args: unknown[]) => mocks.loadDeployKey(...(args as [])),
   saveDeployKey: (...args: unknown[]) => mocks.saveDeployKey(...(args as [unknown])),
   markDeployKey: (...args: unknown[]) => mocks.markDeployKey(...(args as [string, unknown])),
@@ -148,8 +149,7 @@ test('a device with no stored key starts with hasKey false', async () => {
   expect(deployCtx().hasKey).toBe(false);
 });
 
-// The key load is deliberately not awaited before `run()` returns. Verify its later
-// result updates the enrolment view.
+// The key load is deliberately not awaited before `run()` returns.
 // Mutation: drop the `deployKeyLoaded` application in `app.ts`'s startup sequence —
 // this test then fails because `hasKey` stays `false` regardless of what storage held.
 test('a device with a stored key starts with hasKey true', async () => {
@@ -160,8 +160,6 @@ test('a device with a stored key starts with hasKey true', async () => {
 });
 
 // The saved key must be available while enrolment is still awaiting a fingerprint.
-// Verify the public key sent belongs to that generated key, and that busy state starts
-// before wrapping completes.
 // Mutation: omit the `enroll-key-saved` event after saving. The send is never requested,
 // so the send-count wait expires. The `hasKey` update belongs to `enrollKeySaved`.
 // Recorded mutation: skip the `enrollSent` application after `saveDeployKey` resolves —
@@ -179,7 +177,6 @@ test('a submitted PIN wraps a fresh key, saves it, and sends its public key', as
   expect(sentPub).toMatch(/^[0-9a-f]{64}$/); // Raw Ed25519 public key encoded as hex.
 }, 15_000);
 
-// Verify the app forwards the fingerprint event to the reducer and clears busy state.
 // Reducer-only tests cannot detect missing event wiring.
 // Mutation: omit `enrollBusy: false` from `fingerprintReceived`. The fingerprint appears
 // while the control still reads "Enrolling…", failing the busy-state assertion.
@@ -215,9 +212,8 @@ test('an echo that differs is K6 and the server value is never shown', async () 
   mocks.onCb!({ kind: 'deploy-fingerprint', fingerprint: 'feedf00d', nonce });
   await waitUntil(() => deployCtx().busy === false);
   expect(deployCtx().fingerprint).toBeNull();
-  expect(deployCtx().error).toBe('The server recorded a different key. Set up the key again.');
+  expect(deployCtx().error).toBe(KEY_MISMATCH);
   expect(mocks.markDeployKey).not.toHaveBeenCalled();
-  // Clear only the stored key that was sent.
   // Mutation: drop the `forget-deploy-key` arm in `perform`; never called.
   expect(mocks.forgetDeployKey).toHaveBeenCalledWith(mocks.sendDeployEnroll.mock.calls[0]![0]);
   expect(deployCtx().stage).toBe('none');
@@ -247,7 +243,6 @@ test('a new key is stored with its public half, marked not sent and not done', a
 const STORED = { salt: 'aa', nonce: 'bb', ciphertext: 'cc', argon2: { t: 2, m: 19456, p: 1, dkLen: 32 } };
 const PUB = 'cd'.repeat(32);
 
-// Resending after reload must reuse the saved public key.
 // Mutation: have `onDeployResend` call `onDeployEnroll`'s path; a new key is saved.
 test('after a reload, an unsent key is K5 and Send again re-sends the same public key', async () => {
   mocks.loadDeployKey.mockResolvedValue({ ...STORED, public_hex: PUB, sent: false, done: false });
@@ -267,7 +262,6 @@ test('after a reload, an unsent key is K5 and Send again re-sends the same publi
   expect(mocks.markDeployKey).toHaveBeenCalledWith(PUB, { sent: true });
 }, 15_000);
 
-// Restore `unconfirmed` for an echoed key whose setup is unfinished.
 // Mutation: drop the `done !== true` branch in `deployKeyRestored`; the
 // stage reads `set` and no fingerprint is shown.
 test('after a reload, an echoed key is K4 again, and Done marks it set up', async () => {
@@ -282,7 +276,6 @@ test('after a reload, an echoed key is K4 again, and Done marks it set up', asyn
   expect(mocks.markDeployKey).toHaveBeenCalledWith(PUB, { done: true });
 }, 15_000);
 
-// Legacy key records have no sent/done marks and must still restore as `set`.
 test('after a reload, a key from an older build is set up, as before', async () => {
   mocks.loadDeployKey.mockResolvedValue(STORED);
   await boot();
@@ -328,8 +321,7 @@ test('a second submit while one enrolment is in flight is dropped, not queued', 
 }, 15_000);
 
 // A successful send with no fingerprint must expire through `expire-enroll` and leave
-// the saved key available to resend. The mock returns a nonce without delivering a
-// matching event, exercising the unanswered-send path.
+// the saved key available to resend.
 // Mutation: return no `expire-enroll` effect from `enroll-sent`
 // (`model/app-model.ts`) — the wait never expires, and the assertions
 // after the clock advance fail.

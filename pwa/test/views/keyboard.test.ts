@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { test, expect, vi } from 'vitest';
-import { renderSession, type SessionState } from '../../src/views/session.js';
+import { type SessionState } from '../../src/views/session.js';
+import { renderSessionFixture as renderSession } from '../helpers/session-fixture.js';
 import { renderBrowser } from '../../src/views/browse.js';
 import type { Frame } from '../../src/wire.js';
 
 const noop = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(),
+  onSetNotify: vi.fn(),
   onOpenBrowser: vi.fn(), onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(),
@@ -18,7 +19,7 @@ function trace(seq: number, text: string): Frame {
 }
 
 const session = (over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null, resume: null, chat: null, ...over,
+  mode: 'running', stateWord: 'running', frames: [], stop: null, resume: null, chat: null, ...over,
 });
 
 test('an incoming trace frame does not take the half-typed message with it', () => {

@@ -1,12 +1,15 @@
+// @vitest-environment jsdom
 import { expect, vi, describe, it, afterEach } from 'vitest';
 import type { Conn } from '../src/conn.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
+import { apply, initialState, type AppEvent } from '../src/model/app-model.js';
+import type { AppState } from '../src/model/types.js';
 import {
   pairedConn, serverSend, controlRecord, connected, sentFramesIn, deliverFrameTo,
 } from './helpers/conn-fixture.js';
 
 // Restore real timers even when a test fails before its own cleanup.
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 // Sign preview requests because their response grants a URL usable without a Noise
 // session. Direct replies use sequence zero and must be intercepted before multipart
@@ -44,6 +47,85 @@ function previewNonce(sent: (Uint8Array | string)[], i = 0): string {
 }
 
 describe('asking for a preview', () => {
+  for (const settlement of ['deadline', 'request-refused', 'parse-error'] as const) {
+    it.each(['ready', 'unanswered'] as const)(`keeps read/preview slots independent after ${settlement}, dropping old %s from a failed read-first PDF`, async (outcome) => {
+      // Mutation: unrequested-preview-accepted, restoring the checking-only
+      // model guard. These events come through the real encrypted Conn path.
+      vi.useFakeTimers();
+      const { conn, sent, events } = await connected({ readAnswerTimeoutMs: 100, previewAnswerTimeoutMs: 1000 });
+      let state: AppState = { ...initialState, navigation: { ...initialState.navigation, openModel: 'm1' } };
+      const dispatch = (event: AppEvent) => {
+        const next = apply(state, event);
+        state = next.state;
+        for (const effect of next.effects) {
+          if (effect.kind === 'send-read') conn.sendRead(effect.modelId, effect.path, effect.offset);
+          else if (effect.kind === 'send-preview') conn.sendPreview(effect.modelId, effect.path);
+          else if (effect.kind !== 'report-error') throw new Error(`Unexpected effect: ${effect.kind}`);
+        }
+        return next;
+      };
+      conn.on(dispatch);
+      // Observe the actual family slots as well as their encrypted replies.
+      const slots = (conn as unknown as { files: {
+        pendingReads: Map<string, { modelId: string; path: string }>;
+        pendingPreviews: Map<string, { modelId: string; path: string }>;
+      } }).files;
+      const open = (path: string, size?: number) => dispatch({
+        kind: 'ui-open-file', modelId: 'm1', path, from: { kind: 'chat' }, screen: path, size,
+      });
+      const answerPreview = (nonce: string, token: string) => deliverDirectFrame(conn, outcome === 'ready'
+        ? { type: 'preview_ready', body: { model_id: 'm1', nonce, token, kind: 'pdf' } }
+        : { type: 'request_refused', body: { command: 'preview', nonce } });
+      try {
+        open('a.pdf', 10);
+        const first = previewNonce(sent);
+        dispatch({ kind: 'ui-file-back' });
+        expect(open('b.pdf').effects).toEqual([{ kind: 'send-read', modelId: 'm1', path: 'b.pdf' }]);
+        const read = [...slots.pendingReads.keys()][0]!;
+        expect(slots.pendingReads.get(read)).toMatchObject({ modelId: 'm1', path: 'b.pdf' });
+        expect(slots.pendingPreviews.get(first)).toMatchObject({ modelId: 'm1', path: 'a.pdf' });
+        expect(state.navigation.preview).toMatchObject({ path: 'b.pdf', checking: true });
+
+        if (settlement === 'deadline') vi.advanceTimersByTime(100);
+        else deliverDirectFrame(conn, settlement === 'request-refused'
+          ? { type: 'request_refused', body: { command: 'read', nonce: read } }
+          : { type: 'file_window', body: { model_id: 'm1', path: 'b.pdf', nonce: read } });
+        expect(events.at(-1)).toMatchObject(settlement === 'parse-error'
+          ? { kind: 'error', about: 'files' } : { kind: 'read-unanswered', modelId: 'm1', path: 'b.pdf' });
+        expect(slots.pendingReads.size).toBe(0);
+        expect([...slots.pendingPreviews.keys()]).toEqual([first]);
+        expect(previewFramesIn(sent)).toHaveLength(1);
+        expect(state.navigation.preview).toMatchObject({ path: 'b.pdf', unanswered: true });
+        expect(state.navigation.preview?.checking).toBeUndefined();
+        const failed = state;
+
+        answerPreview(first, 'a-token');
+        expect(events.at(-1)).toEqual(outcome === 'ready'
+          ? { kind: 'preview-ready', modelId: 'm1', token: 'a-token', previewKind: 'pdf' }
+          : { kind: 'preview-unanswered', modelId: 'm1', path: 'a.pdf' });
+        expect(slots.pendingPreviews.size).toBe(0);
+        expect(state).toBe(failed);
+        expect(state.navigation.preview?.token).toBeUndefined();
+
+        // A fresh open whose read succeeds does ask for preview. Even zero is
+        // a known size; its own first ready or refused answer must still land.
+        dispatch({ kind: 'ui-file-back' });
+        open('b.pdf');
+        deliverDirectFrame(conn, { type: 'file_window', body: {
+          model_id: 'm1', path: 'b.pdf', nonce: [...slots.pendingReads.keys()][0],
+          total: 0, offset: 0, length: 0, text: '', refused: 'not_text',
+        } });
+        expect(slots.pendingReads.size).toBe(0);
+        const second = previewNonce(sent, 1);
+        expect(slots.pendingPreviews.get(second)?.path).toBe('b.pdf');
+        answerPreview(second, 'b-token');
+        expect(state.navigation.preview).toMatchObject(outcome === 'ready'
+          ? { path: 'b.pdf', total: 0, token: 'b-token' } : { path: 'b.pdf', total: 0, unanswered: true });
+        expect(slots.pendingPreviews.size).toBe(0);
+      } finally { conn.dispose(); }
+    });
+  }
+
   // The preview URL grants file access without a session. Sign the path so it cannot be
   // substituted to grant another file, and sign the action so another command's payload
   // cannot be reused for preview.
@@ -67,8 +149,7 @@ describe('asking for a preview', () => {
     conn.dispose();
   });
 
-  // The signature covers only action, resident, path, nonce and timestamp. Additional
-  // options must not be interpreted as preview grants.
+  // Additional options must not be interpreted as preview grants.
   it('signs the file it asks for and no option beside it', async () => {
     const { conn, sent } = await connected();
     conn.sendPreview('m1', 'report.pdf');
@@ -78,8 +159,8 @@ describe('asking for a preview', () => {
     conn.dispose();
   });
 
-  // Accept only PDF preview replies. An unsupported legacy `html` reply must leave the
-  // request pending until a valid answer or its deadline.
+  // An unsupported legacy `html` reply must leave the request pending until a valid
+  // answer or its deadline.
   it('raises nothing for an answer of any kind but pdf', async () => {
     const { conn, events } = await connected();
     const nonce = conn.sendPreview('m1', 'a.pdf');
@@ -136,10 +217,8 @@ describe('asking for a preview', () => {
     conn.dispose();
   });
 
-  // There is no `preview_refused` reply. An unavailable preview socket, exhausted
-  // worker slots, a rejected path or a failed descriptor handoff can leave no preview
-  // answer. Keep a deadline so these failures cannot leave the screen waiting
-  // indefinitely.
+  // Lost replies still need a deadline even though known server failures
+  // now answer immediately with their cause.
   it('says so when nobody answers — after the deadline, and not before', async () => {
     vi.useFakeTimers();
     const { conn, events } = await connected({ previewAnswerTimeoutMs: 100 });
@@ -154,8 +233,6 @@ describe('asking for a preview', () => {
     vi.useRealTimers();
   });
 
-  // Supersession must cancel the old deadline and retain one for the replacement
-  // request. Report only the replacement's unanswered status.
   it('keeps a deadline over the ask that superseded another', async () => {
     vi.useFakeTimers();
     const { conn, events } = await connected({ previewAnswerTimeoutMs: 100 });
@@ -247,9 +324,8 @@ describe('asking for a preview', () => {
     vi.useRealTimers();
   });
 
-  // Require `control` as well as `preview_ready`. The resident-accessible control-plane
-  // link cannot publish on `update`, but that upstream restriction does not make
-  // another channel a valid preview reply.
+  // The resident-accessible control-plane link cannot publish on `update`, but that
+  // upstream restriction does not make another channel a valid preview reply.
   it('ignores a preview_ready arriving on another channel', async () => {
     vi.useFakeTimers();
     const { conn, sent, events } = await connected({ previewAnswerTimeoutMs: 100 });
@@ -264,4 +340,46 @@ describe('asking for a preview', () => {
     conn.dispose();
     vi.useRealTimers();
   });
+});
+
+for (const reason of ['too_large', 'not_found', 'not_a_file', 'not_previewable', 'unavailable', 'future_reason']) {
+  it(`ends a refused preview immediately with ${reason}, before its deadline`, async () => {
+    vi.useFakeTimers();
+    const {conn, events, cache} = await connected();
+    const nonce = conn.sendPreview('m1', 'a.pdf');
+    const before = cache.frames('control');
+    deliverDirectFrame(conn, {type: 'preview_refused', body: {nonce, reason}});
+    expect(events.at(-1)).toEqual({kind: 'preview-refused', modelId: 'm1', path: 'a.pdf', reason});
+    expect(cache.frames('control')).toEqual(before);
+    expect(events.filter(e => e.kind === 'error')).toEqual([]);
+    const answered = [...events];
+    deliverDirectFrame(conn, {type: 'request_refused', body: {command: 'preview', nonce}});
+    vi.advanceTimersByTime(20_000);
+    expect(events).toEqual(answered);
+    conn.dispose();
+  });
+}
+
+it('a lone request_refused still ends a preview immediately', async () => {
+  vi.useFakeTimers();
+  const {conn, events} = await connected();
+  const nonce = conn.sendPreview('m1', 'a.pdf');
+  deliverDirectFrame(conn, {type: 'request_refused', body: {command: 'preview', nonce}});
+  expect(events.at(-1)).toEqual({kind: 'preview-unanswered', modelId: 'm1', path: 'a.pdf'});
+  conn.dispose();
+});
+
+it.each([
+  ['too_large', 'This file is too large to show.'],
+  ['not_found', 'Nothing is there any more.'],
+  ['not_a_file', 'This file could not be shown as a document.'],
+  ['not_previewable', 'This file could not be shown as a document.'],
+  ['unavailable', 'Couldn’t open. Try again.'],
+  ['future_reason', 'Couldn’t open. Try again.'],
+])('renders preview refusal %s with its cause or the fallback', async (reason, sentence) => {
+  const {renderPreview} = await import('../src/views/preview.js');
+  const root = document.createElement('div');
+  renderPreview(root, {modelId: 'm1', path: 'a.pdf', from: {kind: 'chat'}, refused: reason},
+    {onFileBack() {}, onPdfFailed() {}});
+  expect(root.querySelector('[data-preview-state="refused"]')?.textContent).toBe(sentence);
 });

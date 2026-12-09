@@ -152,8 +152,7 @@ mod tests {
         holder.join().unwrap();
     }
 
-    /// Two threads running transactions through one gate are never inside a
-    /// transaction at the same time. The test runs against `RegistryGate`, the
+    /// The test runs against `RegistryGate`, the
     /// type that serialises the transactions, rather than through a shared
     /// `Cp`.
     #[test]

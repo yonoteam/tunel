@@ -79,7 +79,6 @@ ensure_config_keys() {
     echo
     echo "== control-plane config =="
     # Without browse_root, `load()` reads None and browse and launch refuse.
-    # Add only a commented example when neither a value nor an example exists.
     # Accept disabled browse and launch until the accessible directory tree is
     # explicitly configured. Installation must not choose which tree the phone may access.
     if grep -qE '^[[:space:]]*browse_root[[:space:]]*=' "$PREFIX/cp.toml"; then
@@ -114,7 +113,7 @@ TOML
     # Both daemons can derive a preview socket beside the control-plane socket.
     # Default installer paths match that derivation.
     # Write the path explicitly so operators can inspect and change it without
-    # knowing that derivation. Preserve any path the operator already configured.
+    # knowing that derivation.
     #
     # Appending is safe in cp.toml because it has no table headers. The same
     # operation in tunneld.toml would put the key inside [wg].
@@ -142,7 +141,6 @@ TOML
     echo "== tunnel config =="
     # Keep the explicit listener path consistent with the control-plane path
     # before restarting tunneld. Insert above [wg] to make it a top-level key.
-    # Preserve an existing value.
     if grep -qE '^[[:space:]]*preview_socket[[:space:]]*=' "$PREFIX/tunneld.toml"; then
         echo "   preview_socket already set, left alone:"
         grep -E '^[[:space:]]*preview_socket[[:space:]]*=' "$PREFIX/tunneld.toml" | sed 's/^/     /'

@@ -22,7 +22,6 @@ pub struct Enrolled {
     pub client_config: String,
 }
 
-/// Infer the interface from the config filename, with `wg0` as fallback.
 pub fn iface_of(wg_conf: &Path) -> String {
     wg_conf
         .file_stem()
@@ -31,8 +30,6 @@ pub fn iface_of(wg_conf: &Path) -> String {
         .to_string()
 }
 
-/// The reader treats a missing config as empty and propagates other read
-/// failures.
 pub fn read_conf(path: &Path) -> anyhow::Result<String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),

@@ -556,7 +556,6 @@ fn build_hides(cx: &Ctx, ds: &[Directive], own: Option<Own>) {
     chmod(&f, 0, "hide");
 
     // Allow search without listing when the unit has its own credentials.
-    // Without credentials, deny all access to the cover with mode 000.
     mkdir(&cover, 0o700, "credentials");
     if let Some(o) = &own {
         mkdir(&cover.join(&o.name), 0o500, "credentials");

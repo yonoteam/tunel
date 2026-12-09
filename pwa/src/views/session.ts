@@ -1,20 +1,21 @@
-import { backBracket, backLabel, basename, el, residentDisplayName } from './parts.js';
+import { pinHistoryNewest } from './history-window.js';
+import { conversationLinkIndicator } from './link-indicator.js';
+import { backBracket, backLabel, basename, el, FOLDER_D, residentDisplayName, stateWord } from './parts.js';
 import type { Handlers } from './types.js';
 import {
   stopStatusText, stopBannerClass, resumeStatusText, resumeBannerClass, resumeBannerIcon, stopBannerIcon,
-  stoppedDivider,
 } from './session-status.js';
-import { refreshTail, isThinkingNow } from './session-tail.js';
+import { type ResidentHistoryWindow, isThinkingNow, EDGE_PX } from './session-tail.js';
 import { DEFAULT_DISPLAY_PREFS } from '../store.js';
 import { MEDIA_SETTLED_EVENT } from '../audio-capture.js';
 import {
-  composer, refreshSendState, restoreUndeliveredDraft, refreshStopSlot, refreshResumeSlot, refreshActionSlot,
+  composer, refreshSendState, restoreUndeliveredDraft, refreshStopSlot, refreshResumeSlot, refreshModelSwitchSlot, refreshActionSlot,
   applyMode, refreshStatePill, refreshSessionContext, fitComposer,
 } from './session-shell.js';
 import { pathIcon } from './session-parts.js';
 import { FOLDER_STROKE, FOLDER_VIEWBOX, contextGauge, folderBoxPx } from './gauge.js';
 import { renderCompactSheet } from './compact-sheet.js';
-import { renderModelSheet } from './model-sheet.js';
+import { drawModelSheet } from './model-sheet.js';
 import { forgetDismissible, renderForgetConfirmation, renderForgetStatus } from './list.js';
 import {
   captureBulkSelectionFocus, renderBulkRemovalControls, renderBulkSelectionControl,
@@ -27,10 +28,10 @@ import type { ActivityRow } from '../model/types.js';
 // Preserve the public status exports while keeping their implementation in
 // `session-status.ts`.
 export { isDefiniteResumeRefusal } from './session-status.js';
-export { stopStatusText, stopBannerClass, resumeStatusText, resumeBannerClass, resumeBannerIcon, stopBannerIcon, stoppedDivider };
+export { stopStatusText, stopBannerClass, resumeStatusText, resumeBannerClass, resumeBannerIcon, stopBannerIcon };
 // Preserve imports used by callers and tests after separating the row and
 // icon implementations into `session-parts.ts`.
-export { COMPOSER_MAX_ROWS, GAP_PAGE, traceRow, chatFailureRow, pathIcon, crossIcon, sendIcon } from './session-parts.js';
+export { COMPOSER_MAX_ROWS, traceRow, chatFailureRow, pathIcon, crossIcon, sendIcon } from './session-parts.js';
 export type { SessionState, SessionMode, TraceContext } from './session-parts.js';
 
 /** Gears refresh independently of the tail's redraw plan. Reserve their strip
@@ -58,7 +59,7 @@ function refreshSessionRemoval(
   let action = top.querySelector('[data-session-remove]') as HTMLButtonElement | null;
   if (eligible && row) {
     if (!action) {
-      action = el('button', { className: 'btn btn--sm session-remove-action' }, 'Remove') as HTMLButtonElement;
+      action = el('button', { className: 'btn--text is-halt session-remove-action' }, 'Remove') as HTMLButtonElement;
       action.setAttribute('data-session-remove', modelId);
       action.addEventListener('click', () => h.onConfirmForget(modelId));
       top.appendChild(action);
@@ -66,8 +67,6 @@ function refreshSessionRemoval(
     const name = residentDisplayName(row);
     action.setAttribute('aria-label', `Remove ${name}`);
     action.title = `Remove ${name}`;
-    action.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;'
-      + 'flex:none;min-width:44px;min-height:44px;padding:0 10px;';
   } else {
     action?.remove();
   }
@@ -129,8 +128,8 @@ const columnLock = new WeakMap<HTMLElement, () => void>();
  * See `lockColumnToVisualViewport`. */
 export const RELOCK_FRAMES = 4;
 
-const DOCUMENT_NUDGES = ['focusin', 'focusout', 'visibilitychange'] as const;
-const WINDOW_NUDGES = ['pageshow', 'scroll', MEDIA_SETTLED_EVENT] as const;
+export const DOCUMENT_NUDGES = ['focusin', 'focusout', 'visibilitychange'] as const;
+export const WINDOW_NUDGES = ['pageshow', 'scroll', MEDIA_SETTLED_EVENT] as const;
 
 /** Size and position the fixed column from visual viewport height and offset.
  * Let the trace pane's `flex:1` consume the space left by headers, slots,
@@ -201,9 +200,8 @@ function lockColumnToVisualViewport(column: HTMLElement): () => void {
     if (h <= 0 || key === wrote) return;
     wrote = key;
     const tail = column.querySelector<HTMLElement>('.trace-tail');
-    // Measure bottom pinning before relayout, using the same 8px tolerance
-    // as `refreshTail`.
-    const atBottom = tail !== null && tail.scrollHeight - tail.scrollTop - tail.clientHeight < 8;
+    // Measure bottom pinning before relayout.
+    const atBottom = tail !== null && tail.scrollHeight - tail.scrollTop - tail.clientHeight < EDGE_PX;
     column.style.height = `${h}px`;
     column.style.transform = y === 0 ? '' : `translateY(${y}px)`;
     // Remove home-indicator clearance when the keyboard covers the bottom.
@@ -218,7 +216,7 @@ function lockColumnToVisualViewport(column: HTMLElement): () => void {
     // zero while the keyboard is visible.
     const covered = document.documentElement.clientHeight - h * (vv!.scale || 1) > KEYBOARD_MIN_PX;
     column.toggleAttribute('data-bottom-covered', covered);
-    if (tail && atBottom) tail.scrollTop = tail.scrollHeight;
+    if (tail && atBottom) pinHistoryNewest(tail);
   }
   vv.addEventListener('resize', apply, { passive: true });
   vv.addEventListener('scroll', apply, { passive: true });
@@ -229,30 +227,21 @@ function lockColumnToVisualViewport(column: HTMLElement): () => void {
   return release;
 }
 
-/** Keep this path identical to the browse directory glyph so the header and
- * listing use the same folder shape. */
-const FOLDER_D = 'M3 7.5A1.5 1.5 0 014.5 6h4.2l2 2.4h8.8A1.5 1.5 0 0121 9.9V18a1.5 1.5 0 01-1.5 1.5h-15A1.5 1.5 0 013 18z';
-
 /** Open files relative to this resident's working directory. Omit the button
  * when `onOpenFiles` is absent, rather than exposing an inert control.
  *
- * Use a real button so `assertTargets` measures it. Keep the 44px target
- * geometry inline so target size does not depend on a matching cached
- * stylesheet. The CSP permits inline styles. The button's `flex:none`
+ * Use a real button so `assertTargets` measures it. `.icon-btn` gives the
+ * 44px target, in the stylesheet the service worker caches with this
+ * script. Its `flex:none`
  * prevents long titles from shrinking its target below 44px or pushing it
  * off-screen. The gauge supplies `margin-left:auto` before Files, and the
  * `min-width:0` title ellipsises as the header narrows. */
 function filesButton(modelId: string, h: Handlers): HTMLElement | null {
   if (!h.onOpenFiles) return null;
-  const btn = el('button', { className: 'files-btn' });
-  // Expose the button's session identity to DOM inspection.
+  const btn = el('button', { className: 'icon-btn files-btn' });
   btn.setAttribute('data-open-files', modelId);
-  // Name the icon-only control for assistive technology.
   btn.setAttribute('aria-label', 'Files');
   btn.title = 'Files';
-  btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;'
-    + 'flex:none;width:44px;height:44px;border-radius:11px;'
-    + 'margin-right:6px;color:var(--accent);';
   // Size the folder outline to 95% of the adjacent gauge ring's height. The
   // path occupies only 13.5 of 24 vertical units: a 20px box drew an 11px
   // folder beside a 31px ring. Crop to the outline and derive size from the
@@ -286,17 +275,15 @@ function refreshFilesButton(shell: HTMLElement, modelId: string, state: SessionS
 }
 
 /** Reopen the last file opened from this resident. Hidden until
- * `h.lastFile` names one and `h.onOpenLastFile` exists. */
+ * `h.lastFile` names one and `h.onOpenFile` exists. */
 function lastFileButton(modelId: string, name: string, h: Handlers): HTMLElement {
-  const btn = el('button', { className: 'files-btn' });
+  const btn = el('button', { className: 'icon-btn files-btn' });
   btn.setAttribute('data-open-last-file', modelId);
+  btn.setAttribute('data-last-file-path', h.lastFile!);
   btn.setAttribute('aria-label', `Open ${name} again`);
   btn.title = `Open ${name} again`;
-  btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;'
-    + 'flex:none;width:44px;height:44px;border-radius:11px;'
-    + 'margin-right:6px;color:var(--accent);';
   btn.appendChild(backBracket('right'));
-  btn.addEventListener('click', () => h.onOpenLastFile?.(modelId));
+  btn.addEventListener('click', () => h.onOpenFile?.(modelId, h.lastFile!, { kind: 'chat' }));
   return btn;
 }
 
@@ -305,11 +292,11 @@ function refreshLastFileButton(shell: HTMLElement, modelId: string, state: Sessi
   if (!actions) return;
   const existing = actions.querySelector('[data-open-last-file]') as HTMLElement | null;
   const files = actions.querySelector('[data-open-files]');
-  const allowed = h.lastFile !== undefined && h.onOpenLastFile !== undefined && files !== null
+  const allowed = h.lastFile !== undefined && h.onOpenFile !== undefined && files !== null
     && (state.native === undefined || state.native.controls.fileRoot);
   if (!allowed) { existing?.remove(); return; }
   const name = h.lastFile!.slice(h.lastFile!.lastIndexOf('/') + 1);
-  if (existing && existing.getAttribute('aria-label') === `Open ${name} again`) return;
+  if (existing && existing.getAttribute('data-last-file-path') === h.lastFile) return;
   existing?.remove();
   files!.after(lastFileButton(modelId, name, h));
 }
@@ -323,8 +310,8 @@ const CHEVRON_D = 'M6 9.5l6 6 6-6';
  * heading in the accessibility tree and the `.session-top h2` shrink and
  * ellipsis styles, while introducing default button styling.
  *
- * Set the 44px minimum inline so `assertTargets` measures a valid control
- * instead of a roughly 22px heading. Keep the chevron `flex:none` so long
+ * `.session-top h2 .title-btn` gives the 44px minimum, so `assertTargets`
+ * measures a valid control instead of a roughly 22px heading. Keep the chevron `flex:none` so long
  * text shrinks without hiding the affordance. The connected ellipsis rules
  * for both elements belong in `.session-top h2 .title-btn` in `app.css`.
  *
@@ -332,11 +319,8 @@ const CHEVRON_D = 'M6 9.5l6 6 6-6';
 function addModelPickerButton(heading: HTMLElement, modelId: string, label: HTMLElement, h: Handlers): void {
   const btn = el('button', { className: 'title-btn' }) as HTMLButtonElement;
   btn.setAttribute('data-model-picker', modelId);
-  // Expose the icon-only modal action to assistive technology.
   btn.setAttribute('aria-haspopup', 'dialog');
   btn.setAttribute('aria-label', 'Model');
-  btn.style.cssText = 'display:inline-flex;align-items:center;gap:4px;'
-    + 'min-width:0;max-width:100%;min-height:44px;';
   const chev = pathIcon([CHEVRON_D]);
   chev.setAttribute('data-title-chevron', '');
   (chev as unknown as HTMLElement).style.flex = 'none';
@@ -405,22 +389,28 @@ function refreshNativeReadOnly(shell: HTMLElement, modelId: string, state: Sessi
   if (!slot) return;
   const readOnly = state.native !== undefined && !state.native.controls.directInput;
   if (!readOnly) { slot.replaceChildren(); return; }
-  const line = el('div', { className: 'native-read-only' },
-    'No measured direct-input route. This native conversation is read-only.');
-  line.setAttribute('data-native-read-only', '');
-  // Neither measured harness route accepts direct sub-agent input. Offer a
-  // draft in the parent's conversation for relay instead. Preserve the relay
-  // button node across renders so an active tap is not interrupted.
+  // Neither measured harness route accepts direct sub-agent input. The line
+  // offers a draft in the parent's conversation instead, as an action inside
+  // the sentence. Preserve the action's node across renders so an active tap
+  // is not interrupted.
   const relay = state.native?.owner && state.row && h.onAskParentRelay ? state.native.owner : null;
   const existing = slot.querySelector<HTMLButtonElement>('[data-ask-parent-relay]');
-  if (!relay) { slot.replaceChildren(line); return; }
-  const button = existing ?? (el('button', { className: 'btn btn--wide' }) as HTMLButtonElement);
+  const line = el('div', { className: 'native-read-only' });
+  line.setAttribute('data-native-read-only', '');
+  if (!relay) {
+    line.textContent = 'Read-only. Message the parent instead.';
+    slot.replaceChildren(line);
+    return;
+  }
+  line.appendChild(document.createTextNode('Read-only. '));
+  const button = existing ?? (el('button', { className: 'relay-link' }) as HTMLButtonElement);
+  button.setAttribute('type', 'button');
   button.setAttribute('data-ask-parent-relay', '');
-  button.textContent = 'Ask the parent to relay';
-  button.setAttribute('aria-label', `Ask ${relay.name} to relay a message`);
-  button.style.minHeight = '44px';
+  button.textContent = 'Message the parent instead.';
+  button.setAttribute('aria-label', `Message ${relay.name} instead`);
   button.onclick = () => h.onAskParentRelay?.(relay.id, modelId);
-  slot.replaceChildren(line, button);
+  line.appendChild(button);
+  slot.replaceChildren(line);
 }
 
 function refreshNativeScopeCopy(shell: HTMLElement, state: SessionState): void {
@@ -428,7 +418,7 @@ function refreshNativeScopeCopy(shell: HTMLElement, state: SessionState): void {
   if (!slot) return;
   const isOwnerUnitFiles = state.native?.executionScope === 'owner-unit'
     && state.native.controls.fileRoot;
-  slot.textContent = isOwnerUnitFiles ? 'The files root belongs to the owning execution unit.' : '';
+  slot.textContent = isOwnerUnitFiles ? 'Files belong to the parent.' : '';
   slot.hidden = !isOwnerUnitFiles;
 }
 
@@ -443,14 +433,13 @@ function refreshPaneSwitch(shell: HTMLElement, modelId: string, state: SessionSt
   slot.setAttribute('role', 'tablist');
   slot.setAttribute('aria-label', 'Resident views');
   for (const [pane, label] of [
-    ['conversation', 'Conversation'], ['spawned', 'Spawned'],
+    ['conversation', 'Chat'], ['spawned', 'Spawned'],
   ] as const) {
     const button = el('button', { className: 'session-pane-tab' }, label) as HTMLButtonElement;
     button.setAttribute('data-session-pane', pane);
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-selected', String((state.pane ?? 'conversation') === pane));
     button.setAttribute('aria-pressed', String((state.pane ?? 'conversation') === pane));
-    button.style.minHeight = '44px';
     button.addEventListener('click', () => pane === 'spawned'
       ? h.onOpenSpawnedPane!(modelId) : h.onShowConversationPane!(modelId));
     slot.appendChild(button);
@@ -474,10 +463,9 @@ function refreshSpawnedEditAction(
   if (!button) {
     const actions = shell.querySelector('[data-session-trailing-actions]') as HTMLElement | null;
     if (!actions) return;
-    button = el('button', { className: 'spawned-edit-button' }, 'Edit') as HTMLButtonElement;
+    button = el('button', { className: 'btn--text' }, 'Edit') as HTMLButtonElement;
     button.type = 'button';
     button.setAttribute('data-spawned-edit', '');
-    button.style.cssText = 'flex:none;min-width:44px;height:44px;padding:0 5px;';
     const files = actions.querySelector('[data-open-files]');
     if (files) actions.insertBefore(button, files);
     else actions.appendChild(button);
@@ -486,12 +474,12 @@ function refreshSpawnedEditAction(
   if (active) {
     button.textContent = 'Done';
     button.setAttribute('data-bulk-done', '');
-    button.setAttribute('aria-label', 'Done editing spawned residents');
+    button.setAttribute('aria-label', 'Done editing sub-agents');
     button.onclick = () => h.onBulkExit?.();
   } else {
     button.removeAttribute('data-bulk-done');
     button.textContent = 'Edit';
-    button.setAttribute('aria-label', 'Edit spawned residents');
+    button.setAttribute('aria-label', 'Edit sub-agents');
     button.onclick = () => h.onBulkEdit?.({ kind: 'children', parentId: modelId });
   }
   button.disabled = h.onBulkEdit === undefined && !active;
@@ -508,20 +496,6 @@ function refreshSpawnedPane(
   if (!inSpawnedPane) return;
 
   const spawned = state.spawnedPane;
-  const gap = spawned?.gap;
-  if (gap && gap.count > 0) {
-    const marker = el('div', { className: 'gapmark native-gap' });
-    marker.setAttribute('data-native-gap', '');
-    marker.appendChild(el('span', { className: 'rule' }));
-    const load = el('button', {}, `Show ${gap.count} earlier`) as HTMLButtonElement;
-    load.setAttribute('data-expand-native-gap', '');
-    load.style.minHeight = '44px';
-    load.addEventListener('click', () => h.onExpandGap(`native-unattributed/${modelId}`));
-    marker.appendChild(load);
-    marker.appendChild(el('span', { className: 'rule' }));
-    pane.appendChild(marker);
-  }
-
   const children = el('section', { className: 'spawned-child-section' });
   children.setAttribute('aria-label', 'Immediate spawned sub-agents');
   const heading = el('div', { className: 'spawned-child-heading' });
@@ -545,7 +519,7 @@ function refreshSpawnedPane(
     && state.bulkRemoval.scope.parentId === modelId ? state.bulkRemoval : undefined;
   if (!spawned || (displayedChildren.length === 0 && !spawned.unidentified
     && (finished?.total ?? 0) === 0)) {
-    children.appendChild(el('p', { className: 'hint' }, 'No spawned residents.'));
+    children.appendChild(el('p', { className: 'hint' }, 'No sub-agents.'));
   } else {
     const list = el('div', { className: 'spawned-child-list' });
     // Sort spawned children by `last_activity` so the most recently active is easiest
@@ -588,14 +562,15 @@ function spawnedResidentRow(
   } else open.textContent = child.name;
   open.setAttribute('data-open-spawned-child', child.id);
   open.setAttribute('aria-label', `Open ${spawnedName(child)}`);
-  open.style.minHeight = '44px';
   if (selecting) open.disabled = true;
   open.addEventListener('click', () => h.onOpenSpawnedChild?.(modelId, child.id));
   item.appendChild(open);
   if (selecting) item.appendChild(renderBulkSelectionControl(child, scope, allRows, selecting, h));
-  const kind = child.execution_kind === 'native' ? 'Native task' : 'Independent child';
+  const kind = child.execution_kind === 'native' ? 'Sub-agent' : 'Resident';
   const nativeState = child.execution_kind === 'native' ? child.native_state : undefined;
-  item.appendChild(el('p', { className: 'hint' }, `${kind} · ${nativeState ?? child.state}`));
+  const state = nativeState ?? child.state;
+  // An unknown state is shown by the dot alone, never as a word.
+  item.appendChild(el('p', { className: 'hint' }, state === 'unknown' ? kind : `${kind} · ${stateWord(state)}`));
   return item;
 }
 
@@ -613,7 +588,6 @@ function finishedChildrenRow(
     ? `${finished.total} finished, ${finished.failed} failed`
     : `${finished.total} finished`;
   const open = el('button', { className: 'btn btn--wide spawned-child-open' }, title) as HTMLButtonElement;
-  open.style.minHeight = '44px';
   const after = finished.next;
   open.disabled = h.onListFinishedChildren === undefined
     || (finished.phase === 'walking' && after === undefined);
@@ -641,7 +615,6 @@ function foundRow(modelId: string, child: ActivityRow, selecting: boolean, h: Ha
   if (named !== undefined) open.appendChild(el('span', { className: 'spawned-nickname' }, named));
   open.setAttribute('data-open-found', child.id);
   open.setAttribute('aria-label', named !== undefined ? `Open ${FOUND_LABEL} (${named})` : `Open ${FOUND_LABEL}`);
-  open.style.minHeight = '44px';
   if (selecting) open.disabled = true;
   open.addEventListener('click', () => h.onOpenFoundProcess?.(modelId, child.id));
   item.appendChild(open);
@@ -667,11 +640,10 @@ function unidentifiedRow(modelId: string, selecting: boolean, h: Handlers): HTML
   const open = el('button', { className: 'btn btn--wide spawned-child-open' }, 'Unidentified sub-agent') as HTMLButtonElement;
   open.setAttribute('data-open-spawned-child', id);
   open.setAttribute('aria-label', 'Open Unidentified sub-agent');
-  open.style.minHeight = '44px';
   if (selecting) open.disabled = true;
   open.addEventListener('click', () => h.onOpenSpawnedChild?.(modelId, id));
   item.appendChild(open);
-  item.appendChild(el('p', { className: 'hint' }, 'Not matched to a sub-agent · read-only'));
+  item.appendChild(el('p', { className: 'hint' }, 'Not matched to a sub-agent. Read-only.'));
   return item;
 }
 
@@ -682,7 +654,7 @@ function unidentifiedRow(modelId: string, selecting: boolean, h: Handlers): HTML
 function refreshConversationRegions(shell: HTMLElement, inSpawnedPane: boolean): void {
   for (const selector of [
     '[data-context-slot]', '[data-session-remove]', '[data-session-remove-slot]',
-    '[data-session-context]', '.state-slot', '.resume-slot',
+    '[data-session-context]', '.state-slot', '.resume-slot', '.model-switch-slot',
     '.trace-tail', '[data-native-read-only-slot]', '.composer', '.action-slot', '.stop-slot',
   ]) {
     const node = shell.querySelector<HTMLElement>(selector);
@@ -723,19 +695,20 @@ function refreshCompactSheet(
   else shell.appendChild(sheet);
 }
 
-/** Append the model sheet to the shell to overlay the whole conversation.
- * Remove it when closed: `assertTargets` skips controls inside collapsed
- * ancestors, so a zero-height retained sheet could escape target
- * measurement. */
+/** Append the model sheet to the shell to overlay the whole conversation,
+ * and patch it in place while it stays open so its wheel keeps the row the
+ * operator scrolled to. Remove it when closed: `assertTargets` skips controls
+ * inside collapsed ancestors, so a zero-height retained sheet could escape
+ * target measurement. */
 function refreshModelSheet(
   shell: HTMLElement, modelId: string, state: SessionState, h: Handlers,
 ): void {
-  const existing = shell.querySelector('[data-model-sheet-wrap]');
   const open = state.modelPickerOpen === true && canSelectNativeModel(state)
     && h.onSetHarnessModel !== undefined
     && h.onCloseModelPicker !== undefined;
-  if (!open) { existing?.remove(); return; }
-  const sheet = renderModelSheet(
+  if (!open) { shell.querySelector('[data-model-sheet-wrap]')?.remove(); return; }
+  drawModelSheet(
+    shell,
     {
       modelId,
       ...(state.row !== undefined ? { row: state.row } : {}),
@@ -744,13 +717,11 @@ function refreshModelSheet(
     },
     { onSetHarnessModel: h.onSetHarnessModel!, onCloseModelPicker: h.onCloseModelPicker! },
   );
-  if (existing) existing.replaceWith(sheet);
-  else shell.appendChild(sheet);
 }
 
 export function renderSession(
   root: HTMLElement, modelId: string, state: SessionState, h: Handlers,
-  now: number = Date.now(),
+  history: ResidentHistoryWindow | null,
 ): void {
   let shell = root.firstElementChild as HTMLElement | null;
   // Key the shell only by resident id. Patch mode as an attribute so
@@ -780,6 +751,9 @@ export function renderSession(
     back.addEventListener('click', () => h.onBack());
     top.appendChild(back);
     top.appendChild(sessionTitle(modelId, state, h));
+    const linkSlot = el('span', { className: 'session-link-slot' });
+    linkSlot.setAttribute('data-link-slot', '');
+    top.appendChild(linkSlot);
     // Place the gauge before Files to preserve the folder button's familiar
     // corner position.
     const gauge = el('div', { className: 'ctx-slot' });
@@ -808,6 +782,7 @@ export function renderSession(
     shell.appendChild(nativeScopeCopy);
     shell.appendChild(el('div', { className: 'state-slot' }));
     shell.appendChild(el('div', { className: 'resume-slot' }));
+    shell.appendChild(el('div', { className: 'model-switch-slot' }));
 
     // The trace consumes remaining column height and scrolls internally so
     // an unbounded stream cannot push controls off-screen. Inline overflow
@@ -836,7 +811,6 @@ export function renderSession(
     shell.appendChild(el('div', { className: 'action-slot' }));
     shell.appendChild(el('div', { className: 'stop-slot' }));
     root.appendChild(shell);
-    // Measure the restored draft after attachment.
     fitComposer(shell);
     // Install the lock after attachment. Its self-cleanup treats an
     // unattached column as disconnected and would immediately release the
@@ -846,15 +820,9 @@ export function renderSession(
   const back = shell!.querySelector('[data-back]') as HTMLButtonElement | null;
   if (back) {
     const label = state.backTarget === 'spawned' ? 'Spawned'
-        : state.backTarget === 'conversation' ? 'Conversation' : 'Workspaces';
+        : state.backTarget === 'conversation' ? 'Chat' : 'Workspaces';
     if (back.textContent !== label) back.replaceChildren(backLabel(label));
   }
-  // Returning to Conversation sometimes scrolled to the top instead of the
-  // latest messages. Read the previous pane before updating it. On return,
-  // pin to the newest records after layout, including when the shell was
-  // first built in Spawned. Hiding the tail can reset its scroll offset in a
-  // real engine. Ordinary Conversation refreshes still preserve reading
-  // position.
   const pane = state.pane ?? 'conversation';
   const returningToConversation = pane === 'conversation' && shell!.getAttribute('data-pane') !== 'conversation';
   shell!.setAttribute('data-pane', pane);
@@ -874,6 +842,7 @@ export function renderSession(
   refreshNativeReadOnly(shell!, modelId, state, h);
   refreshNativeScopeCopy(shell!, state);
   refreshSessionRemoval(shell!, modelId, state, h);
+  conversationLinkIndicator(shell!.querySelector<HTMLElement>('[data-link-slot]')!, state.link);
   refreshContextGauge(shell!, modelId, state, h);
   refreshCompactSheet(shell!, modelId, state, h);
   refreshModelSheet(shell!, modelId, state, h);
@@ -881,13 +850,15 @@ export function renderSession(
   refreshStatePill(shell!, state);
   refreshStopSlot(shell!, state.stop);
   refreshResumeSlot(shell!, state);
+  refreshModelSwitchSlot(shell!, modelId, state);
   refreshActionSlot(shell!, modelId, state, h);
   if (pane === 'conversation') {
+    if (!history) throw new Error('conversation requires a history window');
     const tail = shell!.querySelector('.trace-tail') as HTMLElement;
-    // Unhide before measuring: `refreshTail` uses geometry for bottom
-    // pinning, and hidden elements report zero dimensions.
+    // Hidden elements report zero dimensions.
     tail.hidden = false;
-    refreshTail(shell!, modelId, state, h, fresh, now);
+    if (returningToConversation) history.jumpToNewest();
+    history.render(tail, state, h);
   }
   refreshThinking(shell!, modelId, state);
   restoreUndeliveredDraft(shell!, state.chat);
@@ -896,12 +867,6 @@ export function renderSession(
   // empty field and a pending resume must disable Send immediately.
   refreshSendState(shell!);
   refreshConversationRegions(shell!, pane === 'spawned');
-  // Pin after every conversation region is visible. The composer and sliders
-  // reduce the flexible tail's height, so earlier pinning leaves newest
-  // records below the fold. WebKit at iPhone metrics measured a 225px
-  // shortfall, equal to the controls' height.
-  if (returningToConversation) {
-    const tail = shell!.querySelector('.trace-tail') as HTMLElement;
-    tail.scrollTop = tail.scrollHeight;
-  }
+  // The composer and action controls change the tail's height when shown.
+  if (returningToConversation) history?.pinNewest();
 }

@@ -4,10 +4,10 @@
 // Check shell identity as well as each mode's behavior.
 import { readFileSync } from 'node:fs';
 import { test, expect, vi, beforeEach } from 'vitest';
-import {
-  renderSession, sendIcon, COMPOSER_MAX_ROWS,
-  type SessionState,
-} from '../../src/views/session.js';
+import { sendIcon, COMPOSER_MAX_ROWS,
+  type SessionState } from '../../src/views/session.js';
+import { renderSessionFixture as renderSession } from '../helpers/session-fixture.js';
+import { ResidentHistoryWindow } from '../../src/views/session-tail.js';
 import type { ListView, ModelRow, StopStatus, ResumeStatus } from '../../src/views/types.js';
 import type { Frame } from '../../src/wire.js';
 import type { ActivityRow } from '../../src/model/types.js';
@@ -18,6 +18,15 @@ import {
 } from '../../src/model/bulk-removal.js';
 import { predictLaunchName } from '../../src/model/default-name.js';
 import { FOUND_HINT, FOUND_LABEL } from '../../src/model/found-words.js';
+import {
+  GRANT_OUTCOME_PREVIEW, GRANT_PHASE_PREVIEW, GRANT_REASON_SENTENCE, RECORD_TITLE, SPAWN_OUTCOME_PREVIEW,
+  SUB_AGENT_TITLE, UNKNOWN_RECORD_LABEL, WRITE_ACCESS_TITLE,
+} from '../../src/model/trace-words.js';
+import { clockTime } from '../../src/views/parts.js';
+
+const titleOf = (row: Element | null) => row?.querySelector('[data-record-title]')?.textContent;
+const previewOf = (row: Element | null) => row?.querySelector('[data-record-preview]')?.textContent;
+const timeOf = (row: Element | null) => row?.querySelector('[data-record-time]')?.textContent;
 import { slide, tapKnob } from '../gesture.js';
 import { initialLifecycle, stopEvent, resumeEvent } from '../../src/model/lifecycle.js';
 import type { ConnEvent } from '../../src/conn.js';
@@ -28,8 +37,8 @@ const unavailable = (c: Element | null): boolean => c?.getAttribute('aria-disabl
 
 const h = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(), onOpenBrowser: vi.fn(),
-  onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
+  onSetNotify: vi.fn(), onOpenBrowser: vi.fn(),
+  onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(() => true),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(),
   onOpenSpawnedChild: vi.fn(), onOpenSpawnedPane: vi.fn(), onShowConversationPane: vi.fn(),
@@ -48,7 +57,7 @@ const frame = (n: number, body: unknown, ts = n): Frame => ({
 });
 
 const running = (over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null, resume: null, chat: null, ...over,
+  mode: 'running', stateWord: 'running', frames: [], stop: null, resume: null, chat: null, ...over,
 });
 const stopped = (over: Partial<SessionState> = {}): SessionState =>
   ({ ...running(over), mode: 'stopped', stateWord: over.stateWord ?? 'stopped' });
@@ -71,7 +80,7 @@ test('the flip from running to stopped keeps the shell and what is in it', () =>
   const input = root.querySelector('[data-chat]') as HTMLInputElement;
   input.value = 'half a thought';
 
-  renderSession(root, 'm1', stopped({ stoppedAt: 1_700_000_000_000 }), h);
+  renderSession(root, 'm1', stopped(), h);
 
   // Check identity because a visually equal replacement is the failure.
   expect(root.firstElementChild).toBe(shellBefore);
@@ -94,7 +103,7 @@ test('Conversation and Spawned panes keep the keyed conversation tail separate a
   };
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [child], unidentified: true, gap: null },
+    spawnedPane: { children: [child], unidentified: true },
     frames: [parentFrame],
   }) as never, h);
 
@@ -129,7 +138,7 @@ test('a corroborated independent owner has a Spawned tab before any evidence is 
     },
   };
   const state = running({ spawnedPaneAvailable: true, spawnedPane: {
-    children: [], unidentified: false, gap: null,
+    children: [], unidentified: false,
   } });
   renderSession(root, owner.id, state, h);
   const spawned = root.querySelector('[data-session-pane="spawned"]') as HTMLButtonElement | null;
@@ -139,14 +148,14 @@ test('a corroborated independent owner has a Spawned tab before any evidence is 
   expect(h.onOpenSpawnedPane).toHaveBeenCalledWith(owner.id);
   renderSession(root, owner.id, { ...state, pane: 'spawned' }, h);
   expect(root.querySelector('[data-spawned-pane]')?.hasAttribute('hidden')).toBe(false);
-  expect(root.querySelector('[data-spawned-pane]')?.textContent).toContain('No spawned residents.');
+  expect(root.querySelector('[data-spawned-pane]')?.textContent).toContain('No sub-agents.');
 });
 
 test('Spawned Edit shares the stable top-right action cluster immediately before Files', () => {
   const root = document.createElement('div');
   const state = running({
     spawnedPaneAvailable: true,
-    spawnedPane: { children: [], unidentified: false, gap: null },
+    spawnedPane: { children: [], unidentified: false },
   });
   renderSession(root, 'owner-1', state, h);
 
@@ -164,6 +173,13 @@ test('Spawned Edit shares the stable top-right action cluster immediately before
   expect(edit.hidden).toBe(false);
   expect(edit.textContent).toBe('Edit');
   expect(edit.nextElementSibling).toBe(files);
+  // Mutation: put back the inline size on Edit; the style check fails.
+  expect(edit.className).toBe('btn--text');
+  expect(files.classList.contains('icon-btn')).toBe(true);
+  expect(files.classList.contains('files-btn')).toBe(true);
+  for (const b of [edit, files, root.querySelector('[data-context-gauge]'), root.querySelector('[data-model-picker]')]) {
+    expect(b?.getAttribute('style'), b?.outerHTML.slice(0, 60)).toBeNull();
+  }
   edit.click();
   expect(h.onBulkEdit).toHaveBeenCalledWith({ kind: 'children', parentId: 'owner-1' });
 
@@ -182,7 +198,7 @@ test('Spawned Edit shares the stable top-right action cluster immediately before
 
 test('the_back_and_forward_brackets_are_the_same_size', () => {
   const root = document.createElement('div');
-  renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md', onOpenLastFile: vi.fn() } as never);
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md', onOpenFile: vi.fn() } as never);
   const left = root.querySelector('[data-back] svg') as SVGElement;
   const right = root.querySelector('[data-open-last-file] svg') as SVGElement;
   for (const svg of [left, right]) {
@@ -197,20 +213,25 @@ test('the_back_and_forward_brackets_are_the_same_size', () => {
   expect((left as unknown as HTMLElement).style.marginRight).toBe('7px');
 });
 
+// Mutation: pass a listing origin for the forward bracket.
 test('the_forward_bracket_appears_after_a_file_is_opened', () => {
   const root = document.createElement('div');
-  const onOpenLastFile = vi.fn();
+  const onOpenFile = vi.fn();
   renderSession(root, 'm1', running(), h as never);
   expect(root.querySelector('[data-open-last-file]')).toBeNull();
   renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md' } as never);
   expect(root.querySelector('[data-open-last-file]')).toBeNull();
-  renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md', onOpenLastFile } as never);
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'notes/plan.md', onOpenFile } as never);
   const fwd = root.querySelector('[data-open-last-file]') as HTMLButtonElement;
   expect(fwd.getAttribute('aria-label')).toBe('Open plan.md again');
   expect(fwd.previousElementSibling).toBe(root.querySelector('[data-open-files]'));
   fwd.click();
-  expect(onOpenLastFile).toHaveBeenCalledWith('m1');
-  renderSession(root, 'm1', running(), { ...h, lastFile: 'a/b.txt', onOpenLastFile } as never);
+  expect(onOpenFile).toHaveBeenCalledWith('m1', 'notes/plan.md', { kind: 'chat' });
+  // Mutation: retain the old path when the new last file has the same basename.
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'other/plan.md', onOpenFile } as never);
+  (root.querySelector('[data-open-last-file]') as HTMLButtonElement).click();
+  expect(onOpenFile).toHaveBeenLastCalledWith('m1', 'other/plan.md', { kind: 'chat' });
+  renderSession(root, 'm1', running(), { ...h, lastFile: 'a/b.txt', onOpenFile } as never);
   expect(root.querySelector('[data-open-last-file]')?.getAttribute('aria-label')).toBe('Open b.txt again');
   renderSession(root, 'm1', running(), h as never);
   expect(root.querySelector('[data-open-last-file]')).toBeNull();
@@ -222,7 +243,7 @@ test('Back names the actual child-pane destination instead of the root workspace
   expect(root.querySelector('[data-back]')?.textContent).toBe('Spawned');
   expect(root.querySelector('[data-back] [data-back-bracket="left"]')).not.toBeNull();
   renderSession(root, 'child-1', running({ backTarget: 'conversation' }) as never, h);
-  expect(root.querySelector('[data-back]')?.textContent).toBe('Conversation');
+  expect(root.querySelector('[data-back]')?.textContent).toBe('Chat');
 });
 
 test('owner and fallback resolution markers stay out of conversation rows', () => {
@@ -261,7 +282,7 @@ test('child-side native resolutions render the raw assistant and tool record exa
   expect(tail.textContent).toContain('cargo test');
 });
 
-test('Native source unverified stays labelled in the owner conversation after child attribution', () => {
+test('Sub-agent source unverified stays labelled in the owner conversation after child attribution', () => {
   const ownerRoot = document.createElement('div');
   const sourceRaw = {
     type: 'assistant', message: { content: [{ type: 'tool_use', name: 'AskUserQuestion', input: { question: 'Proceed?' } }] },
@@ -277,11 +298,11 @@ test('Native source unverified stays labelled in the owner conversation after ch
   renderSession(ownerRoot, 'owner-1', running({ frames: [ownerSource, ownerReference] }), h);
   const source = ownerRoot.querySelector('[data-native-source-unverified]') as HTMLElement | null;
   expect(source).not.toBeNull();
-  expect(source?.textContent).toContain('Native source unverified');
+  expect(source?.textContent).toContain('Sub-agent source unverified');
   expect(source?.querySelector('[data-native-source-diagnostic]')?.textContent)
     .toContain('not yet verified');
-  expect((source?.querySelector('details') as HTMLDetailsElement | null)?.open).toBe(false);
-  expect(source?.querySelector('pre')?.textContent).toContain('AskUserQuestion');
+  expect((source as HTMLDetailsElement | null)?.open).toBe(false);
+  expect(source?.querySelector('[data-unfold-text]')?.textContent).toContain('AskUserQuestion');
   expect(ownerRoot.querySelectorAll('[data-native-source-unverified]')).toHaveLength(1);
   expect(ownerRoot.querySelectorAll('[data-raw]')).toHaveLength(0);
 
@@ -310,7 +331,7 @@ test('Spawned pane hides conversation-only controls and restores the same compos
   };
   const state = running({
     pane: 'conversation', spawnedPaneAvailable: true,
-    spawnedPane: { children: [], unidentified: false, gap: null },
+    spawnedPane: { children: [], unidentified: false },
     native, stateWord: 'reconfiguring', stop: { state: 'pending', mode: 'stop' },
     resume: { state: 'pending' }, removal, draft: 'keep this draft',
     canRemove: true,
@@ -359,12 +380,13 @@ test('native read-only view disables input, never offers Pick up, and does not g
   renderSession(root, 'native-1', running({ native, stateWord: 'completed' }) as never, h);
   expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).disabled).toBe(true);
   expect(root.querySelector('[data-native-read-only]')?.textContent)
-    .toContain('No measured direct-input route');
+    .toBe('Read-only. Message the parent instead.');
+  expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).placeholder).toBe('Read-only');
   expect(root.querySelector('[data-pick-up]')).toBeNull();
   expect(root.querySelector('[data-cancel-native]')).toBeNull();
   expect(root.querySelector('[data-native-owner-stop]')).toBeNull();
   expect(root.querySelector('[data-native-owner-stop-limitation]')?.textContent)
-    .toContain('owner could not be verified');
+    .toBe('Stop is not available here.');
 });
 
 test.each(['discovered', 'completed', 'cancelled', 'failed'] as const)(
@@ -393,7 +415,7 @@ test.each(['discovered', 'completed', 'cancelled', 'failed'] as const)(
     expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).disabled).toBe(true);
     expect(root.querySelector('[data-send]')?.getAttribute('aria-disabled')).toBe('true');
     expect(root.querySelector('[data-native-read-only]')?.textContent)
-      .toContain('No measured direct-input route');
+      .toBe('Read-only. Message the parent instead.');
   },
 );
 
@@ -407,11 +429,18 @@ test('native direct-input and cancellation use the child generation while hard S
   } as NonNullable<SessionState['native']>;
   renderSession(root, 'native-1', running({ native }) as never, h);
   expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).disabled).toBe(false);
-  const cancel = root.querySelector('[data-cancel-native]') as HTMLButtonElement | null;
-  cancel?.click();
+  const cancel = root.querySelector('[data-cancel-native]') as HTMLElement | null;
+  // A sub-agent is never cancelled by a stray touch: a tap does nothing, a
+  // slide on the red track cancels it.
+  expect(cancel?.classList.contains('slider--halt')).toBe(true);
+  tapKnob(cancel!);
+  expect(h.onCancelNative).not.toHaveBeenCalled();
+  slide(cancel!);
   expect(h.onCancelNative).toHaveBeenCalledWith('native-1', 9);
   const stop = root.querySelector('[data-native-owner-stop]') as HTMLElement | null;
-  expect(stop?.textContent).toContain('Stop Coordinator and its native agents.');
+  expect(stop?.textContent).toContain('Stop Coordinator and its sub-agents');
+  expect(cancel?.textContent).toBe('Cancel');
+  expect(cancel?.getAttribute('aria-label')).toBe('Cancel native-1');
   slide(stop!);
   expect(h.onStop).toHaveBeenCalledWith('owner-1');
 });
@@ -451,7 +480,7 @@ test('a native grandchild hard Stop targets the corroborated nested independent 
   renderSession(root, 'native-grandchild', running({ native }) as never, h);
   const stop = root.querySelector('[data-native-owner-stop]') as HTMLElement | null;
   expect(stop?.getAttribute('data-stop-owner-id')).toBe('spawned-owner');
-  expect(stop?.textContent).toContain('Stop Spawned independent owner and its native agents.');
+  expect(stop?.textContent).toContain('Stop Spawned independent owner and its sub-agents');
   slide(stop!);
   expect(h.onStop).toHaveBeenCalledWith('spawned-owner');
 });
@@ -484,7 +513,7 @@ test('native context, model, compact, and file controls obey only the measured c
   expect(root.querySelector('.files-btn')).toBeNull();
   expect(root.querySelector('[data-compact-yes]')).toBeNull();
   expect(root.querySelector('[data-compaction-unavailable]')?.textContent)
-    .toContain('no measured compaction action');
+    .toBe('Compacting is not available here.');
 
   const withOwnerFiles = {
     ...withContextAndModel,
@@ -493,7 +522,7 @@ test('native context, model, compact, and file controls obey only the measured c
   renderSession(root, 'native-1', running({ native: withOwnerFiles, row }) as never, h);
   expect(root.querySelector('.files-btn')).not.toBeNull();
   expect(root.querySelector('[data-native-scope-copy]')?.textContent)
-    .toContain('root belongs to the owning execution unit');
+    .toBe('Files belong to the parent.');
 
   const withCompaction = {
     ...withOwnerFiles,
@@ -516,7 +545,7 @@ test('native reconfiguration stays a named non-action state with no guessed inpu
   } as NonNullable<SessionState['native']>;
   renderSession(root, 'native-1', running({ native, stateWord: 'reconfiguring' }) as never, h);
 
-  expect(root.querySelector('[data-state="reconfiguring"]')?.textContent).toContain('Reconfiguring');
+  expect(root.querySelector('[data-state="reconfiguring"]')?.textContent).toContain('Starting');
   expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).disabled).toBe(true);
   expect(root.querySelector('[data-cancel-native]')).toBeNull();
   expect(root.querySelector('[data-pick-up]')).toBeNull();
@@ -530,13 +559,13 @@ test('write-grant reconfiguration keeps the hard Stop and withholds resume and f
       operation_id: 'grant-op-1', phase: 'awaiting-registration' })],
   }), h);
 
-  expect(root.querySelector('[data-state="reconfiguring"]')?.textContent).toContain('Reconfiguring');
+  expect(root.querySelector('[data-state="reconfiguring"]')?.textContent).toContain('Starting');
   expect(root.querySelector('[data-stop]')).not.toBeNull();
   expect(root.querySelector('[data-pick-up]')).toBeNull();
   expect(root.querySelector('[data-resume]')).toBeNull();
   expect(root.querySelector('[data-session-remove]')).toBeNull();
-  expect(root.querySelector('[data-grant-phase="awaiting-registration"]')?.textContent)
-    .toContain('authority outcome unknown');
+  expect(previewOf(root.querySelector('[data-grant-phase="awaiting-registration"]')))
+    .toBe(GRANT_PHASE_PREVIEW['awaiting-registration']);
 });
 
 test('the keyed session consumes the folded coordinator delivery stage without regressing to transport acceptance', () => {
@@ -593,14 +622,16 @@ test('remote native owner Stop stays separate from pending cancellation and make
   } as NonNullable<SessionState['native']>;
   renderSession(root, 'native-1', running({ native }) as never, h);
 
-  const cancel = root.querySelector('[data-cancel-native]') as HTMLButtonElement | null;
-  expect(cancel?.disabled).toBe(true);
+  const cancel = root.querySelector('[data-cancel-native]') as HTMLElement | null;
+  expect(cancel?.getAttribute('aria-disabled')).toBe('true');
+  slide(cancel!);
+  expect(h.onCancelNative).not.toHaveBeenCalled();
   expect(root.querySelector('[data-native-cancel-status]')?.textContent)
     .toBe('Cancelling…');
   const stop = root.querySelector('[data-native-owner-stop]') as HTMLElement | null;
   expect(stop?.textContent).toBe('Stop Coordinator');
   expect(root.querySelector('[data-native-stop-scope]')?.textContent)
-    .toContain('may continue remotely');
+    .toBe('May keep running.');
   expect((root.querySelector('[data-native-scope-copy]') as HTMLElement | null)?.hidden).toBe(true);
   slide(stop!);
   expect(h.onStop).toHaveBeenCalledWith('owner-1');
@@ -685,7 +716,11 @@ test('a directly removable session uses the accessible header action and existin
   const remove = root.querySelector('[data-session-remove]') as HTMLButtonElement | null;
   expect(remove?.textContent).toBe('Remove');
   expect(remove?.getAttribute('aria-label')).toBe('Remove alpha');
-  expect(remove?.style.minHeight).toBe('44px');
+  // The landing's Edit shape in red: the shared text button, sized by its
+  // class rather than an inline style.
+  expect(remove?.classList.contains('btn--text')).toBe(true);
+  expect(remove?.classList.contains('is-halt')).toBe(true);
+  expect(remove?.getAttribute('style')).toBeNull();
   remove?.click();
   expect(h.onConfirmForget).toHaveBeenCalledWith('m1');
 
@@ -698,10 +733,7 @@ test('a directly removable session uses the accessible header action and existin
     dir: '/home/op/alpha', canRemove: true, removal: pending,
     row: { id: 'm1', state: 'stopped', last_activity: 0, harness: 'claude-code', dir: '/home/op/alpha' },
   }), h);
-  expect(root.querySelector('[data-confirm-forget]')?.textContent)
-    .toContain('This session leaves the list and its transcript is deleted.');
-  expect(root.querySelector('[data-confirm-forget]')?.textContent)
-    .toContain('The files are untouched');
+  expect(root.querySelector('[data-confirm-forget] h3')?.textContent).toBe('alpha');
   expect((root.querySelector('[data-confirm-yes]') as HTMLButtonElement).disabled).toBe(true);
 });
 
@@ -745,7 +777,7 @@ test('Spawned pane scopes bulk selection to immediate eligible children and keep
   const rows = [independent, native, nested, grandchild];
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [independent, native, nested], unidentified: false, gap: null },
+    spawnedPane: { children: [independent, native, nested], unidentified: false },
     allModels: rows,
   }) as never, h);
   const edit = root.querySelector('[data-edit-residents]') as HTMLButtonElement;
@@ -758,7 +790,7 @@ test('Spawned pane scopes bulk selection to immediate eligible children and keep
   }, { kind: 'children', parentId: 'owner-1' }), rows);
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [independent, native, nested], unidentified: false, gap: null },
+    spawnedPane: { children: [independent, native, nested], unidentified: false },
     allModels: rows, bulkRemoval: bulk,
   }) as never, h);
   expect([...bulk.selected]).toEqual(['independent', 'native']);
@@ -789,7 +821,7 @@ test('Spawned selection rerender restores focus to the same child checkbox', () 
   };
   const render = (bulkRemoval: typeof active) => renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [child], unidentified: false, gap: null },
+    spawnedPane: { children: [child], unidentified: false },
     allModels: [child], bulkRemoval,
   }) as never, h);
 
@@ -819,7 +851,7 @@ test('direct conversation removal names the selected resident when folders are s
   renderSession(root, 'm1', stopped({
     canRemove: true, removal: { ...removal, confirming: 'm1' }, row: resident,
   }), h);
-  expect(root.querySelector('[data-confirm-forget] h3')?.textContent).toBe('Remove Release reviewer?');
+  expect(root.querySelector('[data-confirm-forget] h3')?.textContent).toBe('Release reviewer');
 
   renderSession(root, 'm1', stopped({
     canRemove: true,
@@ -1013,7 +1045,6 @@ test('the slider keeps saying Send whether or not the session is stopped', () =>
   expect(send.getAttribute('aria-label')).toContain('Send');
   const pickUp = root.querySelector('[data-pick-up]');
   expect(pickUp).toBeTruthy();          // The Pick up button names the mode-specific action.
-  // Check the label when returning to running mode too.
   renderSession(root, 'm1', running(), h);
   expect(send.querySelector('.slider-label')?.textContent).toBe('Send');
 });
@@ -1193,7 +1224,6 @@ test('a freshly built composer starts from the draft it is given', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ draft: 'half a thou' }), h);
   expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).value).toBe('half a thou');
-  // A different session must not inherit the previous session's draft.
   renderSession(root, 'm2', running(), h);
   expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).value).toBe('');
 });
@@ -1221,6 +1251,8 @@ test('the composer is a field that can hold more than one line', () => {
   renderSession(root, 'm1', running(), h);
   const field = root.querySelector('[data-chat]') as HTMLElement;
   expect(field.tagName).toBe('TEXTAREA');
+  expect(field.getAttribute('autocomplete')).toBe('off');
+  expect(field.getAttribute('aria-label')).toBe('Message');
   expect((field as HTMLTextAreaElement).rows).toBe(1);
 });
 
@@ -1241,7 +1273,7 @@ test('the composer grows with the text and then stops', () => {
 });
 
 // The chat composer showed only two lines. It must grow to four, then scroll internally.
-// The composer grows to four visible lines and then scrolls. jsdom
+// jsdom
 // checks explicit newlines. The device story for a four-line message box
 // measures wrapping.
 test('six typed lines show four lines of the message box, and the rest scrolls', () => {
@@ -1282,7 +1314,7 @@ test('a stop in flight is visible, and so is each way it can end', () => {
   // instead of leaving pending status indefinitely.
   const silent = withStop({ state: 'unacknowledged', mode: 'stop' });
   expect(silent.querySelector('[data-stop-status]')?.getAttribute('data-stop-status')).toBe('unacknowledged');
-  expect(silent.textContent?.toLowerCase()).toContain('no answer — it may still be running');
+  expect(silent.textContent?.toLowerCase()).toContain('no answer. it may still be running');
 
   expect(withStop(null).querySelector('[data-stop-status]')).toBeNull();
 });
@@ -1301,7 +1333,9 @@ test('different stop outcomes render different icons, not merely different text'
     icon({ state: 'unacknowledged', mode: 'stop' }),
     icon({ state: 'pending', mode: 'stop' }),
   ];
-  expect(new Set(marks).size).toBe(4);
+  // Failure and no answer share the warning icon: a message has one icon by tone.
+  expect(new Set(marks).size).toBe(3);
+  expect(marks[1]).toBe(marks[2]);
 });
 
 test('it says plainly that nothing is running', () => {
@@ -1357,12 +1391,12 @@ test('picking it up shows "picking it up" immediately, before any answer', () =>
 test('each resume outcome is spelled out, not collapsed into one message', () => {
   const outcomes: Record<string, string> = {
     resumed: 'Resumed.',
-    'not-found': 'This session no longer exists.',
+    'not-found': 'This resident no longer exists.',
     'already-running': 'Already running.',
     starting: 'Already starting.',
-    'handing-off': 'Handing off to a terminal. Wait, then try again.',
+    'handing-off': 'Not yet handed off. Wait, then try again.',
     'in-use': 'Open in a terminal. Close it there, then try again.',
-    'no-session': 'Nothing to pick up — it never started.',
+    'no-session': 'Nothing to pick up. It never started.',
     unreachable: 'Stop it first, then pick it up.',
     failed: 'Couldn’t pick it up. Try again.',
   };
@@ -1389,10 +1423,10 @@ test('the resume banner carries a distinct icon per outcome, not colour alone', 
     const banner = root.querySelector('[data-resume-status]') as HTMLElement;
     icons.add(banner.querySelector('svg')!.innerHTML);
   }
-  expect(icons.size).toBe(4);
+  // No answer and failure share the warning icon.
+  expect(icons.size).toBe(3);
 });
 
-// Keep resume confirmation visible on the stopped screen that requested it.
 test('a successful resume is confirmed on the screen that asked for it', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', stopped({ resume: { state: 'acknowledged', result: 'resumed' } }), h);
@@ -1532,7 +1566,6 @@ test('an undelivered send restores the text to the composer, not just the failed
 
   renderSession(root, 'm1', running({ chat: { text: 'are you there?', reason: 'resident m1 is not connected', nonce: 'n1' } }), h);
   expect(input.value).toBe('are you there?');
-  // Restore Send availability along with the draft.
   expect(root.querySelector('[data-send]')?.getAttribute('aria-disabled')).toBe('false');
 });
 
@@ -1561,34 +1594,6 @@ test('a restored draft never overwrites text the operator is already typing', ()
 
   renderSession(root, 'm1', running({ chat: { text: 'are you there?', reason: 'not connected', nonce: 'n1' } }), h);
   expect(input.value).toBe('something else entirely');
-});
-
-// Before history arrives, use the activity row's `last_activity` as
-// the stopped-time fallback. The render clock would invent a just-now
-// stop for an older session.
-test('"stopped here" uses the row\'s own time, not a fabricated "now", when there is no trace yet', () => {
-  const NOW = 1_700_000_000_000;
-  const root = document.createElement('div');
-  renderSession(root, 'm1', stopped({ stoppedAt: NOW - 5 * 60_000 }), h, NOW);
-  const divider = root.querySelector('.gapmark .eyebrow') as HTMLElement;
-  expect(divider.textContent).toContain('stopped here');
-  expect(divider.textContent).toContain('5 minutes ago');
-  expect(divider.textContent).not.toContain('just now');
-});
-
-// Without a trace or row time, omit the divider rather than invent
-// a just-now stop.
-test('there is no "stopped here" divider at all when neither a trace nor a row time is known', () => {
-  const root = document.createElement('div');
-  renderSession(root, 'm1', stopped(), h);
-  expect((root.querySelector('.trace-tail') as HTMLElement).querySelector('.eyebrow')).toBeNull();
-});
-
-// A running session must not display a settled-history divider.
-test('a running session shows no "stopped here" divider', () => {
-  const root = document.createElement('div');
-  renderSession(root, 'm1', running({ stoppedAt: 1_700_000_000_000 }), h, 1_700_000_000_000);
-  expect((root.querySelector('.trace-tail') as HTMLElement).querySelector('.eyebrow')).toBeNull();
 });
 
 test('a rerender does not yank the scroll position away from settled history', () => {
@@ -1634,8 +1639,9 @@ test('a tool use renders as a summary line whose detail is behind a disclosure',
   const d = root.querySelector('details[data-tool="Bash"]') as HTMLDetailsElement;
   expect(d).toBeTruthy();
   expect(d.open).toBe(false);
-  expect(d.querySelector('summary')!.textContent).toBe('Bash: cargo test');
-  expect(d.querySelector('pre')!.textContent).toContain('cargo test');
+  expect(titleOf(d)).toBe('Bash');
+  expect(previewOf(d)).toBe('cargo test');
+  expect(d.querySelector('[data-unfold-text]')!.textContent).toContain('cargo test');
 });
 
 // Approval must display the requested command, not only a tool name.
@@ -1666,7 +1672,7 @@ test('a resolved approval shows the outcome and the reply it carried', () => {
   renderSession(root, 'm1', running({ frames: [frame(1, resolved)] }), h);
   const row = root.querySelector('[data-approval-resolved="req-1"]') as HTMLElement;
   expect(row).toBeTruthy();
-  expect(row.textContent).toContain('answered');
+  expect(row.textContent).toContain('Answered.');
   expect(row.textContent).toContain('Spaces');
 });
 
@@ -1712,7 +1718,8 @@ test('an outcome further down the trace retires the card that asked', () => {
   renderSession(root, 'm1', running({ frames: [frame(1, approvalRequest), frame(2, approvalResolved)] }), h);
   expect(root.querySelector('[data-approval="req-1"]')).toBeTruthy();
   expect(root.querySelector('[data-approve]')).toBeNull();
-  expect(root.querySelector('[data-approval-resolved="req-1"]')).toBeTruthy();
+  expect(root.querySelector('[data-approval="req-1"] [data-approval-closed]')).toBeTruthy();
+  expect(root.querySelector('[data-approval-resolved="req-1"]')).toBeNull();
 });
 
 // Both a dropped rule and a plain Allow record `suggestion_applied: false`.
@@ -1733,7 +1740,7 @@ test('an allow that dropped the rule the card offered says so in the trace', () 
     running({ frames: [frame(1, offeringRequest), frame(2, allowedNoRule)] }), h);
   const row = root.querySelector('[data-approval-resolved="req-1"]') as HTMLElement;
   expect(row.querySelector('[data-suggestion-applied]')?.textContent)
-    .toBe('the rule was not saved');
+    .toBe('Rule not saved.');
 });
 
 // Both real phone permission requests observed had no offers, and plain
@@ -1743,9 +1750,9 @@ test('an allow on a card that offered no rule says nothing about rules', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1',
     running({ frames: [frame(1, approvalRequest), frame(2, allowedNoRule)] }), h);
-  const row = root.querySelector('[data-approval-resolved="req-1"]') as HTMLElement;
-  expect(row.querySelector('[data-suggestion-applied]')).toBeNull();
-  expect(row.textContent).not.toMatch(/rule/i);
+  // Nothing to add to the card's closed line, so no footnote at all.
+  expect(root.querySelector('[data-approval-resolved="req-1"]')).toBeNull();
+  expect(root.querySelector('[data-suggestion-applied]')).toBeNull();
 });
 
 // An arriving resolution must update the earlier card as well as add
@@ -1759,7 +1766,7 @@ test('an outcome arriving retires the card above it, which was already drawn', (
 
   renderSession(root, 'm1', running({ frames: [asked, frame(2, approvalResolved)] }), h);
 
-  expect(root.querySelector('[data-approval-resolved="req-1"]')).toBeTruthy();
+  expect(root.querySelector('[data-approval="req-1"] [data-approval-closed]')).toBeTruthy();
   expect(root.querySelector('[data-approve]')).toBeNull();
   expect(root.querySelector('[data-decline]')).toBeNull();
 });
@@ -1787,7 +1794,7 @@ test('a multi-select choice survives the tail being drawn in full under it', () 
   renderSession(root, 'm1', running({ frames }), h);
   (root.querySelector('[data-option="Spaces"]') as HTMLButtonElement).click();
 
-  renderSession(root, 'm1', running({ frames, gap: { count: 18 } }), h);
+  renderSession(root, 'm1', running({ frames }), h);
 
   expect(root.querySelector('[data-option="Spaces"]')!.getAttribute('aria-pressed')).toBe('true');
   (root.querySelector('[data-answer]') as HTMLButtonElement).click();
@@ -1816,7 +1823,7 @@ test('a rescued choice comes back under the question it was made under', () => {
   renderSession(root, 'm1', running({ frames }), h);
   (root.querySelector('[data-option-key="1:Yes"]') as HTMLButtonElement).click();
 
-  renderSession(root, 'm1', running({ frames, gap: { count: 18 } }), h);
+  renderSession(root, 'm1', running({ frames }), h);
 
   expect(root.querySelector('[data-option-key="1:Yes"]')!.getAttribute('aria-pressed')).toBe('true');
   expect(root.querySelector('[data-option-key="0:Yes"]')!.getAttribute('aria-pressed')).toBe('false');
@@ -1845,7 +1852,7 @@ const cardFrames: Frame[] = [frame(1, singleQuestionRequest)];
 // Activity updates folder and `last_activity`, neither of which changes
 // the trace rows in this running-session fixture.
 const mapped = (over: Partial<SessionState> = {}): SessionState =>
-  running({ frames: cardFrames.slice(), dir: '/home/op/work', stoppedAt: 1_000, ...over });
+  running({ frames: cardFrames.slice(), dir: '/home/op/work', ...over });
 
 test('an activity map leaves the option button it lands on the same node, still answerable', () => {
   const root = document.createElement('div');
@@ -1853,7 +1860,7 @@ test('an activity map leaves the option button it lands on the same node, still 
   const before = root.querySelector('[data-option="Spaces"]') as HTMLButtonElement;
 
   // Update activity-derived state while leaving trace inputs unchanged.
-  renderSession(root, 'm1', mapped({ stoppedAt: 4_000 }), h);
+  renderSession(root, 'm1', mapped({ dir: '/home/op/other' }), h);
 
   expect(root.querySelector('[data-option="Spaces"]')).toBe(before);
   before.click();
@@ -1903,9 +1910,7 @@ test('a frame evicted from the front costs the two ends and leaves the rest stan
   expect(h.onApproval).toHaveBeenCalledWith('m1', 'req-1q', { decision: 'answer', reply: 'Spaces' });
 });
 
-// Middle backfill cannot be expressed by removing a prefix and appending
-// a suffix. Rebuild fully or the conversation order would be incorrect.
-test('a record backfilled into the middle draws the tail in full', () => {
+test('a middle backfill appears in order without replacing an open card', () => {
   const root = document.createElement('div');
   const oldest = frame(1, text('the oldest thing here'));
   const card = frame(3, singleQuestionRequest);
@@ -1916,8 +1921,9 @@ test('a record backfilled into the middle draws the tail in full', () => {
     frames: [oldest, frame(2, text('a record from the gap')), card],
   }), h);
 
-  expect(root.textContent).toContain('a record from the gap');
-  expect(root.querySelector('[data-option="Spaces"]')).not.toBe(before);
+  expect(Array.from(root.querySelectorAll('[data-history-row]')).map((row) => row.getAttribute('data-history-row')))
+    .toEqual(['1:0', '2:0', '3:0']);
+  expect(root.querySelector('[data-option="Spaces"]')).toBe(before);
 });
 
 test("the server's answer about a decision rebuilds the card it answered", () => {
@@ -1945,17 +1951,6 @@ test('the session state word rebuilds the tail, so a card stops offering what ca
   expect(root.querySelector('[data-approval-closed]')).toBeTruthy();
 });
 
-test('a gap opening rebuilds the tail', () => {
-  const root = document.createElement('div');
-  renderSession(root, 'm1', mapped(), h);
-  const before = root.querySelector('[data-option="Spaces"]');
-
-  renderSession(root, 'm1', mapped({ gap: { count: 3 } }), h);
-
-  expect(root.querySelector('[data-option="Spaces"]')).not.toBe(before);
-  expect(root.querySelector('.gapmark button')!.textContent).toBe('Show 3 earlier');
-});
-
 test('a message coming back undelivered rebuilds the tail', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', mapped(), h);
@@ -1965,20 +1960,6 @@ test('a message coming back undelivered rebuilds the tail', () => {
 
   expect(root.querySelector('[data-option="Spaces"]')).not.toBe(before);
   expect(root.querySelector('[data-chat-status="undelivered"]')!.textContent).toContain('ship it');
-});
-
-// The stopped divider's relative time changes with the render clock
-// even if no new record arrives.
-test('the stopped divider is redrawn as its relative time moves on', () => {
-  const root = document.createElement('div');
-  const t0 = 1_700_000_000_000;
-  const settled = (): SessionState => stopped({ frames: [], stoppedAt: t0 });
-  renderSession(root, 'm1', settled(), h, t0 + 1_000);
-  expect(root.querySelector('.trace-tail .eyebrow')!.textContent).toBe('stopped here · just now');
-
-  renderSession(root, 'm1', settled(), h, t0 + 90_000);
-
-  expect(root.querySelector('.trace-tail .eyebrow')!.textContent).toBe('stopped here · 1 minute ago');
 });
 
 // Pass the full `unreachable` word to approval cards. Requests remain
@@ -1991,13 +1972,12 @@ test('an unreachable session offers no decision and does not claim the question 
   }), h);
   expect(root.querySelector('[data-approve]')).toBeNull();
   const said = root.querySelector('[data-approval-closed]')!.textContent!;
-  expect(said).toBe('Session unreachable. Stop it to cancel this question.');
+  expect(said).toBe('Lost contact. Stop it to cancel this question.');
   expect(said).not.toMatch(/ended/i);
 });
 
 // A state change arriving with a record must close earlier controls too.
-// Use `unreachable`: stopped mode would also change the divider and
-// trigger rebuilding even if state-word comparison were broken.
+// Use `unreachable`, a state word whose change alone triggers rebuilding.
 test('a session going unreachable under a new record retires the card above it', () => {
   const root = document.createElement('div');
   const asked = frame(1, approvalRequest);
@@ -2011,7 +1991,7 @@ test('a session going unreachable under a new record retires the card above it',
   expect(root.textContent).toContain('last thing it said');
   expect(root.querySelector('[data-approve]')).toBeNull();
   expect(root.querySelector('[data-approval-closed]')!.textContent)
-    .toBe('Session unreachable. Stop it to cancel this question.');
+    .toBe('Lost contact. Stop it to cancel this question.');
 });
 
 // A decision acknowledgement and a trace record can arrive together.
@@ -2031,20 +2011,6 @@ test('the server\'s word on a decision reaches the card even as a record arrives
   expect(root.querySelector('[data-approval="req-1"] [data-approval-status]')).toBeTruthy();
 });
 
-// Refresh the relative stopped time when a record also arrives,
-// rather than retaining the divider's previous clock text.
-test('the stopped-here divider is redrawn when a record arrives beside it', () => {
-  const root = document.createElement('div');
-  const held = [frame(1, text('first'), 1_000)];
-  renderSession(root, 'm1', stopped({ frames: held, stoppedAt: 1_000 }), h, 91_000);
-  expect(root.querySelector('.gapmark .eyebrow')!.textContent).toContain('1 minute ago');
-
-  renderSession(root, 'm1', stopped({ frames: [...held, frame(2, text('one last line'), 1_000)] }), h, 5_401_000);
-
-  expect(root.textContent).toContain('one last line');
-  expect(root.querySelector('.gapmark .eyebrow')!.textContent).toContain('1 hour ago');
-});
-
 // Preserve both open and closed card states on a full rebuild or folded
 // cards reopen by default. Use a gap trigger: an append would not
 // replace the node and cannot test restoration.
@@ -2056,7 +2022,7 @@ test('a folded card stays folded when the tail is drawn in full under it', () =>
   expect(card.open).toBe(true);
   card.open = false;
 
-  renderSession(root, 'm1', running({ frames, gap: { count: 18 } }), h);
+  renderSession(root, 'm1', running({ frames }), h);
 
   expect((root.querySelector('[data-approval="req-1"]') as HTMLDetailsElement).open).toBe(false);
 });
@@ -2110,7 +2076,7 @@ test.each(['running', 'stopped'] as const)(
 
     // Open a gap to force a full rebuild. Appending a record leaves the
     // disclosure untouched and cannot check restoration.
-    renderSession(root, 'm1', { ...running(), mode, frames, gap: { count: 18 } }, h);
+    renderSession(root, 'm1', { ...running(), mode, frames }, h);
     expect((root.querySelector('[data-tool="Bash"]') as HTMLDetailsElement).open).toBe(true);
   },
 );
@@ -2123,7 +2089,7 @@ test('a gap marker appearing does not move which disclosure is open', () => {
 
   // Prepending a gap shifts every positional index. Restore disclosure
   // state by record key to avoid opening the wrong row.
-  renderSession(root, 'm1', running({ frames, gap: { count: 18 } }), h);
+  renderSession(root, 'm1', running({ frames }), h);
   expect((root.querySelector('[data-tool="Read"]') as HTMLDetailsElement).open).toBe(true);
   expect((root.querySelector('[data-tool="Bash"]') as HTMLDetailsElement).open).toBe(false);
 });
@@ -2166,82 +2132,19 @@ test('a record too large to send renders as a marked note at its own position', 
   const [first, note, last] = lines as [HTMLElement, HTMLElement, HTMLElement];
   // Keep the omission note at its record's position to locate missing content.
   expect(note.getAttribute('data-omitted-bytes')).toBe('204830');
-  expect(note.className).toContain('is-note');
-  expect(note.textContent).toContain('too large to send');
-  expect(note.textContent).toContain('204830');
-  expect(first.className).not.toContain('is-note');
-  expect(last.className).not.toContain('is-note');
+  expect(titleOf(note)).toBe(RECORD_TITLE);
+  // The line names no byte count; the count stays on the row for inspection.
+  expect(previewOf(note)).toBe('Too large to show.');
+  expect(titleOf(first)).not.toBe(RECORD_TITLE);
+  expect(titleOf(last)).not.toBe(RECORD_TITLE);
 });
 
 test('a withheld record with no text of its own still says what happened', () => {
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ frames: [frame(1, { omitted_bytes: 99000 })] }), h);
-  const line = root.querySelector('.tline.is-note') as HTMLElement;
-  expect(line.textContent).toContain('99000');
-  expect(line.textContent).not.toContain('{');
-});
-
-// Gap controls must remain available in stopped mode so a stop
-// does not make the missing history unreachable.
-test('the gap marker is a real control that asks for the missing events, in either mode', () => {
-  for (const state of [running({ gap: { count: 18 } }), stopped({ gap: { count: 18 } })]) {
-    const root = document.createElement('div');
-    renderSession(root, 'm1', state, h);
-    const marker = root.querySelector('.gapmark button') as HTMLElement;
-    expect(marker.textContent).toContain('18');
-    expect(root.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('18');
-    // Clear the mock per mode or the running-mode call could make
-    // an inert stopped-mode handler pass.
-    h.onExpandGap.mockClear();
-    marker.click();
-    expect(h.onExpandGap).toHaveBeenCalledTimes(1);
-    expect(h.onExpandGap).toHaveBeenCalledWith('trace/m1');
-  }
-});
-
-// Offer both bounded history loading and the entire gap so a small
-// request does not fetch thousands of records, and full history
-// does not require repeated page taps.
-test('a long gap offers a page and the whole of it, each asking for what it says', () => {
-  const root = document.createElement('div');
-  renderSession(root, 'm1', running({ gap: { count: 1180 } }), h);
-
-  const some = root.querySelector('[data-expand-some]') as HTMLElement;
-  const all = root.querySelector('[data-expand-all]') as HTMLElement;
-  expect(some).toBeTruthy();
-  expect(all).toBeTruthy();
-  // Show both the page size and total missing count.
-  expect(some.textContent).toContain('100');
-  expect(all.textContent).toContain('1180');
-  expect(root.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('1180');
-
-  h.onExpandGap.mockClear();
-  some.click();
-  expect(h.onExpandGap).toHaveBeenCalledTimes(1);
-  expect(h.onExpandGap).toHaveBeenCalledWith('trace/m1', 100);
-
-  h.onExpandGap.mockClear();
-  all.click();
-  expect(h.onExpandGap).toHaveBeenCalledTimes(1);
-  // Omit the limit to fetch the entire missing range, rather than
-  // substituting a large finite limit.
-  expect(h.onExpandGap).toHaveBeenCalledWith('trace/m1');
-});
-
-// Below a page, bounded and complete loads are identical. Offer
-// one control instead of two equivalent actions.
-test('a gap smaller than one page offers a single control that loads all of it', () => {
-  const root = document.createElement('div');
-  renderSession(root, 'm1', running({ gap: { count: 40 } }), h);
-
-  expect(root.querySelectorAll('.gapmark button').length).toBe(1);
-  expect(root.querySelector('[data-expand-some]')).toBeNull();
-  const all = root.querySelector('[data-expand-all]') as HTMLElement;
-  expect(all.textContent).toContain('40');
-  expect(root.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('40');
-  h.onExpandGap.mockClear();
-  all.click();
-  expect(h.onExpandGap).toHaveBeenCalledWith('trace/m1');
+  const line = root.querySelector('[data-omitted-bytes]') as HTMLElement;
+  expect(previewOf(line)).toBe('Too large to show.');
+  expect(line.getAttribute('data-omitted-bytes')).toBe('99000');
 });
 
 test('the session offers a way back to the list', () => {
@@ -2288,7 +2191,6 @@ test('the send icon points the way the message goes', () => {
   const apex = points.reduce((far, p) => (Math.abs(p.x - meanX) > Math.abs(far.x - meanX) ? p : far));
 
   expect(apex.x).toBeGreaterThan(meanX);
-  // Require the apex on the horizontal centerline, not above or below it.
   expect(apex.y).toBe(12);
 });
 
@@ -2305,7 +2207,7 @@ it('the text of a multi-line message reaches the DOM whole', () => {
   // separates paragraphs and is covered in `trace.test.ts`.
   renderSession(root, 'm1', running({
     frames: [frame(1, text('one\n\ntwo'))], display: { formatMessages: false, thinkingAnimation: true },
-  }), h, NOW);
+  }), h);
   expect((root.querySelector('.tbubble') as HTMLElement).textContent).toBe('one\n\ntwo');
 });
 
@@ -2379,7 +2281,6 @@ test('stop -> resume -> stop again: the stopped view shows only the current stop
   resumes.set('m1', { state: 'acknowledged', result: 'resumed' });
   s = { ...s, resumes };
 
-  // Start an independent second stop cycle.
   s = stoppedClearing(s, 'n2');
 
   const root = document.createElement('div');
@@ -2420,7 +2321,7 @@ test('the_count_row_reads_finished_and_failed', () => {
   const root = document.createElement('div');
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [], unidentified: false, gap: null,
+    spawnedPane: { children: [], unidentified: false,
       finished: { total: 158, failed: 6, topId: 'owner-1', phase: 'idle', rows: [] } },
   }), h);
   const row = root.querySelector('[data-finished-children]');
@@ -2432,7 +2333,7 @@ test('with_no_failures_it_reads_finished_only', () => {
   const root = document.createElement('div');
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [], unidentified: false, gap: null,
+    spawnedPane: { children: [], unidentified: false,
       finished: { total: 3, failed: 0, topId: 'owner-1', phase: 'idle', rows: [] } },
   }), h);
   expect(root.querySelector('[data-finished-children]')?.textContent).toContain('3 finished');
@@ -2443,7 +2344,7 @@ test('no_count_row_when_nothing_is_finished', () => {
   const root = document.createElement('div');
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [], unidentified: false, gap: null,
+    spawnedPane: { children: [], unidentified: false,
       finished: { total: 0, failed: 0, topId: 'owner-1', phase: 'idle', rows: [] } },
   }), h);
   expect(root.querySelector('[data-finished-children]')).toBeNull();
@@ -2455,7 +2356,7 @@ test('tapping_lists_the_first_page_below_the_live_children', () => {
   const done = spawnedChild('done', { native_state: 'completed', execution_kind: 'native' });
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [live], unidentified: false, gap: null,
+    spawnedPane: { children: [live], unidentified: false,
       finished: { total: 1, failed: 0, topId: 'owner-1', phase: 'complete', rows: [done] } },
   }), h);
   const order = [...root.querySelectorAll('[data-spawned-child]')].map((row) => row.getAttribute('data-spawned-child'));
@@ -2469,7 +2370,7 @@ test('the_end_row_offers_more_while_more_remain', () => {
   const first = spawnedChild('first', { native_state: 'completed', execution_kind: 'native' });
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [], unidentified: false, gap: null,
+    spawnedPane: { children: [], unidentified: false,
       finished: { total: 3, failed: 1, topId: 'owner-1', phase: 'walking', rows: [first], next: '1:first' } },
   }), h);
   const end = root.querySelector('[data-finished-children]') as HTMLElement;
@@ -2479,7 +2380,6 @@ test('the_end_row_offers_more_while_more_remain', () => {
 });
 
 // Recent spawned agents must appear first so they are quick to identify.
-// Order spawned residents by recency so the latest work is easy to find.
 test('the Spawned list draws immediate children newest first whatever order they arrived in', () => {
   const root = document.createElement('div');
   const children = [
@@ -2489,7 +2389,7 @@ test('the Spawned list draws immediate children newest first whatever order they
   ];
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children, unidentified: false, gap: null },
+    spawnedPane: { children, unidentified: false },
   }), h);
   const drawn = Array.from(root.querySelectorAll('[data-spawned-child]')).map((node) => node.getAttribute('data-spawned-child'));
   expect(drawn).toEqual(['newest', 'middle', 'older']);
@@ -2497,14 +2397,12 @@ test('the Spawned list draws immediate children newest first whatever order they
 
 // Returning from Spawned sometimes moved the conversation to the top, hiding the
 // latest messages that should be shown on return.
-// Return from Spawned to the latest conversation messages. The reported
-// failure returned to the top. Check the tail's scroll position.
 test('returning to Conversation from Spawned lands on the latest messages, not the top', () => {
   const root = document.createElement('div');
   const f = (n: number) => frame(n, text(`message ${n}`));
   const state = running({
     frames: [f(1), f(2), f(3)], spawnedPaneAvailable: true,
-    spawnedPane: { children: [spawnedChild('c1')], unidentified: false, gap: null },
+    spawnedPane: { children: [spawnedChild('c1')], unidentified: false },
   });
   renderSession(root, 'owner-1', { ...state, pane: 'conversation' }, h);
   const tail = root.querySelector('.trace-tail') as HTMLElement;
@@ -2517,7 +2415,7 @@ test('returning to Conversation from Spawned lands on the latest messages, not t
   tail.scrollTop = 0;
   renderSession(root, 'owner-1', { ...state, pane: 'conversation' }, h);
   expect(tail.hidden).toBe(false);
-  expect(tail.scrollTop).toBe(900);
+  expect(tail.scrollTop).toBe(600);
 
   // An ordinary conversation refresh must preserve the scrollback position.
   tail.scrollTop = 100;
@@ -2530,7 +2428,7 @@ test('a conversation first drawn behind the Spawned pane opens at the bottom whe
   const f = (n: number) => frame(n, text(`message ${n}`));
   const state = running({
     frames: [f(1), f(2)], spawnedPaneAvailable: true,
-    spawnedPane: { children: [spawnedChild('c1')], unidentified: false, gap: null },
+    spawnedPane: { children: [spawnedChild('c1')], unidentified: false },
   });
   // Returning from a child rebuilds the parent shell with Spawned selected.
   renderSession(root, 'owner-1', { ...state, pane: 'spawned' }, h);
@@ -2539,18 +2437,16 @@ test('a conversation first drawn behind the Spawned pane opens at the bottom whe
   Object.defineProperty(tail, 'clientHeight', { value: 300, configurable: true });
   tail.scrollTop = 0;
   renderSession(root, 'owner-1', { ...state, pane: 'conversation' }, h);
-  expect(tail.scrollTop).toBe(900);
+  expect(tail.scrollTop).toBe(600);
 });
 
 // Several unattributed native activity sections appeared expanded at the bottom of
 // the Spawned list without explaining their purpose.
-// Show unidentified activity only when present, without an expanded
-// diagnostic section obscuring the Spawned list.
 test('the Spawned pane shows no unidentified row when nothing is unidentified', () => {
   const root = document.createElement('div');
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [spawnedChild('c1')], unidentified: false, gap: null },
+    spawnedPane: { children: [spawnedChild('c1')], unidentified: false },
   }), h);
   const pane = root.querySelector('[data-spawned-pane]')!;
   expect(pane.querySelector('[data-spawned-unidentified]')).toBeNull();
@@ -2561,7 +2457,7 @@ test('the unidentified row is one ordinary row below the children, read-only and
   const root = document.createElement('div');
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [spawnedChild('c1', { name: 'Review' })], unidentified: true, gap: null },
+    spawnedPane: { children: [spawnedChild('c1', { name: 'Review' })], unidentified: true },
   }), h);
   const pane = root.querySelector('[data-spawned-pane]')!;
   const rows = [...pane.querySelectorAll('[data-spawned-child]')];
@@ -2569,14 +2465,12 @@ test('the unidentified row is one ordinary row below the children, read-only and
   const row = pane.querySelector('[data-spawned-unidentified]')!;
   expect(row.getAttribute('aria-label')).toBe('Unidentified sub-agent');
   expect(row.querySelector('[data-status-dot]')?.getAttribute('data-status-dot')).toBe('unknown');
-  expect(row.textContent).toContain('read-only');
+  expect(row.textContent).toContain('Read-only');
   expect(pane.querySelector('details')).toBeNull();
 });
 
 // Two conversation buttons were both labelled Spawned: one opened the list of all
 // sub-agents, the other the child that counted from 1 to 10 in one response.
-// Name child links for their target and generic links for the Spawned
-// list so identical labels cannot conceal different destinations.
 test('a typed link to one child is named for that child and a generic event says it opens the list', () => {
   const root = document.createElement('div');
   const delegation = (itemId: string, childIds: string[]) => ({
@@ -2586,7 +2480,7 @@ test('a typed link to one child is named for that child and a generic event says
     frames: [frame(1, delegation('d-1', ['child-1'])), frame(2, delegation('d-2', []))],
     allModels: [spawnedChild('child-1', { name: 'Counter' })],
     spawnedPaneAvailable: true,
-    spawnedPane: { children: [spawnedChild('child-1', { name: 'Counter' })], unidentified: false, gap: null },
+    spawnedPane: { children: [spawnedChild('child-1', { name: 'Counter' })], unidentified: false },
   }), h);
   const links = Array.from(root.querySelectorAll('.trace-tail [data-native-spawned-link]')) as HTMLButtonElement[];
   expect(links).toHaveLength(2);
@@ -2613,8 +2507,6 @@ test('a spawn outcome link is named for the child it opens', () => {
 });
 
 // Sub-agent messages appeared repeatedly in the main conversation and must be excluded.
-// Keep child messages out of the parent's conversation even if
-// the supplied cache array includes another channel's frames.
 test('a child transcript receipt carried on another channel is never drawn as this conversation\'s bubble', () => {
   const root = document.createElement('div');
   const receipt = {
@@ -2627,7 +2519,7 @@ test('a child transcript receipt carried on another channel is never drawn as th
       },
     } },
   };
-  const foreign: Frame = { ...frame(5, receipt), channel: 'trace/child-1' };
+  const foreign: Frame = { ...frame(2, receipt), channel: 'trace/child-1' };
   renderSession(root, 'm1', running({ frames: [frame(1, text('parent words')), foreign] }), h);
   const tail = root.querySelector('.trace-tail')!;
   expect(tail.textContent).toContain('parent words');
@@ -2683,7 +2575,7 @@ test('preserved child notification evidence stays closed and fenced to the exact
     expect(disclosures, type).toHaveLength(4);
     for (const disclosure of disclosures) {
       expect(disclosure.open).toBe(false);
-      expect(disclosure.querySelector('summary')?.textContent).toContain('Child notification');
+      expect(disclosure.querySelector('summary')?.textContent).toBe('Sub-agent notice');
     }
     for (const state of [
       running({ harness: 'codex', frames }),
@@ -2719,8 +2611,9 @@ test('child lifecycle failures and start details stay closed in the exact pane w
     expect(root.querySelectorAll('.trace-tail [data-line]'), type).toHaveLength(4);
     disclosures.forEach((disclosure, index) => {
       expect(disclosure.open).toBe(false);
-      expect(disclosure.querySelector('summary')?.textContent).toContain('Child notification');
-      expect(disclosure.querySelector('pre')?.textContent).toBe(JSON.stringify(evidence[index]!.body));
+      expect(disclosure.querySelector('summary')?.textContent).toBe('Sub-agent notice');
+      expect(disclosure.querySelector('[data-unfold-text]')?.textContent)
+        .toContain(JSON.stringify(evidence[index]!.body, null, 2));
     });
     for (const state of [
       running({ harness: 'codex', frames }),
@@ -2732,6 +2625,29 @@ test('child lifecycle failures and start details stay closed in the exact pane w
       expect(other.textContent).not.toContain('child-only');
       expect(other.textContent).not.toContain('systemError');
     }
+  }
+});
+
+test('a Codex answer moderation withheld draws one bubble and none of its words', () => {
+  for (const [mode, display, preview] of [
+    ['hide', { version: 1, mode: 'hide', replacement: { kind: 'wellbeingPromptHelpline' } }, 'Replaced by a helpline notice.'],
+    ['block', { version: 1, mode: 'block', reason: { kind: 'cyber', trustedAccess: null } }, 'Blocked by moderation.'],
+  ] as const) {
+    const root = document.createElement('div');
+    const frames = [frame(1, { item: {
+      type: 'agentMessage', id: 'i1', text: 'SECRET', moderation: { moderated: true, display },
+    } })];
+    renderSession(root, 'm1', running({ harness: 'codex', frames }), h);
+    const rows = root.querySelectorAll('.trace-tail [data-line]');
+    expect(rows, mode).toHaveLength(1);
+    const row = rows[0]!;
+    expect(row.classList.contains('record-bubble'), mode).toBe(true);
+    expect(titleOf(row), mode).toBe('Answer withheld');
+    expect(previewOf(row), mode).toBe(preview);
+    // A disclosure's root is itself the `details`, so check the row too.
+    expect(row.matches('details, [data-unfold]'), mode).toBe(false);
+    expect(row.querySelector('details, [data-unfold]'), mode).toBeNull();
+    expect(root.innerHTML, mode).not.toContain('SECRET');
   }
 });
 
@@ -2784,7 +2700,7 @@ test('consecutive delegation links to one child fold into one Open action carryi
   const root = document.createElement('div');
   const models = [spawnedChild('child-1', { name: 'Counter' })];
   const base = { allModels: models, spawnedPaneAvailable: true,
-    spawnedPane: { children: models, unidentified: false, gap: null } };
+    spawnedPane: { children: models, unidentified: false } };
   // Reuse frame objects as the cache does because the tail compares identity.
   const all = [
     delegationFrame(1, ['child-1'], 'started'),
@@ -2825,7 +2741,6 @@ test('consecutive delegation links to one child fold into one Open action carryi
   const last = after[2]!.closest('[data-native-delegation]')!;
   expect(last.getAttribute('data-delegation-count')).toBe('2');
   expect(last.getAttribute('data-delegation-status')).toBe('failed');
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
 });
 
 
@@ -2868,7 +2783,7 @@ test('a child-channel native_resolution in the exact CP envelope draws its folde
 test('a coalesced delegation row keeps the count a fresh draw would give as the cache slides', () => {
   const models = [spawnedChild('child-1', { name: 'Counter' })];
   const base = { allModels: models, spawnedPaneAvailable: true,
-    spawnedPane: { children: models, unidentified: false, gap: null } };
+    spawnedPane: { children: models, unidentified: false } };
   const all = [
     delegationFrame(1, ['child-1'], 'started'),
     delegationFrame(2, ['child-1'], 'running'),
@@ -2885,7 +2800,6 @@ test('a coalesced delegation row keeps the count a fresh draw would give as the 
   // On front eviction, trim the coalesced row to match a fresh draw
   // without replacing unrelated rows.
   renderSession(root, 'owner-1', running({ ...base, frames: all.slice(1) }), h);
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(tail.querySelector('[data-role="assistant"]')).toBe(words);
   expect(tail.querySelector('[data-delegation-child="child-1"]')?.getAttribute('data-delegation-count')).toBe('2');
   const fresh = document.createElement('div');
@@ -2893,7 +2807,6 @@ test('a coalesced delegation row keeps the count a fresh draw would give as the 
   expect(tail.innerHTML).toBe(fresh.querySelector('.trace-tail')!.innerHTML);
 
   renderSession(root, 'owner-1', running({ ...base, frames: all.slice(3) }), h);
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(tail.querySelector('[data-delegation-child="child-1"]')).toBeNull();
   expect(tail.querySelector('[data-role="assistant"]')).toBe(words);
   const fresh2 = document.createElement('div');
@@ -2908,7 +2821,6 @@ test('receipts that arrived before the row said native are drawn once the classi
   const tail = root.querySelector('.trace-tail')!;
   expect(tail.querySelectorAll('[data-line]')).toHaveLength(0);
   renderSession(root, 'm1', nativeChildState({ frames }), h);
-  expect(tail.getAttribute('data-tail-rebuild')).toBe('native-child');
   expect(tail.textContent).toContain('child collaboration words');
   expect(tail.querySelector('[data-native-activity="early"]')).not.toBeNull();
 });
@@ -2922,7 +2834,7 @@ test('native task labels lead, nicknames disambiguate duplicates, and actions ke
   }));
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children, unidentified: false, gap: null },
+    spawnedPane: { children, unidentified: false },
   }), h);
   for (const child of children) {
     const row = root.querySelector(`[data-spawned-child="${child.id}"]`)!;
@@ -2936,7 +2848,7 @@ test('native task labels lead, nicknames disambiguate duplicates, and actions ke
   }
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children, unidentified: false, gap: null },
+    spawnedPane: { children, unidentified: false },
     allModels: children,
     bulkRemoval: enterBulkSelection({ active: false, selected: new Set(), confirming: false, outcomes: new Map() },
       { kind: 'children', parentId: 'owner-1' }),
@@ -2957,14 +2869,19 @@ test('every Spawned row starts with a three-state status dot that is spoken, not
     spawnedChild('lost', { name: 'Lost', state: 'unreachable', last_activity: 1 }),
     spawnedChild('native-done', { name: 'Native done', state: 'running', last_activity: 0,
       origin: 'native', execution_kind: 'native', native_state: 'detached' }),
+    spawnedChild('native-ok', { name: 'Native ok', state: 'running', last_activity: 0,
+      origin: 'native', execution_kind: 'native', native_state: 'completed' }),
+    spawnedChild('native-bad', { name: 'Native bad', state: 'running', last_activity: 0,
+      origin: 'native', execution_kind: 'native', native_state: 'failed' }),
   ];
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children, unidentified: false, gap: null },
+    spawnedPane: { children, unidentified: false },
   }), h);
   const expected: Record<string, [string, string]> = {
-    live: ['active', 'Active'], done: ['inactive', 'Inactive'],
-    lost: ['unknown', 'Status unknown'], 'native-done': ['inactive', 'Inactive'],
+    live: ['active', 'Active'], done: ['finished', 'Stopped'],
+    lost: ['unknown', 'Status unknown'], 'native-done': ['finished', 'Stopped'],
+    'native-ok': ['finished', 'Finished'], 'native-bad': ['failed', 'Failed'],
   };
   for (const [id, [status, phrase]] of Object.entries(expected)) {
     const item = root.querySelector(`[data-spawned-child="${id}"]`) as HTMLElement;
@@ -2975,42 +2892,57 @@ test('every Spawned row starts with a three-state status dot that is spoken, not
     expect(spoken?.textContent).toBe(phrase);
     expect(dot.textContent).toBe(phrase);
     expect(item.getAttribute('aria-label')).toBe(`${expected[id]![1]}: ${children.find((c) => c.id === id)!.name}`);
-    // Keep the spoken status in the visually hidden span only.
-    const visible = Array.from(item.querySelectorAll(':scope *:not(.vh)'))
+    const visible = Array.from(item.querySelectorAll(':scope *:not(.vh):not(.hint)'))
       .filter((node) => node.children.length === 0).map((node) => node.textContent ?? '');
-    expect(visible.join(' ')).not.toMatch(/Active|Inactive|Status unknown/);
+    expect(visible.join(' ')).not.toMatch(/Active|Finished|Failed|Stopped|Status unknown/);
   }
-  expect(root.querySelectorAll('[data-spawned-child] [data-status-dot]')).toHaveLength(4);
+  expect(root.querySelectorAll('[data-spawned-child] [data-status-dot]')).toHaveLength(6);
 });
 
-test('a read-only sub-agent offers to ask its parent to relay, and says whom it asks', () => {
+/** A read-only sub-agent whose parent can relay a message for it. */
+const relayState = () => {
+  const base = nativeChildState({ frames: [] });
+  return { ...base, row: spawnedChild('child-1'),
+    native: { ...base.native!, owner: { id: 'owner-1', name: 'Coordinator', scope: 'owner-unit' } } };
+};
+
+test('the read-only line\'s relay action is "Message the parent instead."', () => {
+  const root = document.createElement('div');
+  renderSession(root, 'child-1', relayState() as never, { ...h, onAskParentRelay: vi.fn() } as never);
+  const line = root.querySelector('[data-native-read-only]');
+  expect(line?.textContent).toBe('Read-only. Message the parent instead.');
+  const button = line?.querySelector('[data-ask-parent-relay]');
+  expect(button?.tagName).toBe('BUTTON');
+  expect(button?.classList.contains('relay-link')).toBe(true);
+  expect(button?.textContent).toBe('Message the parent instead.');
+  expect(button?.getAttribute('aria-label')).toBe('Message Coordinator instead');
+  // One action, inside the line: no separate control remains.
+  expect(root.querySelectorAll('[data-ask-parent-relay]')).toHaveLength(1);
+  expect(root.textContent).not.toContain('Ask the parent to relay');
+});
+
+test('tapping the relay action asks the parent to relay, as before', () => {
   const root = document.createElement('div');
   const onAskParentRelay = vi.fn();
-  const state = () => {
-    const base = nativeChildState({ frames: [] });
-    return { ...base, row: spawnedChild('child-1'),
-      native: { ...base.native!, owner: { id: 'owner-1', name: 'Parent', scope: 'owner-unit' } } };
-  };
-  renderSession(root, 'child-1', state() as never, { ...h, onAskParentRelay } as never);
+  renderSession(root, 'child-1', relayState() as never, { ...h, onAskParentRelay } as never);
   const button = root.querySelector('[data-ask-parent-relay]') as HTMLButtonElement | null;
-  if (button === null) return expect.fail('no relay control');
-  expect(button.textContent).toBe('Ask the parent to relay');
+  if (button === null) return expect.fail('no relay action');
   button.click();
+  expect(onAskParentRelay).toHaveBeenCalledTimes(1);
   expect(onAskParentRelay).toHaveBeenCalledWith('owner-1', 'child-1');
-  expect(button.getAttribute('aria-label')).toBe('Ask Parent to relay a message');
-  // Preserve the relay control during redraw so a tap cannot lose its target.
-  renderSession(root, 'child-1', state() as never, { ...h, onAskParentRelay } as never);
+  // Preserve the action's node during redraw so a tap cannot lose its target.
+  renderSession(root, 'child-1', relayState() as never, { ...h, onAskParentRelay } as never);
   expect(root.querySelector('[data-ask-parent-relay]')).toBe(button);
 });
 
-test('the unidentified view loads earlier records from its own channel', () => {
+test('with no relay available the read-only line is plain text', () => {
   const root = document.createElement('div');
-  const onExpandGap = vi.fn();
-  renderSession(root, 'unidentified:owner-1', running({ gap: { count: 40 }, frames: [] }) as never, { ...h, onExpandGap } as never);
-  const load = root.querySelector('[data-tail] button') as HTMLButtonElement | null;
-  if (load === null) return expect.fail('no gap control');
-  load.click();
-  expect(onExpandGap.mock.calls[0]?.[0]).toBe('native-unattributed/owner-1');
+  const { onAskParentRelay: _none, ...noRelay } = h as Record<string, unknown>;
+  renderSession(root, 'child-1', relayState() as never, noRelay as never);
+  const line = root.querySelector('[data-native-read-only]');
+  expect(line?.textContent).toBe('Read-only. Message the parent instead.');
+  expect(line?.querySelector('button')).toBeNull();
+  expect(root.querySelector('[data-ask-parent-relay]')).toBeNull();
 });
 
 // Red and yellow outcomes use the common 44px dismiss control.
@@ -3037,7 +2969,7 @@ test('a stop nobody answered is dismissible and still says the session may be ru
   const root = document.createElement('div');
   renderSession(root, 'm1', running({ stop: { state: 'unacknowledged', mode: 'stop', nonce: 'dismiss-stop-3' } }), h);
   const banner = root.querySelector('[data-stop-status]') as HTMLElement;
-  expect(banner.textContent).toContain('it may still be running');
+  expect(banner.textContent).toContain('It may still be running');
   expect(banner.querySelector('[data-dismiss]')).not.toBeNull();
 });
 
@@ -3069,7 +3001,7 @@ test('an undelivered message is dismissed whole, from the × in its red line', (
   const chat = { text: 'are you there?', reason: 'session not connected. Try again.', nonce: 'dismiss-chat-1' };
   renderSession(root, 'm1', running({ chat }), h);
   const row = root.querySelector('[data-chat-status="undelivered"]') as HTMLElement;
-  expect(row.querySelector('.chat-fail')?.textContent).toBe('Not delivered — session not connected. Try again.');
+  expect(row.querySelector('.chat-fail')?.textContent).toBe('Not delivered. The resident is not connected. Try again.');
   const close = row.querySelector('.chat-fail [data-dismiss]') as HTMLButtonElement;
   close.click();
   // Remove the failed bubble with its status or it would imply delivery.
@@ -3077,7 +3009,7 @@ test('an undelivered message is dismissed whole, from the × in its red line', (
   expect(root.textContent).not.toContain('are you there?');
 
   // Preserve dismissal across redraws without hiding a new failure.
-  renderSession(root, 'm1', running({ chat, gap: { count: 2 } }), h);
+  renderSession(root, 'm1', running({ chat }), h);
   expect(root.querySelector('[data-chat-status="undelivered"]')).toBeNull();
   renderSession(root, 'm1', running({ chat: { ...chat, nonce: 'dismiss-chat-2' } }), h);
   expect(root.querySelector('[data-chat-status="undelivered"] [data-dismiss]')).not.toBeNull();
@@ -3093,7 +3025,13 @@ test('a native cancel nobody answered says it may still be running', () => {
     owner: { id: 'owner-1', name: 'Coordinator', scope: 'owner-unit' },
   } as NonNullable<SessionState['native']>;
   renderSession(root, 'native-1', running({ native }) as never, h);
-  expect(root.querySelector('[data-native-cancel-status]')?.textContent).toBe('No answer — may still be running.');
+  expect(root.querySelector('[data-native-cancel-status]')?.textContent).toBe('No answer. It may still be running.');
+  // It is the red message: one icon at the start, one dismissal at the end.
+  const line = root.querySelector('[data-native-cancel-status]') as HTMLElement;
+  expect(line.classList.contains('is-halt')).toBe(true);
+  expect(line.querySelectorAll('svg.i').length).toBe(2);
+  expect(line.firstElementChild!.tagName.toLowerCase()).toBe('svg');
+  expect(line.lastElementChild!.hasAttribute('data-dismiss')).toBe(true);
 });
 
 // Unknown stop outcomes do not confirm exit. Show the possible running
@@ -3121,18 +3059,42 @@ test('a pick-up answered with an unknown word is red and dismissible', () => {
   expect(banner.querySelector('[data-dismiss]')).not.toBeNull();
 });
 
-test('the spawned pane offers its missing records in the same words as the conversation', () => {
+test('the spawned pane opens the unidentified transcript through its roster row', () => {
   const root = document.createElement('div');
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [], unidentified: true, gap: { count: 7 } },
+    spawnedPane: { children: [], unidentified: true },
   }) as never, h);
-  expect(root.querySelector('[data-expand-native-gap]')?.textContent).toBe('Show 7 earlier');
+  expect(root.querySelector('[data-spawned-unidentified] [data-open-spawned-child]')).not.toBeNull();
+});
+
+test('returning from Spawned resets history before drawing and pins after showing the controls', () => {
+  const root = document.createElement('div');
+  const modelId = 'owner-1';
+  const history = new ResidentHistoryWindow({
+    historyBounds: () => undefined,
+    readHistoryPage: vi.fn(),
+  }, 'trace/owner-1', modelId, vi.fn());
+  const order: string[] = [];
+  vi.spyOn(history, 'jumpToNewest').mockImplementation(() => { order.push('reset'); });
+  vi.spyOn(history, 'render').mockImplementation(() => { order.push('draw'); });
+  const controlHidden = () => ['.composer', '.action-slot', '.stop-slot']
+    .map((selector) => root.querySelector<HTMLElement>(selector)?.hidden);
+  vi.spyOn(history, 'pinNewest').mockImplementation(() => {
+    expect(controlHidden()).toEqual([false, false, false]);
+    order.push('pin');
+  });
+
+  renderSession(root, modelId, running({ pane: 'spawned', spawnedPaneAvailable: true }), h, history);
+  expect(controlHidden()).toEqual([true, true, true]);
+  expect(order).toEqual([]);
+
+  renderSession(root, modelId, running({ pane: 'conversation', spawnedPaneAvailable: true }), h, history);
+  expect(order).toEqual(['reset', 'draw', 'pin']);
 });
 
 // Replace content-free thinking messages with two rotating, meshed gears just above
 // the composer's right side.
-// Show interlocking thinking gears above the right side of the composer.
 
 const thinkingTokens = { type: 'system', subtype: 'thinking_tokens', estimated_tokens: 50, estimated_tokens_delta: 50 };
 const gears = (root: HTMLElement) => root.querySelector('.composer [data-thinking]') as HTMLElement | null;
@@ -3193,14 +3155,13 @@ const stoppedChild: ActivityRow = {
 
 // List found sessions under the resident that owns them.
 // Found sessions belong under their owner and are read-only.
-// Check the row text, open handler and absence of selection controls.
 test('a found row under its resident shows the label, its name and the hint, and no selection control in edit mode', () => {
   const root = document.createElement('div');
   const found = foundRow();
   const rows = [found, stoppedChild];
   const pane = (bulkRemoval?: ReturnType<typeof enterBulkSelection>) => running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: rows, unidentified: false, gap: null },
+    spawnedPane: { children: rows, unidentified: false },
     allModels: rows, ...(bulkRemoval ? { bulkRemoval } : {}),
   });
   const onOpenFoundProcess = vi.fn();
@@ -3231,7 +3192,7 @@ test('a found row whose folder could not be read carries no nickname', () => {
   const found = foundRow({ name: 'found/owner-1/4242-987654321' });
   renderSession(root, 'owner-1', running({
     pane: 'spawned', spawnedPaneAvailable: true,
-    spawnedPane: { children: [found], unidentified: false, gap: null },
+    spawnedPane: { children: [found], unidentified: false },
   }), h);
   const open = root.querySelector('[data-open-found]') as HTMLButtonElement;
   expect(open.textContent).toBe(FOUND_LABEL);
@@ -3273,4 +3234,178 @@ test('a found row is counted with what its owner\'s Spawned pane lists', () => {
   const [workspace] = groupWorkspaces([owner, foundRow()]);
   expect(workspace!.counts.spawned).toBe(1);
   expect(workspace!.residents.map((r) => r.id)).toEqual(['owner-1']);
+});
+
+// Raw detail in the conversation sits behind one closed ▸ on the row's own
+// line, written for the resident: a lead, a blank line, then the detail.
+
+const drawnTail = (frames: Frame[], over: Partial<SessionState> = {}): HTMLElement => {
+  const root = document.createElement('div');
+  renderSession(root, 'm1', running({ frames, ...over }), h);
+  return root.querySelector('.trace-tail') as HTMLElement;
+};
+
+test('a failure row shows its line with a closed ▸, and the raw detail only when opened', () => {
+  const error = 'thread/start timed out after 30s; the app-server never answered';
+  const tail = drawnTail([frame(1, { type: 'tunel', subtype: 'harness_request_failed', error })]);
+  const unfolded = tail.querySelector('details[data-failure]') as HTMLDetailsElement | null;
+  if (unfolded === null) return expect.fail('no disclosure on the failure row');
+  expect(unfolded.open).toBe(false);
+  // "Request refused." only restates the title, so the bubble is the title alone.
+  expect(titleOf(unfolded)).toBe('Request refused');
+  expect(previewOf(unfolded)).toBeUndefined();
+  expect(tail.querySelector('[data-failure-reason]')).toBeNull();
+  expect(unfolded.querySelector('summary')?.textContent).not.toContain(error);
+  expect(unfolded.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`The harness refused a request with this error.\n\n${error}`);
+});
+
+test('a failure without detail draws its line with no ▸', () => {
+  const tail = drawnTail([frame(1, { type: 'tunel', subtype: 'harness_failed' })]);
+  const row = tail.querySelector('[data-failure]') as HTMLElement;
+  expect(row.tagName).not.toBe('DETAILS');
+  expect(row.querySelector('details, .tri')).toBeNull();
+  expect(previewOf(row)).toBe('Couldn’t start. Try again.');
+});
+
+test('an unknown record is an Unknown record ▸ with its JSON inside', () => {
+  const record = { type: 'something_new', payload: { a: 1 } };
+  const tail = drawnTail([frame(1, record)]);
+  const raw = tail.querySelector('[data-raw]') as HTMLDetailsElement;
+  expect(raw.tagName).toBe('DETAILS');
+  expect(raw.open).toBe(false);
+  expect(titleOf(raw)).toBe(UNKNOWN_RECORD_LABEL);
+  // The record's type tells one unknown record from another before opening.
+  expect(previewOf(raw)).toBe('something_new');
+  expect(raw.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`This record has no wording in this app.\n\n${JSON.stringify(record, null, 2)}`);
+});
+
+test('a sub-agent notice keeps its method behind the ▸', () => {
+  const receipt = childReceipt(1, 'thread/goal/updated', { threadId: 'child', goal: { status: 'blocked' } });
+  const root = document.createElement('div');
+  renderSession(root, 'm1', nativeChildState({ frames: [receipt] }), h);
+  const raw = root.querySelector('.trace-tail [data-raw]') as HTMLDetailsElement;
+  expect(raw.querySelector('summary')?.textContent).toBe('Sub-agent notice');
+  expect(raw.querySelector('[data-unfold-text]')?.textContent).toBe(
+    `A sub-agent sent a notice this app does not show.\n\nmethod: thread/goal/updated\n${JSON.stringify(receipt.body, null, 2)}`,
+  );
+});
+
+test('a spawn outcome is a Sub-agent bubble, with its record behind the ▸', () => {
+  for (const result of ['launched', 'failed', 'refused', 'cancelled'] as const) {
+    const body = {
+      type: 'tunel', subtype: 'spawn_outcome', event_id: 'e1', operation_id: 'op1', result,
+      ...(result === 'launched' ? { child_id: 'child-1' } : { reason: 'spawn budget exhausted' }),
+    };
+    const root = document.createElement('div');
+    renderSession(root, 'm1', running({ frames: [frame(1, body)] }), { ...h, onOpenSpawnedChild: vi.fn() } as never);
+    const row = root.querySelector(`[data-spawn-outcome="${result}"]`) as HTMLElement;
+    const details = row.querySelector('[data-spawn-envelope-details]') as HTMLDetailsElement;
+    expect(details.classList.contains('unfold')).toBe(true);
+    expect(details.open).toBe(false);
+    expect(titleOf(details)).toBe(SUB_AGENT_TITLE);
+    expect(previewOf(details)).toBe(SPAWN_OUTCOME_PREVIEW[result]);
+    const record = JSON.stringify(body, null, 2);
+    expect(details.querySelector('[data-unfold-text]')?.textContent).toBe(result === 'launched'
+      ? `A sub-agent launch ended with this record.\n\n${record}`
+      : `A sub-agent launch ended with this record.\n\nspawn budget exhausted\n\n${record}`);
+    expect(details.querySelector('summary')?.textContent).not.toContain('spawn budget');
+    if (result === 'launched') {
+      expect(details.nextElementSibling?.getAttribute('data-open-spawned-child')).toBe('child-1');
+    }
+  }
+});
+
+const grantFrame = (n: number, body: Record<string, unknown>): Frame =>
+  frame(n, { type: 'tunel', operation_id: 'op-1', ...body }, new Date(2026, 10, 26, 9, 7).getTime());
+
+test.each([
+  ...Object.entries(GRANT_PHASE_PREVIEW).map(([word, preview]) => ['phase', word, preview] as const),
+  ...Object.entries(GRANT_OUTCOME_PREVIEW).map(([word, preview]) => ['outcome', word, preview] as const),
+])('a write access bubble reads Write access: <preview> with its time (%s %s)', (kind, word, preview) => {
+  const body = kind === 'phase'
+    ? { subtype: 'write-grant-phase', phase: word }
+    : { subtype: 'write-grant-outcome', outcome: word, ...(word === 'effective' ? { generation: 'g4', revision: 'r5' } : {}) };
+  const tail = drawnTail([grantFrame(1, body)]);
+  const row = tail.querySelector(kind === 'phase' ? `[data-grant-phase="${word}"]` : `[data-grant-outcome="${word}"]`) as HTMLElement;
+  expect(titleOf(row)).toBe(WRITE_ACCESS_TITLE);
+  expect(previewOf(row)).toBe(preview);
+  expect(timeOf(row)).toBe('09:07');
+  const details = row as HTMLDetailsElement;
+  expect(details.tagName).toBe('DETAILS');
+  expect(details.open).toBe(false);
+  expect(details.querySelector('[data-unfold-text]')?.textContent?.startsWith('This is the write access record.\n\n'))
+    .toBe(true);
+});
+
+test('a write access reason with a sentence follows the preview, and one without is behind the ▸', () => {
+  const tail = drawnTail([
+    grantFrame(1, { subtype: 'write-grant-phase', phase: 'rolling-back', reason: 'harness-configuration-changed' }),
+    grantFrame(2, { subtype: 'write-grant-phase', phase: 'failed', reason: 'the previous authority could not be restored' }),
+  ]);
+  const [mapped, unmapped] = Array.from(tail.querySelectorAll('[data-grant-phase]')) as [HTMLElement, HTMLElement];
+  expect(mapped.hasAttribute('data-grant-reason')).toBe(true);
+  expect(previewOf(mapped))
+    .toBe(`${GRANT_PHASE_PREVIEW['rolling-back']} ${GRANT_REASON_SENTENCE['harness-configuration-changed']}`);
+  expect(unmapped.hasAttribute('data-grant-reason')).toBe(false);
+  expect(previewOf(unmapped)).toBe(GRANT_PHASE_PREVIEW.failed);
+  expect(unmapped.querySelector('[data-unfold-text]')?.textContent?.endsWith('\n\nthe previous authority could not be restored'))
+    .toBe(true);
+});
+
+test('an expired write access row draws no server reason anywhere, even when opened', () => {
+  const reason = 'no approval arrived before the request expired';
+  // Its own frame number: an opened disclosure is remembered by key for the
+  // rest of this file, since no app render prunes it here.
+  const tail = drawnTail([grantFrame(41, { subtype: 'write-grant-outcome', outcome: 'expired', reason })]);
+  const row = tail.querySelector('[data-grant-outcome="expired"]') as HTMLElement;
+  const details = row as HTMLDetailsElement;
+  details.open = true;
+  details.dispatchEvent(new Event('toggle'));
+  expect(row.textContent).not.toContain(reason);
+  expect(row.hasAttribute('data-grant-reason')).toBe(false);
+  expect(details.querySelector('[data-unfold-text]')?.textContent).not.toContain('"reason"');
+});
+
+test('a stop bubble with an unmapped reason keeps it behind its ▸', () => {
+  const reason = 'this resident was launched but never connected, and its process is gone';
+  const at = new Date(2026, 10, 26, 9, 7).getTime();
+  const tail = drawnTail([frame(1, { type: 'tunel', subtype: 'stopped', state_since: at, reason })]);
+  const details = tail.querySelector('details[data-lifecycle="stopped"]') as HTMLDetailsElement | null;
+  if (details === null) return expect.fail('no disclosure on the bubble');
+  expect(details.open).toBe(false);
+  expect(timeOf(details)).toBe(clockTime(at));
+  expect(details.querySelector('summary')?.textContent).not.toContain(reason);
+  expect(details.hasAttribute('data-lifecycle-reason')).toBe(false);
+  expect(details.querySelector('[data-unfold-text]')?.textContent)
+    .toBe(`Tunel gave this reason for the change.\n\n${reason}`);
+});
+
+test('a native sub-agent\'s screen uses the operator\'s words', () => {
+  const root = document.createElement('div');
+  const native = {
+    nativeGeneration: 4, executionScope: 'owner-unit', cooperativeCancelMeasured: true,
+    controls: { directInput: false, cancellation: 'enabled', retire: false,
+      contextUsage: false, modelSelection: false, compaction: false, fileRoot: true },
+    cancellation: { state: 'acknowledged', nativeGeneration: 4, nonce: 'c1', result: 'interrupted' },
+    owner: { id: 'owner-1', name: 'Coordinator', scope: 'remote' },
+  } as NonNullable<SessionState['native']>;
+  renderSession(root, 'native-1', running({ native }) as never, h);
+  expect((root.querySelector('[data-chat]') as HTMLTextAreaElement).placeholder).toBe('Read-only');
+  expect(root.querySelector('[data-cancel-native]')?.textContent).toBe('Cancel');
+  expect(root.querySelector('[data-cancel-native]')?.getAttribute('aria-label')).toBe('Cancel native-1');
+  expect(root.querySelector('[data-native-cancel-status]')?.textContent).toBe('Cancel sent. May still be running.');
+  expect(root.querySelector('[data-native-scope-copy]')?.textContent).toBe('Files belong to the parent.');
+  expect(root.querySelector('[data-native-owner-stop]')?.textContent).toContain('Stop Coordinator');
+  expect(root.querySelector('[data-native-stop-scope]')?.textContent).toBe('May keep running.');
+  expect(root.textContent).not.toMatch(/native work|measured|execution unit|Hard Stop/);
+});
+
+test('an imported row says · terminal', () => {
+  const tail = drawnTail([frame(1, {
+    type: 'imported', source: 'terminal', role: 'assistant', at: 0,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'said at a keyboard' }] },
+  })]);
+  expect(tail.querySelector('[data-imported] .tlabel')?.textContent).toMatch(/^Model · \d\d:\d\d · terminal$/);
 });

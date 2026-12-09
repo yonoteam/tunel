@@ -4,7 +4,10 @@ Server-side core of the thin tunnel (see `docs/` for the security notes).
 Workspace: `proto` (shared protocol), `tunneld` (daemon), `tunel-cp`
 (control plane: registry, trace store, stop path), `tunnel-cli` (test
 client), `client-core` (client lib), `tunel-updated` (phone-approved root
-updater), and `tunel-wg-helper` (root WireGuard peer-removal helper).
+updater), `tunel-wg-helper` (root WireGuard peer-removal helper), and
+`tunel-sandbox` (the launcher that builds each resident's and app's write
+boundary). `tunel-cp` also builds `tunel-resident`, the shim each resident
+runs under.
 
 Plus `pwa/` — the browser PWA `tunneld` serves to the phone (TypeScript, no
 framework; vendored Noise/crypto; built with `esbuild`). It's a separate npm
@@ -12,8 +15,9 @@ workspace, not part of the Cargo workspace.
 
 ## Build and test
 
-The supported JavaScript runtime is Node.js 22. CI uses stable Rust with the
-`rustfmt` and `clippy` components. On a clean clone, install the CI-equivalent
+The supported JavaScript runtime is Node.js 22.19 or newer. CI pins the Rust
+toolchain, with the `rustfmt` and `clippy` components, in
+`.github/workflows/quality.yml`. On a clean clone, install the CI-equivalent
 one-time prerequisites before running the gate:
 
     rustup component add rustfmt clippy
@@ -28,12 +32,16 @@ to `main`, or a deploy:
 
     make check-everything
 
-It executes every Rust, PWA, real-browser, and dependency-advisory gate, with
-the PWA **walkthrough** prerequisites mandatory rather than silently skipped,
+It executes every static, Rust, local-dictation, PWA, real-browser, and
+dependency-advisory gate, with the PWA **walkthrough** prerequisites mandatory
+rather than silently skipped,
 and prints a final manifest naming each gate, its result and its wall time.
 Rust tests run under `cargo-nextest` (`cargo install cargo-nextest --locked`),
 which the gate requires. A successful `make check-everything` is the
-repository's full quality claim.
+repository's full quality claim. The gate also needs the tools
+`CONTRIBUTING.md` lists beyond these: `minisign`, `socat`, `python3` and the
+`tunel` micromamba environment. `scripts/preflight.sh` names any that are
+missing, with the command that installs it.
 
 While working, run only the gates your changes can affect:
 
@@ -100,7 +108,12 @@ side effect. See `asr/THIRD_PARTY.md` for provenance and licenses.
 
 ## Demo (three terminals)
 
-    # config: tunneld.toml
+    # identity: CA, TLS, WireGuard and VAPID files for the demo
+    target/release/tunneld provision --host 127.0.0.1 --out-dir /path/to/tunel/tmp/tunel-demo
+
+    # config: tunneld.toml (start from deploy/tunneld.toml.example: every key
+    # in it without a default is required, including the [wg] table; point the
+    # vapid, CA and TLS paths at the files provision wrote)
     listen = "127.0.0.1:9443"
     unix_socket = "/path/to/tunel/tmp/tunel-demo/cp.sock"
     keys_path = "/path/to/tunel/tmp/tunel-demo/keys.json"
@@ -126,12 +139,14 @@ side effect. See `asr/THIRD_PARTY.md` for provenance and licenses.
 
     # 3. client: pair once, then watch and stop
     T=$(target/release/tunneld issue-token --config tunneld.toml)
-    target/release/tunnel-cli pair --url ws://127.0.0.1:9443/ws --token "$T" --name laptop --state /path/to/tunel/tmp/tunel-demo/cli
+    P=$(jq -r .noise_pub /path/to/tunel/tmp/tunel-demo/keys.json | base64 -d | od -An -tx1 | tr -d ' \n')   # keys.json (written at first start) holds base64; pair takes hex
+    target/release/tunnel-cli pair --url ws://127.0.0.1:9443/ws --token "$T" --server-pub "$P" --name laptop --state /path/to/tunel/tmp/tunel-demo/cli
     target/release/tunnel-cli tail --state /path/to/tunel/tmp/tunel-demo/cli --channel "trace/$M"
     target/release/tunnel-cli stop --state /path/to/tunel/tmp/tunel-demo/cli --model "$M"
 
 The stop prints the cp's signed-and-attributed `stop_ack`, and it is a real
-kill: `tunel-cp` freezes the resident's cgroup, SIGKILLs everything in it, and
-confirms it is gone before acking. Kill `tunnel-cli tail`, let the resident
-emit more frames, re-run `tail --after <last-seq>`: recent frames replay;
-older evictions surface as a `replay_gap` message.
+kill. Without `--no-systemd`, `tunel-cp` freezes the resident's cgroup,
+SIGKILLs everything in it, and confirms it is gone before acking. Kill
+`tunnel-cli tail`, let the resident emit more frames, re-run
+`tail --after <last-seq>`: recent frames replay; older evictions surface as a
+`replay_gap` message.

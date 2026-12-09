@@ -2,10 +2,9 @@
 import { test, expect } from 'vitest';
 import {
   resumeStatusText, resumeBannerClass, resumeBannerIcon,
-  stopStatusText, stopBannerClass, stopBannerIcon, stoppedDivider, isDefiniteResumeRefusal,
+  stopStatusText, stopBannerClass, stopBannerIcon, isDefiniteResumeRefusal,
 } from '../../src/views/session-status.js';
 import type { StopStatus } from '../../src/views/types.js';
-import type { SessionState } from '../../src/views/session.js';
 // Import through `session-status.js` before `session-parts.js` to expose
 // initialization cycles if `session-parts.ts` stops being a leaf module.
 import { COMPOSER_MAX_ROWS } from '../../src/views/session-parts.js';
@@ -34,6 +33,17 @@ test('every pick-up outcome the server can send has a sentence of its own', () =
   }
 });
 
+test('a pick-up refused for safety, disk or sandbox says it could not be picked up and why', () => {
+  expect(resumeStatusText({ state: 'acknowledged', result: 'resource-safety-unavailable' }))
+    .toBe('Couldn’t pick it up. Safety limits could not be set up.');
+  expect(resumeStatusText({ state: 'acknowledged', result: 'disk-emergency' }))
+    .toBe('Couldn’t pick it up. The disk is almost full. Free space, then try again.');
+  expect(resumeStatusText({ state: 'acknowledged', result: 'disk-safety-unavailable' }))
+    .toBe('Couldn’t pick it up. The disk could not be checked. Try again.');
+  expect(resumeStatusText({ state: 'acknowledged', result: 'sandbox-unavailable' }))
+    .toBe('Couldn’t pick it up. The sandbox is missing or out of date. Run the installer again on the computer.');
+});
+
 // The `handing-off`, `in-use` and `unreachable` outcomes refuse the request.
 // Their tone must not imply it is still pending.
 test('handing-off, in-use and unreachable read as a halt, not a wait', () => {
@@ -53,9 +63,9 @@ test('every stop outcome has its own exact sentence', () => {
   expect(stopStatusText({ state: 'pending', mode: 'interrupt' }))
     .toBe('Interrupting…');
   expect(stopStatusText({ state: 'unacknowledged', mode: 'stop' }))
-    .toBe('No answer — it may still be running. Try again.');
+    .toBe('No answer. It may still be running. Try again.');
   expect(stopStatusText({ state: 'unacknowledged', mode: 'interrupt' }))
-    .toBe('No answer — it may still be running. Try again.');
+    .toBe('No answer. It may still be running. Try again.');
   expect(stopStatusText({ state: 'acknowledged', mode: 'stop', result: 'stopped' }))
     .toBe('Stopped.');
   expect(stopStatusText({ state: 'acknowledged', mode: 'stop', result: 'interrupted' }))
@@ -82,12 +92,12 @@ test('stopBannerClass reads pending, halt and ok exactly where each outcome mean
 });
 
 // Check icons within and across branches: confirmed stops use a check,
-// failures a warning, unacknowledged requests a cross, and pending
-// or not-found requests a clock.
+// a warning for failures and for requests nobody answered, and a clock for
+// pending or not-found requests.
 test('stopBannerIcon matches its branch and only its branch', () => {
   const unacked: StopStatus = { state: 'unacknowledged', mode: 'stop' };
-  const cross = stopBannerIcon(unacked);
-  expect(stopBannerIcon({ state: 'unacknowledged', mode: 'interrupt' }).innerHTML).toBe(cross.innerHTML);
+  const noAnswer = stopBannerIcon(unacked);
+  expect(stopBannerIcon({ state: 'unacknowledged', mode: 'interrupt' }).innerHTML).toBe(noAnswer.innerHTML);
 
   const stoppedOk = stopBannerIcon({ state: 'acknowledged', mode: 'stop', result: 'stopped' });
   const interruptedOk = stopBannerIcon({ state: 'acknowledged', mode: 'stop', result: 'interrupted' });
@@ -98,7 +108,9 @@ test('stopBannerIcon matches its branch and only its branch', () => {
   const notFound = stopBannerIcon({ state: 'acknowledged', mode: 'stop', result: 'not-found' });
   expect(pending.innerHTML).toBe(notFound.innerHTML);
 
-  const distinct = [cross.innerHTML, stoppedOk.innerHTML, failed.innerHTML, pending.innerHTML];
+  // One warning icon for a refusal and for no answer: the message has one icon.
+  expect(noAnswer.innerHTML).toBe(failed.innerHTML);
+  const distinct = [noAnswer.innerHTML, stoppedOk.innerHTML, pending.innerHTML];
   expect(new Set(distinct).size).toBe(distinct.length);
 });
 
@@ -111,24 +123,3 @@ test('isDefiniteResumeRefusal is true for exactly the four definite refusals', (
   }
 });
 
-const stoppedState = (over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'stopped', stateWord: 'stopped', frames: [], gap: null, stop: null, resume: null, chat: null, ...over,
-});
-
-test('stoppedDivider is null outside stopped mode, and null with nothing to time it by', () => {
-  const running: SessionState = { ...stoppedState(), mode: 'running', stateWord: 'running', stoppedAt: 1_000 };
-  expect(stoppedDivider(running, 2_000)).toBeNull();
-  expect(stoppedDivider(stoppedState(), 2_000)).toBeNull();
-});
-
-test('stoppedDivider prefers the last frame\'s own ts over the row\'s stoppedAt', () => {
-  const now = 1_000_000;
-  const fromRow = stoppedState({ stoppedAt: now });
-  expect(stoppedDivider(fromRow, now)).toBe('stopped here · just now');
-
-  const fromFrame = stoppedState({
-    stoppedAt: now - 10 * 60 * 1000, // Ignore the older row timestamp when a frame timestamp exists.
-    frames: [{ v: 1, channel: 'trace/m1', seq: 1, ts: now, type: 'trace', content_type: 'application/json', body: {} }],
-  });
-  expect(stoppedDivider(fromFrame, now)).toBe('stopped here · just now');
-});

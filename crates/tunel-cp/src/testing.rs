@@ -19,7 +19,7 @@ use crate::adapter::CpToShim;
 use crate::approval::{ApprovalRequest, Decision};
 use crate::daemon::disk_guard::{DiskInputs, FsProbe, FsStats, ProcMounts, SystemProbe};
 use crate::daemon::{Answered, Cp, CpConfig, Listing, Resolution};
-use crate::exchange::{CoordinatorPrincipal, ReplyPrincipal, VerifiedToolOrigin};
+use crate::exchange::{CoordinatorPrincipal, ReplyPrincipal};
 use crate::launcher::{ChildLauncher, ResidentLauncher};
 
 /// Deterministic failures at the native cancellation durability/write
@@ -44,6 +44,19 @@ pub fn cancel_native_with_fault(
     cp.cancel_native_with_fault_for_test(model_id, generation, nonce, fault)
 }
 
+/// Runs native cancellation with `during_write` called inside its socket
+/// write, so a test can hold one owner's write open while another owner's
+/// native events are handled.
+pub fn cancel_native_with_write_held(
+    cp: &Cp,
+    model_id: &str,
+    generation: u64,
+    nonce: &str,
+    during_write: impl FnOnce(),
+) -> anyhow::Result<&'static str> {
+    cp.cancel_native_with_write_held_for_test(model_id, generation, nonce, during_write)
+}
+
 /// Constructs a coordinator principal only for tests that need to exercise the
 /// exchange registry's authenticated-registry boundary.
 pub fn coordinator_principal_for_test(
@@ -53,31 +66,9 @@ pub fn coordinator_principal_for_test(
     CoordinatorPrincipal::for_test(model_id, coordinator_capability)
 }
 
-/// Constructs an independent recipient principal only for tests. Production
-/// code obtains this identity from its registered authenticated shim.
+/// Production code obtains this identity from its registered authenticated shim.
 pub fn independent_reply_principal_for_test(model_id: &str) -> anyhow::Result<ReplyPrincipal> {
     ReplyPrincipal::from_authenticated_independent_shim(model_id)
-}
-
-/// Constructs a native reply principal with a test-only verified tool origin.
-#[allow(clippy::too_many_arguments)]
-pub fn native_reply_principal_for_test(
-    model_id: &str,
-    owner_id: &str,
-    owner_epoch: &str,
-    native_agent_id: &str,
-    run_generation: &str,
-    origin_version: u16,
-) -> anyhow::Result<ReplyPrincipal> {
-    let origin = VerifiedToolOrigin::for_test(
-        origin_version,
-        model_id,
-        owner_id,
-        owner_epoch,
-        native_agent_id,
-        run_generation,
-    );
-    ReplyPrincipal::from_verified_native_origin(origin)
 }
 
 /// The imported vocabulary's own types, reachable from an integration test.
@@ -95,7 +86,8 @@ pub fn native_reply_principal_for_test(
 /// word, is a different type declaring a different word, and a generator that
 /// covers both would otherwise import two types with the same name.
 pub use crate::daemon::transcript::{
-    Boundary, ImportedBoundary, ImportedRecord, Origin, RecordKind as ImportedKind, Role, Source,
+    Boundary, ImportedBoundary, ImportedItem, ImportedRecord, Origin, RecordKind as ImportedKind,
+    Role, Source, UnreadableCause,
 };
 
 /// A control plane and the temporary directory its state lives in, kept
@@ -106,7 +98,7 @@ pub struct TestCp {
     /// The config this was built from. Paths are test *inputs*, so a test
     /// reads them here rather than asking `Cp` to expose its own layout.
     pub cfg: CpConfig,
-    /// Installed by `collect_link`. `None` until then.
+    /// Installed by `collect_link`.
     link: Mutex<Option<CollectedLink>>,
 }
 
@@ -123,7 +115,7 @@ impl TestCp {
 ///
 /// A free function taking the registry path, not a `TestCp` method: the mirror
 /// is written only by a control plane that holds the singleton
-/// (`Approvals::new(&cfg, singleton.is_some())` in `daemon/mod.rs`), and `TestCp` is
+/// (`save_pending_checked` refuses without `Cp::daemon`), and `TestCp` is
 /// built through `Cp::open`, which claims it for none of its callers. A caller
 /// that wants this needs a `Cp::new`-backed control plane instead — see
 /// `tests/approval.rs`'s `daemon_cp` — and can still reach the same file this
@@ -168,7 +160,6 @@ pub fn deliver_and_settle(cp: &Arc<Cp>, device_id: &str, frame: proto::frame::Fr
     );
 }
 
-/// Reads and decodes one line the daemon wrote to the shim end of `stream`.
 pub fn next_to_shim(stream: &UnixStream) -> CpToShim {
     let mut reader = BufReader::new(stream.try_clone().expect("clone the shim stream"));
     let mut line = String::new();
@@ -176,7 +167,6 @@ pub fn next_to_shim(stream: &UnixStream) -> CpToShim {
     serde_json::from_str(&line).unwrap_or_else(|e| panic!("not a CpToShim: {line:?} ({e})"))
 }
 
-/// A named test workspace under the repository scratch root.
 pub fn scratch_dir(prefix: &str) -> tempfile::TempDir {
     let root = Path::new("../../tmp/multi-resident-workspaces");
     std::fs::create_dir_all(root).unwrap();
@@ -385,6 +375,13 @@ pub fn after_lost_resident_complete(cp: &Cp, hook: Arc<dyn Fn(&str) + Send + Syn
     cp.test_hooks.set_lost_resident_complete(hook);
 }
 
+/// Runs `hook` once, on the reconciliation thread, right after a pass's final
+/// drain of owed marks and before the pass ends, so a test can write the
+/// registry from another process at that point.
+pub fn after_reconcile_final_drain(cp: &Cp, hook: Arc<dyn Fn() + Send + Sync>) {
+    cp.test_hooks.set_reconcile_after_final_drain(hook);
+}
+
 pub fn after_finished_children_snapshot(cp: &Cp, hook: Arc<dyn Fn() + Send + Sync>) {
     cp.test_hooks.set_finished_children_after_snapshot(hook);
 }
@@ -462,6 +459,23 @@ pub fn run_link(cp: &Arc<Cp>) {
 
 pub use crate::daemon::dictation::Vocabulary;
 
+pub use crate::daemon::diagnostics::{Admission as DiagnosticsAdmission, Held};
+
+/// Parks the diagnostics writer until the returned guard is dropped.
+pub fn hold_diagnostics_writer(cp: &Cp) -> Held {
+    cp.diagnostics_for_test().hold()
+}
+
+/// Pieces admitted and not yet taken by the writer.
+pub fn diagnostics_pending(cp: &Cp) -> usize {
+    cp.diagnostics_for_test().pending()
+}
+
+/// Returns once the writer has stored everything admitted before the call.
+pub fn flush_diagnostics(cp: &Cp) {
+    cp.diagnostics_for_test().flush()
+}
+
 pub fn run_dictation(cp: &Arc<Cp>) {
     crate::daemon::dictation::dial_loop(cp);
 }
@@ -519,7 +533,6 @@ pub fn pause_spawn_workers(cp: &Arc<Cp>) {
     cp.set_spawn_workers_paused(true);
 }
 
-/// Resumes spawn scheduling and starts workers for all queued durable records.
 pub fn resume_spawn_workers(cp: &Arc<Cp>) {
     cp.set_spawn_workers_paused(false);
     cp.recover_spawn_operations();
@@ -791,8 +804,9 @@ pub fn record_marker(cp: &Cp, model_id: &str, record: serde_json::Value) -> anyh
     cp.record_marker(model_id, record)
 }
 
-/// How many whole-channel trace reads this control plane's store has served,
-/// for a test asserting that a lifecycle path performed none. See
+/// How many trace reads this control plane's store has served, any of which
+/// may parse a whole channel, for a test asserting that a lifecycle path
+/// performed none. See
 /// `TraceStore::range_reads` for why the count exists and what a caller does
 /// with it: the number on its own means nothing, and the assertion is always
 /// that it did not move across a span of work.
@@ -1055,7 +1069,7 @@ pub fn reconcile_native_owner_effects(cp: &Cp) -> anyhow::Result<()> {
 /// Lists a device-supplied directory the way a `browse` frame does. See
 /// [`TestCp::list_dir`].
 pub fn list_dir(cp: &Cp, requested: &str) -> anyhow::Result<Listing> {
-    cp.list_dir(requested)
+    cp.list_dir(requested).map_err(|(_, error)| error)
 }
 
 /// Starts a resident without a prompt, recording the conventional mandate
@@ -1111,10 +1125,7 @@ pub struct CpBuilder {
     /// The `tunel-sandbox` residents are started through; the production
     /// path unless a test names its own.
     sandbox_bin: Option<PathBuf>,
-    coordinator_limits: Option<(
-        crate::message_journal::MessageJournalLimits,
-        crate::exchange::ExchangeRegistryLimits,
-    )>,
+    tuning: crate::daemon::daemon_parts::DaemonTuning,
     /// How apps run, their ports and the supervisor's clock. By default apps
     /// run as children recorded under the test's own directory, on the
     /// compiled port range. A test that keeps this default opens no app.
@@ -1269,7 +1280,7 @@ impl CpBuilder {
             },
             launcher: Arc::new(ChildLauncher::default()),
             sandbox_bin: None,
-            coordinator_limits: None,
+            tuning: Default::default(),
             apps: crate::daemon::AppConfig::new(
                 Arc::new(crate::app::launch::ChildAppLauncher::new(
                     dir.join("app-children.json"),
@@ -1354,7 +1365,14 @@ impl CpBuilder {
         message_limits: crate::message_journal::MessageJournalLimits,
         exchange_limits: crate::exchange::ExchangeRegistryLimits,
     ) -> Self {
-        self.coordinator_limits = Some((message_limits, exchange_limits));
+        self.tuning.coordinator_limits = Some((message_limits, exchange_limits));
+        self
+    }
+
+    /// Shrinks the diagnostics writer's queue so a test can fill it with a
+    /// few pieces.
+    pub fn diagnostics_queue(mut self, pieces: usize) -> Self {
+        self.tuning.diagnostics_queue = pieces;
         self
     }
 
@@ -1423,17 +1441,12 @@ impl CpBuilder {
     /// Fallible counterpart to [`CpBuilder::bind`] for tests that must assert
     /// startup refusal, including the production adapter singleton fence.
     pub fn try_bind(&self) -> anyhow::Result<Arc<Cp>> {
-        let cp = if let Some((message, exchange)) = self.coordinator_limits {
-            Cp::new_with_coordinator_limits_for_test(
-                self.cfg.clone(),
-                self.launcher.clone(),
-                self.apps.clone(),
-                message,
-                exchange,
-            )
-        } else {
-            Cp::new_with_apps(self.cfg.clone(), self.launcher.clone(), self.apps.clone())
-        };
+        let cp = Cp::new_with_tuning_for_test(
+            self.cfg.clone(),
+            self.launcher.clone(),
+            self.apps.clone(),
+            self.tuning,
+        );
         let cp = self.with_found_scan(cp?);
         // Start admitted, and keep unrelated tests healthy if they run loops.
         // Dedicated disk-policy tests replace these inputs explicitly.
@@ -1447,7 +1460,6 @@ impl CpBuilder {
         Self::new_temp_with(|b| b)
     }
 
-    /// A fresh temporary control plane with a collecting link already attached.
     pub fn new_temp_collecting() -> TestCp {
         let cp = Self::new_temp();
         cp.collect_link();
@@ -1475,10 +1487,7 @@ fn init_test_logging() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let default = "warn,tunel_cp=debug,tunneld=debug,proto=debug";
-    let targets: tracing_subscriber::filter::Targets = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|directives| directives.parse().ok())
-        .unwrap_or_else(|| default.parse().expect("default log filter"));
+    let targets = crate::logging::log_targets(std::env::var("RUST_LOG").ok().as_deref(), default);
     // `fmt()` alone stops at INFO before `targets` is asked, so the default
     // of `debug` would never take effect without opening the ceiling here.
     let _ = tracing_subscriber::fmt()
@@ -1672,8 +1681,6 @@ pub fn collect(cp: Arc<Cp>, listener: UnixListener) -> CollectedLink {
 }
 
 impl TestCp {
-    /// Registers a resident in the `Running` state and returns its id.
-    ///
     /// Three test files define their own `register_running` free functions
     /// with other signatures. Use this method in new tests.
     pub fn register_running(&self, model_id: &str) -> String {
@@ -1817,7 +1824,6 @@ impl TestCp {
         DaemonState::of(&self.cp, collected)
     }
 
-    /// `proto::testing::wait`, with the daemon's state appended on failure.
     #[track_caller]
     pub fn wait<T>(&self, what: &str, probe: impl FnMut() -> Result<Option<T>, String>) -> T {
         match proto::testing::try_wait(what, probe) {
@@ -1917,7 +1923,6 @@ impl TestCp {
         self.cp.drop_pending_approvals(model_id);
     }
 
-    /// Counts the pending requests of each resident.
     pub fn pending_approval_counts(&self) -> HashMap<String, usize> {
         self.cp.pending_approval_counts()
     }
@@ -1944,7 +1949,7 @@ impl TestCp {
 
     /// Lists a device-supplied directory the way a `browse` frame does.
     pub fn list_dir(&self, requested: &str) -> anyhow::Result<Listing> {
-        self.cp.list_dir(requested)
+        self.cp.list_dir(requested).map_err(|(_, error)| error)
     }
 
     /// Starts a resident without a prompt, recording the conventional mandate
@@ -1978,7 +1983,6 @@ impl TestCp {
         self.cp.sweep_expired_compacts();
     }
 
-    /// The newest `compact_ack` published, if any.
     pub fn last_compact_ack(&self) -> Option<proto::payload::CompactAck> {
         let bodies = self.link().bodies(proto::payload::COMPACT_ACK);
         bodies
@@ -1994,7 +1998,6 @@ impl TestCp {
         self.cp.sweep_expired_harness_models();
     }
 
-    /// The newest `harness_model_ack` published, if any.
     pub fn last_harness_model_ack(&self) -> Option<proto::payload::HarnessModelAck> {
         let bodies = self.link().bodies(proto::payload::HARNESS_MODEL_ACK);
         bodies
@@ -2007,8 +2010,6 @@ impl TestCp {
     }
 }
 
-/// Inserts an already-running resident row at an explicit registry path.
-///
 /// The row bypasses admission, so a test can build a registry larger than the
 /// admission ceiling. Production reservations still pass the quota checks.
 pub fn register_resident_at(
@@ -2033,8 +2034,6 @@ pub fn register_resident_in(
     });
 }
 
-/// Inserts a resident row after applying the fixture-specific field changes.
-///
 /// This is the one integration-test field list. Tests whose records differ in
 /// one named way edit that field rather than carrying another complete record
 /// literal that can silently drift from the others.
@@ -2128,6 +2127,52 @@ pub fn panic_next_usage_check(cp: &Cp) {
 /// check rather than starting another. Also `true` while a panic is pending.
 pub fn usage_check_pending(cp: &Cp) -> bool {
     cp.test_hooks.usage_panic_pending() || cp.usage.usage_waiters().running
+}
+
+/// The fixed sentences the control plane sends that the app maps to its own
+/// words, grouped by where the app shows them. `tests/phone_sentences.rs`
+/// writes them to a file the app's tests compare their tables against, so a
+/// sentence changed or added here fails there instead of reaching a device
+/// as raw prose.
+pub fn phone_sentences() -> serde_json::Value {
+    use crate::daemon::launch_refusal as l;
+    use crate::resident_slice as slice;
+    serde_json::json!({
+        "compact_delivery_failure": crate::daemon::COMPACT_DELIVERY_FAILED,
+        "launch_refusals": [
+            l::NO_FOLDER,
+            l::NOT_A_COORDINATOR,
+            l::NOT_SET_UP,
+            l::OUTSIDE,
+            l::UNUSABLE,
+            l::MISSING,
+            l::NOT_CREATED,
+            l::NOT_A_FOLDER,
+            l::NAME_TAKEN,
+            l::NAME_TOO_LONG,
+            l::FAILED,
+            l::BUSY,
+            l::BAD_PROVIDER,
+            l::SANDBOX,
+            l::NO_MODEL,
+            slice::UNAVAILABLE_REASON,
+            slice::DISK_EMERGENCY_REASON,
+            slice::DISK_UNAVAILABLE_REASON,
+        ],
+        "row_reasons": crate::lifecycle::ROW_REASONS,
+        "chat_undelivered": [
+            crate::daemon::CHAT_NOT_CONNECTED,
+            crate::daemon::CHAT_BUSY,
+            crate::daemon::native_ops::NATIVE_INPUT_STALE,
+        ],
+        "listing_errors": [
+            crate::read::OUTSIDE_SESSION,
+            crate::read::NOTHING_THERE,
+            crate::read::DIRECTORY_UNREADABLE,
+            crate::daemon::SESSION_DIRECTORY_UNREADABLE,
+        ],
+        "sandbox": l::SANDBOX,
+    })
 }
 
 #[cfg(test)]

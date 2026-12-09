@@ -31,7 +31,7 @@ vi.mock('../src/conn.js', () => ({
     subscribe(): void {}
     setPushSubscription(): void {}
     sendNotify(): void {}
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     hasPendingForget(): boolean { return false; }
     dispose(): void {}
   },

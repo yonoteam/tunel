@@ -190,7 +190,6 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// Only completed setup or an explicit key-setup decline exits successfully.
     pub fn success(self) -> bool {
         matches!(
             self,
@@ -309,8 +308,6 @@ fn enter(io: &mut dyn Prompt) -> bool {
     matches!(io.ask(), Input::Line(_))
 }
 
-/// Return `true` after a handshake and `false` on stop. After each bounded
-/// wait, ask whether the operator wants to continue.
 fn wait_for_handshake(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer) -> bool {
     let polls = (HANDSHAKE_WAIT.as_millis() / HANDSHAKE_POLL.as_millis()).max(1);
     loop {
@@ -332,7 +329,7 @@ fn wait_for_handshake(io: &mut dyn Prompt, env: &dyn Host, peer: &NewPeer) -> bo
     }
 }
 
-/// The function treats a failed `wg show` poll as no handshake yet. The bounded
+/// The bounded
 /// wait allows a transient query failure while the device brings up its tunnel.
 fn shook_hands(env: &dyn Host, peer: &NewPeer) -> bool {
     match env.latest_handshake(&peer.public_key) {
@@ -574,7 +571,6 @@ pub fn listed_candidates(list: &str) -> Vec<String> {
     out
 }
 
-/// Trust only the candidate matching the fingerprint typed by the operator.
 fn deploy_key(io: &mut dyn Prompt, env: &dyn Host) -> Key {
     if let Err(words) = env.updater_list() {
         io.say(&words);
@@ -892,7 +888,6 @@ impl TerminalPrompt {
     }
 
     /// Return `(stopped, stdin_readable)`. A timeout of `-1` waits indefinitely.
-    /// Include standard input only when `with_stdin` is true.
     fn poll(&self, with_stdin: bool, timeout_ms: libc::c_int) -> (bool, bool) {
         let mut fds = [
             libc::pollfd {

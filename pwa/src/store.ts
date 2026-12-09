@@ -1,3 +1,4 @@
+import type { StoredDiagnostics } from './diagnostics/recorder.js';
 import type { PairingBundle } from './wire.js';
 import type { WrappedKey } from './deploy-identity.js';
 import type { ArgonOpts } from '@vendor/@noble/hashes/argon2.js';
@@ -88,7 +89,7 @@ function readLocations(raw: unknown): ExplorerLocations {
   return out;
 }
 
-/** The function keeps read-modify-write in one transaction. Separate read and write
+/** Separate read and write
  * transactions allow concurrent edits to overwrite each other's locations.
  * Returning `null` from `edit` skips an unchanged write. */
 function editLocations(edit: (m: ExplorerLocations) => ExplorerLocations | null): Promise<void> {
@@ -190,7 +191,7 @@ export async function saveDeployKey(wrapped: WrappedKey): Promise<void> {
 
 /** The function marks the stored key as echoed by the server (`sent`) or confirmed at the
  * desk (`done`). Match `publicHex` and write within one transaction so a late
- * update cannot mark a replacement key. Return whether the update was written. */
+ * update cannot mark a replacement key. */
 export async function markDeployKey(
   publicHex: string, marks: { sent?: boolean; done?: boolean },
 ): Promise<boolean> {
@@ -213,7 +214,7 @@ export async function markDeployKey(
 }
 
 /** The function matches and deletes within one transaction so a concurrent key replacement
- * cannot be removed. Return whether the matching key was removed. */
+ * cannot be removed. */
 export async function forgetDeployKey(publicHex: string): Promise<boolean> {
   const db = await openDb();
   return new Promise<boolean>((resolve, reject) => {
@@ -245,6 +246,7 @@ export async function loadDeployKey(): Promise<WrappedKey | null> {
 // Display preferences belong to this device, not the server. Add a key in
 // the existing store without a schema bump, as for `DEPLOY_KEY`.
 const DISPLAY_KEY = 'display-prefs';
+const DIAGNOSTICS_KEY = 'diagnostics';
 
 export interface DisplayPrefs {
   readonly formatMessages: boolean;
@@ -274,4 +276,27 @@ export async function loadDisplayPrefs(): Promise<DisplayPrefs> {
 
 export async function saveDisplayPrefs(p: DisplayPrefs): Promise<void> {
   await putDurably(readDisplayPrefs(p), DISPLAY_KEY);
+}
+
+export async function loadDiagnostics(): Promise<StoredDiagnostics | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(DIAGNOSTICS_KEY);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const state = request.result as Partial<StoredDiagnostics> | null | undefined;
+      if (!state || typeof state.recording !== 'string' || !/^[0-9a-f]{32}$/.test(state.recording)
+        || typeof state.until !== 'number' || !Number.isSafeInteger(state.until)
+        || typeof state.nextSegment !== 'number' || !Number.isInteger(state.nextSegment)
+        || state.nextSegment < 0 || state.nextSegment >= 0xffff_ffff) {
+        resolve(null);
+        return;
+      }
+      resolve({ recording: state.recording, until: state.until, nextSegment: state.nextSegment });
+    };
+  });
+}
+
+export async function saveDiagnostics(state: StoredDiagnostics | null): Promise<void> {
+  await putDurably(state, DIAGNOSTICS_KEY);
 }

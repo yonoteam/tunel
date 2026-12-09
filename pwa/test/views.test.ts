@@ -1,31 +1,39 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { test, expect, vi } from 'vitest';
-import { renderModelList } from '../src/views/list.js';
+import { renderLanding } from './helpers/landing.js';
 import { renderBrowser } from '../src/views/browse.js';
-import { renderSession, type SessionState } from '../src/views/session.js';
+import { type SessionState } from '../src/views/session.js';
+import { renderSessionFixture as renderSession } from './helpers/session-fixture.js';
 import { renderWorkspaces } from '../src/views/workspaces.js';
 import { harnessBadgeText } from '../src/views/list.js';
 import { groupWorkspaces } from '../src/model/workspaces.js';
 
 const noop = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(),
+  onSetNotify: vi.fn(),
   onOpenBrowser: vi.fn(), onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(),
 };
 
-test('one persistent disk warning names the path, free GiB and percent while cleanup remains available', () => {
+test('the low-disk warning reads Low disk space. Avoid large writes., with a ▸ and a ×, and no inline style', () => {
   const root = document.createElement('div');
   const warnings = [{ kind: 'disk' as const, path: '/work', available_bytes: 15 * 1024 ** 3, total_bytes: 100 * 1024 ** 3, level: 'warning' as const }];
   renderWorkspaces(root, [], noop, { warnings });
   renderWorkspaces(root, [], noop, { warnings });
   expect(root.querySelectorAll('[data-disk-warning]')).toHaveLength(1);
-  expect(root.textContent).toContain('/work');
-  expect(root.textContent).toContain('15.0 GiB');
-  expect(root.textContent).toContain('15.0%');
-  expect(root.querySelector('[data-disk-warning] button')).toBeNull();
+  const banner = root.querySelector('[data-disk-warning]') as HTMLElement;
+  expect(banner.className).toBe('statusbanner is-pending');
+  expect(banner.getAttribute('style')).toBeNull();
+  const disclosure = banner.querySelector('.s-main details.unfold') as HTMLDetailsElement;
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.querySelector('summary')?.textContent).toBe('Low disk space. Avoid large writes.');
+  expect(disclosure.querySelector('[data-unfold-text]')?.textContent).toBe(
+    'A filesystem the residents write to is low on space. Free space there before large writes.\n\n'
+    + 'path: /work\nfree: 15.0 GiB of 100.0 GiB (15.0%)\nlevel: warning');
+  expect(banner.lastElementChild?.hasAttribute('data-dismiss')).toBe(true);
+  expect(banner.querySelectorAll('button')).toHaveLength(1);
   expect((root.querySelector('[data-new-resident]') as HTMLButtonElement).disabled).toBe(false);
   renderWorkspaces(root, [], noop, { warnings: [] });
   expect(root.querySelector('[data-disk-warning]')).toBeNull();
@@ -40,7 +48,7 @@ test('one persistent disk warning names the path, free GiB and percent while cle
 const explorer = { ...noop, onOpenFiles: vi.fn() };
 
 const session = (over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null,
+  mode: 'running', stateWord: 'running', frames: [], stop: null,
   resume: null, chat: null, ...over,
 });
 
@@ -93,7 +101,7 @@ test('no folder button where there is nothing to open one with', () => {
 
 test('a launch notice on the model list is visible with a status role', () => {
   const root = document.createElement('div');
-  renderModelList(root, [], 'live', noop, 'm3 started');
+  renderLanding(root, [], 'live', noop, 'm3 started');
   const notice = root.querySelector('[data-launch-notice]') as HTMLElement;
   expect(notice).toBeTruthy();
   expect(notice.getAttribute('role')).toBe('status');
@@ -102,14 +110,14 @@ test('a launch notice on the model list is visible with a status role', () => {
 
 test('the model list renders no notice slot when there is nothing to say', () => {
   const root = document.createElement('div');
-  renderModelList(root, [], 'live', noop);
+  renderLanding(root, [], 'live', noop);
   expect(root.querySelector('[data-launch-notice]')).toBeNull();
 });
 
-test('the model list offers a new-session control', () => {
+test('the landing offers a new-resident control', () => {
   const root = document.createElement('div');
-  renderModelList(root, [], 'live', noop);
-  const btn = root.querySelector('[data-new-session]') as HTMLElement;
+  renderLanding(root, [], 'live', noop);
+  const btn = root.querySelector('[data-new-resident]') as HTMLElement;
   expect(btn).toBeTruthy();
   btn.click();
   expect(noop.onOpenBrowser).toHaveBeenCalled();
@@ -121,7 +129,7 @@ test('the browser lists directories and descends on a tap', () => {
     path: '/p', parent: null,
     entries: [{ name: 'alpha', sessions: 0, modified: 0 }, { name: 'beta', sessions: 1, modified: 0 }],
   }, noop);
-  expect((root.querySelector('[data-browse-path]') as HTMLElement).textContent).toContain('/p');
+  expect(root.querySelector('[data-crumb][aria-current="page"]')?.textContent).toBe('p');
   // Target the inner rowhit button: a data-dir row is a div so row actions
   // do not nest buttons.
   const alpha = root.querySelector('[data-dir="alpha"] .rowhit') as HTMLElement;
@@ -194,7 +202,7 @@ test('a refusal is shown verbatim and the browser stays where it was', () => {
   }, noop);
   expect((root.querySelector('[data-browse-notice]') as HTMLElement).textContent)
     .toContain('already running m3');
-  expect((root.querySelector('[data-browse-path]') as HTMLElement).textContent).toContain('/p');
+  expect(root.querySelector('[data-crumb][aria-current="page"]')?.textContent).toBe('p');
 });
 
 test('before the first listing arrives, the browser offers no launch control', () => {
@@ -254,7 +262,7 @@ test('the session list no longer carries the build id or the deploy key', () => 
   // Keep build and deploy-key controls in Settings so routine session-list
   // use does not require navigating past permanently visible setup details.
   const root = document.createElement('div');
-  renderModelList(root, [], 'live', noop, undefined, 'tunel-shell-d6edf88c7f04');
+  renderLanding(root, [], 'live', noop, undefined, 'tunel-shell-d6edf88c7f04');
   expect(root.querySelector('[data-build-id]')).toBeNull();
   expect(root.querySelector('[data-deploy-enroll]')).toBeNull();
   expect(root.querySelector('[data-masthead]')).toBeNull();
@@ -264,14 +272,14 @@ test('the gear is drawn even on an empty server, unlike Edit', () => {
   // Empty Edit has no actions, but Settings remains useful for checking
   // build identity when the list is unexpectedly empty.
   const root = document.createElement('div');
-  renderModelList(root, [], 'live', { ...noop, onOpenSettings: () => {} } as never);
+  renderLanding(root, [], 'live', { ...noop, onOpenSettings: () => {} } as never);
   expect(root.querySelector('[data-open-settings]')).toBeTruthy();
-  expect(root.querySelector('[data-edit]')).toBeNull();
+  expect(root.querySelector('[data-edit-residents]')).toBeNull();
 });
 
 test('the gear names itself for anyone listening rather than looking', () => {
   const root = document.createElement('div');
-  renderModelList(root, [], 'live', { ...noop, onOpenSettings: () => {} } as never);
+  renderLanding(root, [], 'live', { ...noop, onOpenSettings: () => {} } as never);
   const gear = root.querySelector('[data-open-settings]') as HTMLElement;
   expect(gear.tagName).toBe('BUTTON');
   expect(gear.getAttribute('aria-label')).toBe('Settings');
@@ -279,7 +287,7 @@ test('the gear names itself for anyone listening rather than looking', () => {
 
 test('a build with no settings handler draws no gear, rather than a dead one', () => {
   const root = document.createElement('div');
-  renderModelList(root, [], 'live', noop);
+  renderLanding(root, [], 'live', noop);
   expect(root.querySelector('[data-build-id]')).toBeNull();
 });
 
@@ -319,8 +327,8 @@ test('the root opts out of the engine enlarging text in landscape', () => {
 
 import { renderSettings, lastConnected, enrolledLine, renameProblem } from '../src/views/settings.js';
 import {
-  parseDeviceList, devicesListed, initialDevices, revokeAsked, revokeAcked, revokeUnanswered, revokeRefusalSentence,
-  renameAsked, renameRefused,
+  parseDeviceList, devicesListed, initialDevices, revokeAsked, revokeAcked, revokeUnanswered, revokeRefusal, revokeRefusalSentence,
+  renameAsked, renameRefused, RENAME_SENTENCE,
 } from '../src/model/devices.js';
 import { SLIDE_THRESHOLD } from '../src/views/slider.js';
 
@@ -371,10 +379,18 @@ test('Settings Back names the workspace landing destination', () => {
   expect(root.querySelector('[data-settings-back]')?.textContent).toBe('Workspaces');
 });
 
-test('the deploy key help says what it is for in plain words', () => {
+test('what the deploy key is for is behind the ? at the right of its heading', () => {
   const root = document.createElement('div');
   renderSettings(root, settingsView(), revoker);
-  expect(root.textContent).toContain('A deploy key approves Tunel updates from this device.');
+  const group = root.querySelector('[data-settings-group="deploy-key"]') as HTMLElement;
+  const q = group.querySelector('button[data-help="Deploy key"]') as HTMLButtonElement;
+  const text = group.querySelector('[data-help-text="Deploy key"]') as HTMLElement;
+  expect(q.parentElement!.querySelector('.eyebrow')).not.toBeNull();
+  expect(q.parentElement!.lastElementChild).toBe(q);
+  expect(group.querySelectorAll('[data-help]').length).toBe(1);
+  expect(text.hidden).toBe(true);
+  q.click();
+  expect(text.hidden).toBe(false);
   expect(root.textContent).not.toContain('lets this phone');
 });
 
@@ -386,11 +402,11 @@ test('the devices group lists every device and marks the one in your hand', () =
   expect(rows.map((r) => r.getAttribute('data-device'))).toEqual(['a', 'b', 'c']);
   expect(rows[0]!.querySelector('.name')?.textContent).toBe('iPhone');
   expect(rows[0]!.querySelector('[data-enrolled]')?.textContent).toBe('Enrolled 1 August 2026 · aaaabbbbccccdddd');
-  // Only this device offers Rename, using the landing Edit button style.
+  // Only this device offers Rename, using the landing Edit button's class.
   expect(rows[0]!.querySelector('[data-this-one]')?.textContent).toBe('This device');
   const rename = rows[0]!.querySelector('[data-rename]') as HTMLButtonElement;
   expect(rename.textContent).toBe('Rename');
-  expect(rename.className).toBe('home-edit-button');
+  expect(rename.className).toBe('btn--text');
   expect(root.querySelectorAll('[data-rename]').length).toBe(1);
   expect((rows[0]!.querySelector('[data-last-connected]') as HTMLElement).hidden).toBe(true);
   expect(rows[1]!.querySelector('[data-last-connected]')?.textContent).toBe('Last connected today');
@@ -492,19 +508,23 @@ test('a refused revoke is a sentence on the screen, not a silence', () => {
   const devices = revokeAcked(asked, { nonce: 'rv1', ok: false, reason: 'helper-unavailable' }).state;
   renderSettings(root, settingsView({ devices }), noop);
   const err = root.querySelector('[data-devices-error]') as HTMLElement;
-  expect(err.textContent).toBe('Revoking isn’t available here. Nothing was taken away.');
+  expect(err.textContent).toBe('Removing isn’t available here. Nothing changed.');
 });
 
-test('the settings screen says what the devices and the build are, in a line each', () => {
+// Mutation: put back a line under the Devices heading; the first child
+// after the heading is no longer the error slot.
+test('Devices and About draw no line that repeats their heading', () => {
   const root = document.createElement('div');
   renderSettings(root, settingsView(), noop);
-  expect(root.textContent).toContain('Devices paired with this server.');
-  expect(root.textContent).not.toContain('Phones paired');
-  expect(root.textContent).toContain('Version on this phone.');
+  const devices = root.querySelector('[data-settings-devices]') as HTMLElement;
+  expect(devices.children[1]!.hasAttribute('data-devices-error-slot')).toBe(true);
+  const app = root.querySelector('[data-settings-app]') as HTMLElement;
+  const info = app.querySelector('[data-settings-app-info]')!;
+  expect(Array.from(info.children).map((row) => row.querySelector('.kv-key')?.textContent)).toEqual(['Build', 'Server']);
+  expect(app.textContent?.match(/About/g)).toEqual(['About']);
   expect(root.textContent).not.toMatch(/tunnel peer|enrolled on this server|does not seem to have landed/);
 });
 
-// Use fixed phone-local clocks to check relative connection dates.
 test('the last connection is today, yesterday, a day and month, or unknown', () => {
   const now = new Date(2026, 10, 9, 0, 30).getTime();
   expect(lastConnected(new Date(2026, 10, 9, 0, 1).getTime(), now)).toBe('Last connected today');
@@ -525,12 +545,17 @@ test('the enrolment line is the UTC day, spelled out, and the fingerprint', () =
 });
 
 test('a name is refused blank or past 32 characters, counted by code point', () => {
-  expect(renameProblem('')).toBe('Enter a name.');
+  expect(renameProblem('')).toBe(RENAME_SENTENCE.blank);
   expect(renameProblem('x'.repeat(32))).toBeNull();
-  expect(renameProblem('x'.repeat(33))).toBe('Use at most 32 characters.');
+  expect(renameProblem('x'.repeat(33))).toBe(RENAME_SENTENCE.too_long);
   // Count Unicode code points like the server: 32 emoji occupy 64 UTF-16 units.
   expect(renameProblem('\u{1F600}'.repeat(32))).toBeNull();
 });
+
+/** A ring shown only sometimes is hidden by its slot, never by itself. */
+function shown(q: Element): boolean {
+  return q.closest('[hidden]') === null;
+}
 
 function openRename(root: HTMLElement): HTMLInputElement {
   (root.querySelector('[data-rename]') as HTMLButtonElement).click();
@@ -555,7 +580,6 @@ test('Rename opens the name field and Save sends the trimmed name', () => {
   expect(root.querySelector('[data-rename]')!.textContent).toBe('Rename');
 });
 
-// If the handler reports no connection, retain the typed name and editor.
 // Mutation: close the editor before
 // asking the handler, as it did; the editor reads hidden.
 test('a rename with no link to carry it keeps the field open with the typed name', () => {
@@ -573,7 +597,6 @@ test('a rename with no link to carry it keeps the field open with the typed name
   expect((root.querySelector('[data-rename-error]') as HTMLElement).hidden).toBe(true);
 });
 
-// Reject invalid names locally.
 // Mutation: drop the `why !== null`
 // return; the handler is called with a blank name.
 test('a blank or long name says D5 and sends nothing', () => {
@@ -585,14 +608,39 @@ test('a blank or long name says D5 and sends nothing', () => {
   input.value = '   ';
   (root.querySelector('[data-rename-save]') as HTMLButtonElement).click();
   expect(err.hidden).toBe(false);
-  expect(err.textContent).toBe('Enter a name.');
+  expect(err.textContent).toBe(RENAME_SENTENCE.blank);
   input.value = 'y'.repeat(33);
   (root.querySelector('[data-rename-save]') as HTMLButtonElement).click();
-  expect(err.textContent).toBe('Use at most 32 characters.');
+  expect(err.textContent).toBe(RENAME_SENTENCE.too_long);
   expect(onRenameDevice).not.toHaveBeenCalled();
 });
 
-// Apply each refusal once.
+// Mutation: never unhide the ring's slot in `showRenameProblem`; the too-long
+// name shows no ?.
+test('a too-long name puts a ? beside the field, and only then', () => {
+  const root = document.createElement('div');
+  renderSettings(root, settingsView(), { ...revoker, onRenameDevice: vi.fn() });
+  const input = openRename(root);
+  const q = root.querySelector('[data-rename-editor] button[data-help="Name"]') as HTMLButtonElement;
+  const limit = root.querySelector('[data-rename-editor] [data-help-text="Name"]') as HTMLElement;
+  const save = root.querySelector('[data-rename-save]') as HTMLButtonElement;
+  expect(q.closest('.help-row')!.contains(input)).toBe(true);
+  expect(shown(q)).toBe(false);
+  input.value = '   ';
+  save.click();
+  expect(shown(q)).toBe(false);
+  input.value = 'y'.repeat(33);
+  save.click();
+  expect(shown(q)).toBe(true);
+  expect(limit.hidden).toBe(true);
+  q.click();
+  expect(limit.hidden).toBe(false);
+  expect(limit.textContent).toContain('32');
+  input.dispatchEvent(new Event('input'));
+  expect(shown(q)).toBe(false);
+  expect(limit.hidden).toBe(true);
+});
+
 // Mutation: drop the `data-rename-refusals` count check; the field reopens
 // on the second redraw.
 test('a rename_refused opens the field again with its sentence, once', () => {
@@ -605,7 +653,8 @@ test('a rename_refused opens the field again with its sentence, once', () => {
   renderSettings(root, settingsView({ devices }), revoker);
   const editor = root.querySelector('[data-rename-editor]') as HTMLElement;
   expect(editor.hidden).toBe(false);
-  expect(root.querySelector('[data-rename-error]')!.textContent).toBe('Use at most 32 characters.');
+  expect(root.querySelector('[data-rename-error]')!.textContent).toBe(RENAME_SENTENCE.too_long);
+  expect(shown(root.querySelector('[data-rename-editor] button[data-help="Name"]')!)).toBe(true);
   (root.querySelector('[data-rename]') as HTMLButtonElement).click();
   expect(editor.hidden).toBe(true);
   renderSettings(root, settingsView({ devices }), revoker);
@@ -613,7 +662,7 @@ test('a rename_refused opens the field again with its sentence, once', () => {
   devices = renameRefused(devices, 'blank').state;
   renderSettings(root, settingsView({ devices }), revoker);
   expect(editor.hidden).toBe(false);
-  expect(root.querySelector('[data-rename-error]')!.textContent).toBe('Enter a name.');
+  expect(root.querySelector('[data-rename-error]')!.textContent).toBe(RENAME_SENTENCE.blank);
 });
 
 // Activity-map redraws must preserve the rename input and focus.
@@ -631,16 +680,44 @@ test('a redraw leaves a half-typed name and its focus alone', () => {
   root.remove();
 });
 
-// Every revoke refusal must omit server terminology and say when desk action is needed.
-test('a revoke refusal says what happened and what to do, without the server in it', () => {
-  for (const word of ['self', 'unknown-device', 'registry', 'peer-shared', 'helper-unavailable', 'identity-not-removed']) {
-    expect(revokeRefusalSentence(word)).not.toMatch(/server|enrolment|peer/i);
+test('every revoke refusal word reads as a device removal', () => {
+  const rows: Record<string, string> = {
+    self: 'A device cannot remove itself.',
+    'unknown-device': 'Device not found. It may already be gone.',
+    registry: 'Can’t remove this device from here. Do it on the computer.',
+    'peer-shared': 'This device shares an address with another. Remove it on the computer.',
+    'helper-unavailable': 'Removing isn’t available here. Nothing changed.',
+    'identity-not-removed': 'Removed from the network, but still paired. Finish on the computer.',
+    'bad-signature': 'Can’t remove this device from here. Do it on the computer.',
+    'not-this-device': 'Can’t remove this device from here. Do it on the computer.',
+    'unknown-address': 'Can’t remove this device from here. Do it on the computer.',
+    'server-address': 'Can’t remove this device from here. Do it on the computer.',
+    'peer-enrolled-after-record': 'Can’t remove this device from here. Do it on the computer.',
+    'wg-failed': 'Couldn’t remove this device. Nothing changed.',
+    'conf-failed': 'Couldn’t finish removing this device. Finish on the computer.',
+  };
+  for (const [word, sentence] of Object.entries(rows)) {
+    expect(revokeRefusal(word)).toEqual({ sentence });
+    expect(revokeRefusalSentence(word)).toBe(sentence);
   }
-  expect(revokeRefusalSentence(null)).toBe('Revoke refused.');
-  expect(revokeRefusalSentence('surprise')).toBe('Revoke refused (surprise).');
-  expect(revokeRefusalSentence('registry')).toMatch(/at the desk/);
+  expect(revokeRefusal(null)).toEqual({ sentence: 'Couldn’t remove this device.' });
+  expect(revokeRefusal('')).toEqual({ sentence: 'Couldn’t remove this device.' });
+});
+
+test('an unknown word keeps the generic sentence and carries the word for the ▸', () => {
+  expect(revokeRefusal('future-word')).toEqual({ sentence: 'Couldn’t remove this device.', word: 'future-word' });
+  const s = revokeAcked(devicesState({ pending: 'b', nonce: 'rv5' }), { nonce: 'rv5', ok: false, reason: 'future-word' }).state;
+  expect(s.lastError).toBe('Couldn’t remove this device.');
+  expect(s.lastErrorWord).toBe('future-word');
+  const known = revokeAcked(devicesState({ pending: 'b', nonce: 'rv6' }), { nonce: 'rv6', ok: false, reason: 'registry' }).state;
+  expect(known.lastErrorWord).toBeNull();
+  expect(revokeAsked(s, 'b', 'rv7').state.lastErrorWord).toBeNull();
+});
+
+test('an unanswered removal asks to check whether the device is gone', () => {
   const silent = revokeUnanswered(devicesState({ pending: 'b', nonce: 'rv2' }), 'rv2').state;
-  expect(silent.lastError).toBe('No answer. Open Settings again to see whether the phone is gone.');
+  expect(silent.lastError).toBe('No answer. Open Settings again to see whether the device is gone.');
+  expect(silent.lastErrorWord).toBeNull();
 });
 
 // Key dismissal by revoke request so it persists through redraws without
@@ -668,7 +745,7 @@ test('a revoke refusal can be put away, and the next one shows again', () => {
   renderSettings(root, settingsView({ devices: refuse('rv3') }), noop);
   expect(root.querySelector('[data-devices-error]')).toBeNull();
   renderSettings(root, settingsView({ devices: refuse('rv4') }), noop);
-  expect(root.querySelector('[data-devices-error]')?.textContent).toBe('Can’t revoke this phone from here. Do it at the desk.');
+  expect(root.querySelector('[data-devices-error]')?.textContent).toBe('Can’t remove this device from here. Do it on the computer.');
 });
 
 test('a build with no revoke handler draws no slider at all', () => {

@@ -32,10 +32,6 @@ const MAX_TRACKED: usize = 4096;
 pub(super) struct Children {
     /// Announced child threads, each mapped to the thread that spawned it.
     known: HashMap<String, String>,
-    /// Each announced child's task path (`/root/<name>`) mapped to its thread.
-    /// The path is the only name an inter-agent message gives its author and
-    /// recipient.
-    paths: HashMap<String, String>,
     cursor: u64,
 }
 
@@ -66,8 +62,6 @@ impl Children {
             // only that the child exists.
             _ => NativeState::Discovered,
         };
-        // A spawning thread that was never announced is not accepted as a
-        // parent.
         if thread != owner && !self.known.contains_key(thread) {
             return Vec::new();
         }
@@ -82,9 +76,6 @@ impl Children {
             return Vec::new();
         }
         let path = item["agentPath"].as_str();
-        if let Some(path) = path.filter(|_| self.paths.len() < MAX_TRACKED) {
-            self.paths.insert(path.to_owned(), child.to_owned());
-        }
         let label = path.and_then(task_label);
         vec![self.child(model_id, owner, child, &parent, (label, None), state)]
     }
@@ -95,8 +86,6 @@ impl Children {
         let mut pending: Vec<&Value> = threads.iter().collect();
         let mut out = Vec::new();
         // Emits parents before their children, whatever order the page used.
-        // Each pass adds the threads whose parent is known, and the loop stops
-        // when a pass adds none.
         loop {
             let before = pending.len();
             pending.retain(|thread| {
@@ -189,24 +178,6 @@ impl Children {
             }
             _ => None,
         }
-    }
-
-    /// Routes an inter-agent message on the owner's own thread to the child
-    /// at its other end, found by task path, or to the unidentified channel
-    /// when the path names no announced child. It never goes to the owner's
-    /// conversation, because the owner did not write it.
-    pub fn inter_agent(&mut self, model_id: &str, owner: &str, params: &Value) -> ShimToCp {
-        let item = &params["item"];
-        let path = match item["author"].as_str() {
-            Some("/root") => item["recipient"].as_str(),
-            author => author,
-        };
-        let agent = path
-            .and_then(|path| self.paths.get(path))
-            .cloned()
-            .unwrap_or_else(|| UNIDENTIFIED_AGENT.to_owned());
-        let record = serde_json::json!({ "method": "rawResponseItem/completed", "params": params });
-        self.envelope(model_id, owner, &agent, NativeEventKind::Record { record })
     }
 
     fn child(
@@ -307,7 +278,6 @@ fn child_record(method: &str, params: &Value) -> Option<Value> {
     }
 }
 
-/// The last component of an agent path, when it is a valid task label.
 fn task_label(path: &str) -> Option<String> {
     path.rsplit('/')
         .next()

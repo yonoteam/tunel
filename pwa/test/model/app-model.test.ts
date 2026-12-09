@@ -5,8 +5,7 @@ import { test, expect } from 'vitest';
 import { initialState, apply } from '../../src/model/app-model.js';
 import type { AppState } from '../../src/model/types.js';
 import { toggleEdit, confirm } from '../../src/model/removal.js';
-import { openBrowser, openFiles, openPreview } from '../../src/model/navigation.js';
-import { gapFor } from '../../src/model/trace.js';
+import { openBrowser, openFiles, openFile } from '../../src/model/navigation.js';
 import { launchRequested } from '../../src/model/lifecycle.js';
 import {
   enterBulkSelection, toggleBulkSelection, confirmBulkSelection, beginBulkRequest,
@@ -36,7 +35,7 @@ test('a lost heartbeat disarms the removal mode, not only a dropped status', () 
   expect(r.state.removal.confirming).toBeNull();
 });
 
-test('a launch that starts a resident navigates, clears the gap, and settles its nonce', () => {
+test('a launch that starts a resident navigates and settles its nonce', () => {
   let s = apply(initialState, { kind: 'status', state: 'live' }).state;
   s = { ...s, navigation: openBrowser(s.navigation).state };
   s = { ...s, lifecycle: launchRequested(s.lifecycle, 'n1', 'reporter') };
@@ -44,7 +43,6 @@ test('a launch that starts a resident navigates, clears the gap, and settles its
     result: 'started', modelId: 'm9' });
   expect(r.state.navigation.openModel).toBe('m9');
   expect(r.state.navigation.browsing).toBeNull();
-  expect(r.state.trace.gaps.size).toBe(0);
   expect(r.state.lifecycle.pendingLaunchNonce).toBeNull();
   expect(r.effects).toContainEqual({ kind: 'subscribe', channel: 'trace/m9', mode: 'from-zero' });
 });
@@ -63,15 +61,28 @@ test('a refused launch names the resident it was asked for, keyed by its nonce',
   s = apply(s, { kind: 'ui-launch', nonce: 'n1', name: 'reporter' }).state;
   const r = apply(s, { kind: 'launch', nonce: 'n1', state: 'acknowledged', result: 'refused',
     reason: 'folder missing' });
-  expect(r.state.activity.notice).toEqual({ text: 'reporter not started: folder missing', key: 'n1' });
-  expect(r.state.navigation.browsing?.notice).toBe('reporter not started: folder missing');
+  expect(r.state.activity.notice).toEqual({ text: 'reporter not started: folder missing.', key: 'n1' });
+  expect(r.state.navigation.browsing?.notice).toBe('reporter not started: folder missing.');
+  expect(r.state.navigation.browsing?.noticeTone, 'a refusal is the red message').toBe('refusal');
+  expect(r.state.navigation.browsing?.noticeDetail).toBeUndefined();
   expect(r.state.lifecycle.pendingLaunchName).toBeNull();
+});
+
+test('a refused launch\'s detail reaches the landing notice', () => {
+  const reason = 'reading /home/op/elsewhere: Permission denied';
+  let s = apply(initialState, { kind: 'status', state: 'live' }).state;
+  s = { ...s, navigation: openBrowser(s.navigation).state };
+  s = apply(s, { kind: 'ui-launch', nonce: 'n1', name: 'reporter' }).state;
+  const r = apply(s, { kind: 'launch', nonce: 'n1', state: 'acknowledged', result: 'refused', reason });
+  expect(r.state.activity.notice).toEqual({ text: 'reporter not started.', key: 'n1', detail: reason });
+  expect(r.state.navigation.browsing?.notice).toBe('reporter not started.');
+  expect(r.state.navigation.browsing?.noticeDetail).toBe(reason);
 });
 
 test('an unanswered launch is reported once its deadline passes, keyed by its nonce', () => {
   let s = apply(initialState, { kind: 'ui-launch', nonce: 'n2', name: 'reporter' }).state;
   s = apply(s, { kind: 'launch', nonce: 'n2', state: 'unacknowledged' }).state;
-  expect(s.activity.notice).toEqual({ text: 'No answer. Check the list before retrying.', key: 'n2' });
+  expect(s.activity.notice).toEqual({ text: 'No answer. Check the list.', key: 'n2' });
 });
 
 test('a new launch retires the last attempt\'s line on the list and over the browser', () => {
@@ -83,17 +94,16 @@ test('a new launch retires the last attempt\'s line on the list and over the bro
   expect(s.activity.notice).toBeDefined();
   const r = apply(s, { kind: 'ui-launch', nonce: 'n2', name: 'reporter 2' });
   expect(r.state.activity.notice).toBeUndefined();
-  expect(r.state.navigation.browsing?.notice).toBe('starting…');
+  expect(r.state.navigation.browsing?.notice).toBe('Starting reporter 2…');
+  expect(r.state.navigation.browsing?.noticeTone, 'progress is neutral').toBe('progress');
+  expect(r.state.navigation.browsing?.noticeDetail).toBeUndefined();
   expect(r.state.lifecycle.pendingLaunchName).toBe('reporter 2');
 });
 
-test('leaving a session clears the gap that belonged to its trace, not only the open model', () => {
+test('Back from a session clears the open model', () => {
   let s = apply(initialState, { kind: 'ui-open-session', modelId: 'm1' }).state;
-  s = apply(s, { kind: 'gap', channel: 'trace/m1', from: 1, to: 9, count: 8 }).state;
   const r = apply(s, { kind: 'ui-back' });
   expect(r.state.navigation.openModel).toBeNull();
-  // A stale marker would offer history loading for the wrong trace.
-  expect(r.state.trace.gaps.size).toBe(0);
 });
 
 test('a valid snapshot retires a removal outcome whose row is gone', () => {
@@ -464,10 +474,6 @@ test('a row whose only descendants are counted can open its Spawned pane', () =>
   expect(opened.state.navigation.conversationPane).toBe('spawned');
 });
 
-// A conversation showed only recent messages, with neither Load 100 more nor Show N earlier.
-// Preserve the parent's history-loading control across navigation to Spawned.
-// Losing the parent's gap during navigation hides its history-loading button
-// and leaves only recent messages accessible.
 function spawnedPair(): AppState {
   const owner = {
     id: 'p', name: 'Coordinator', state: 'running', last_activity: 1, harness: 'claude-code',
@@ -481,60 +487,33 @@ function spawnedPair(): AppState {
   const child = { ...owner, id: 'c', name: 'Review', parent_id: 'p', origin: 'tunel-spawned' };
   let state: AppState = { ...initialState, activity: { models: [owner, child] as never } };
   state = apply(state, { kind: 'ui-open-session', modelId: 'p' }).state;
-  state = apply(state, { kind: 'gap', channel: 'trace/p', from: 1, to: 400, count: 400 }).state;
   return state;
 }
-const PARENT_GAP = { channel: 'trace/p', from: 1, to: 400, count: 400 };
 
-test('a gap survives Conversation → Spawned → Conversation by the tab', () => {
+test('the tab returns to Conversation from Spawned', () => {
   let s = spawnedPair();
   s = apply(s, { kind: 'ui-open-spawned-pane', ownerId: 'p' } as never).state;
   expect(s.navigation.conversationPane).toBe('spawned');
   s = apply(s, { kind: 'ui-show-conversation-pane', ownerId: 'p' } as never).state;
   expect(s.navigation.conversationPane).toBe('conversation');
-  expect(gapFor(s.trace, 'trace/p')).toEqual(PARENT_GAP);
 });
 
-test('a gap survives Conversation → Spawned → Conversation by Back', () => {
+test('Back returns to Conversation from Spawned', () => {
   let s = spawnedPair();
   s = apply(s, { kind: 'ui-open-spawned-pane', ownerId: 'p' } as never).state;
   s = apply(s, { kind: 'ui-back' }).state;
   expect(s.navigation).toMatchObject({ openModel: 'p', conversationPane: 'conversation' });
-  expect(gapFor(s.trace, 'trace/p')).toEqual(PARENT_GAP);
 });
 
-test('a gap survives Conversation → Spawned → child → Back → Back, and the child never takes the parent\'s', () => {
+test('Back from a child returns through Spawned to the owner conversation', () => {
   let s = spawnedPair();
   s = apply(s, { kind: 'ui-open-spawned-pane', ownerId: 'p' } as never).state;
   s = apply(s, { kind: 'ui-open-spawned-child', parentId: 'p', childId: 'c' } as never).state;
   expect(s.navigation.openModel).toBe('c');
-  s = apply(s, { kind: 'gap', channel: 'trace/c', from: 1, to: 50, count: 50 }).state;
-  expect(gapFor(s.trace, 'trace/p')).toEqual(PARENT_GAP);
-  expect(gapFor(s.trace, 'trace/c')).toEqual({ channel: 'trace/c', from: 1, to: 50, count: 50 });
-  expect(gapFor(s.trace, 'trace/c')).not.toEqual(gapFor(s.trace, 'trace/p'));
   s = apply(s, { kind: 'ui-back' }).state;
   expect(s.navigation).toMatchObject({ openModel: 'p', conversationPane: 'spawned' });
   s = apply(s, { kind: 'ui-back' }).state;
   expect(s.navigation).toMatchObject({ openModel: 'p', conversationPane: 'conversation' });
-  expect(gapFor(s.trace, 'trace/p')).toEqual(PARENT_GAP);
-  expect(gapFor(s.trace, 'trace/c')).not.toEqual(gapFor(s.trace, 'trace/p'));
-});
-
-test('a gap-closed for one channel leaves the other channel\'s gap', () => {
-  let s = spawnedPair();
-  s = apply(s, { kind: 'ui-open-spawned-pane', ownerId: 'p' } as never).state;
-  s = apply(s, { kind: 'ui-open-spawned-child', parentId: 'p', childId: 'c' } as never).state;
-  s = apply(s, { kind: 'gap', channel: 'trace/c', from: 1, to: 50, count: 50 }).state;
-  s = apply(s, { kind: 'gap-closed', channel: 'trace/c' } as never).state;
-  expect(gapFor(s.trace, 'trace/c')).toBeNull();
-  expect(gapFor(s.trace, 'trace/p')).toEqual(PARENT_GAP);
-});
-
-test('Back to the session list still clears the gap', () => {
-  let s = spawnedPair();
-  s = apply(s, { kind: 'ui-back' }).state;
-  expect(s.navigation.openModel).toBeNull();
-  expect(gapFor(s.trace, 'trace/p')).toBeNull();
 });
 
 test('valid activity refresh retains an empty Spawned pane for a corroborated independent owner', () => {
@@ -693,6 +672,33 @@ test('a deploy_card updates the deploy slice while a different screen is open', 
   expect(r.state.navigation.openModel).toBe('m1');
 });
 
+// A refused or unanswered decline resets the card's decline slider and the
+// card continues; a cancelled one waits for the updater's `withdrawn`, which
+// ends the card. Another request's answer changes nothing.
+// Mutation: treat `cancelled` like a refusal; the declining card resets.
+test('a decline answer resets the slider only when the decline did not take', () => {
+  const declining = (requestId: string) => {
+    const s = apply(initialState, deployCardFrame()).state;
+    return { ...s, deploy: { ...s.deploy, declining: requestId } };
+  };
+  for (const result of ['refused', 'unanswered'] as const) {
+    const r = apply(declining('req-1'), { kind: 'deploy-decline-answer', requestId: 'req-1', result });
+    expect(r.state.deploy.declining, result).toBeNull();
+    expect(r.state.deploy.card?.request_id, result).toBe('req-1');
+  }
+  const cancelled = apply(declining('req-1'), { kind: 'deploy-decline-answer', requestId: 'req-1', result: 'cancelled' });
+  expect(cancelled.state.deploy.declining).toBe('req-1');
+  const other = apply(declining('req-1'), { kind: 'deploy-decline-answer', requestId: 'req-2', result: 'refused' });
+  expect(other.state.deploy.declining).toBe('req-1');
+  const withdrawn = apply(cancelled.state, {
+    kind: 'frame',
+    frame: { channel: 'update', type: 'deploy_result', seq: 2, ts: 2,
+      body: { request_id: 'req-1', serial: 1, outcome: 'withdrawn', message: '' } },
+  } as never);
+  expect(withdrawn.state.deploy.card).toBeNull();
+  expect(withdrawn.state.deploy.declining).toBeNull();
+});
+
 test('a deploy_result on the update channel settles the deploy slice', () => {
   let s = apply(initialState, deployCardFrame()).state;
   const r = apply(s, {
@@ -776,7 +782,7 @@ test('a read released from the queue leaves the reader waiting on it', () => {
 function stateAwaitingPreview() {
   let s = apply(initialState, { kind: 'ui-open-session', modelId: 'm1' }).state;
   s = { ...s, navigation: openFiles(s.navigation, 'm1', '').state };
-  return { ...s, navigation: openPreview(s.navigation, 'm1', 'page.html', 4096).state };
+  return { ...s, navigation: openFile(s.navigation, 'm1', 'page.pdf', { kind: 'listing', folder: '' }, { screen: 'screen1', size: 4096 }).state };
 }
 
 test('a preview answer puts the document on the screen that asked for it', () => {
@@ -788,7 +794,7 @@ test('a preview answer puts the document on the screen that asked for it', () =>
 });
 
 test('a preview nobody answered reaches the screen as an outcome, not as silence', () => {
-  const r = apply(stateAwaitingPreview(), { kind: 'preview-unanswered', modelId: 'm1', path: 'page.html' });
+  const r = apply(stateAwaitingPreview(), { kind: 'preview-unanswered', modelId: 'm1', path: 'page.pdf' });
   expect(r.state.navigation.preview?.unanswered).toBe(true);
 });
 
@@ -859,4 +865,87 @@ test('the header sheet for a resident a landing removal still has out shows it p
   expect(opened.state.removal.forget).toEqual({ modelId: 'root', state: 'pending' });
   expect(opened.state.removal.tree.tree).toBeUndefined();
   expect(opened.effects).toEqual([]);
+});
+
+/** Every chat-slice entry the phone keeps for one resident: a draft, a
+ * delivery line, the latest send's nonce and a send still awaiting its
+ * receipt. */
+function chatFor(ids: readonly string[]): AppState['chat'] {
+  return {
+    outstanding: new Map(ids.map((id) => [`sent-${id}`, { modelId: id, text: `sent to ${id}` }])),
+    latestNonce: new Map(ids.map((id) => [id, `sent-${id}`])),
+    chats: new Map(ids.map((id) => [id, { text: `failed for ${id}`, reason: 'try again.', nonce: `old-${id}` }])),
+    drafts: new Map(ids.map((id) => [id, `half typed for ${id}`])),
+  };
+}
+
+function chatIdsOf(chat: AppState['chat']): Record<string, string[]> {
+  return {
+    outstanding: [...chat.outstanding.values()].map((sent) => sent.modelId).sort(),
+    latestNonce: [...chat.latestNonce.keys()].sort(),
+    chats: [...chat.chats.keys()].sort(),
+    drafts: [...chat.drafts.keys()].sort(),
+  };
+}
+
+const everyChatMap = (ids: string[]) => ({ outstanding: ids, latestNonce: ids, chats: ids, drafts: ids });
+
+test('a forgotten resident leaves no draft, delivery line or message token behind', () => {
+  const seeded: AppState = { ...initialState, chat: chatFor(['m1', 'm2']) };
+  const pending = apply(seeded, { kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'pending' } as never);
+  expect(chatIdsOf(pending.state.chat)).toEqual(everyChatMap(['m1', 'm2']));
+  const gone = apply(pending.state,
+    { kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result: 'forgotten' } as never);
+  expect(chatIdsOf(gone.state.chat)).toEqual(everyChatMap(['m2']));
+});
+
+test.each(['busy', 'running', 'not-found', 'failed'])(
+  'a forget answered %s keeps the resident’s draft',
+  (result) => {
+    const seeded: AppState = { ...initialState, chat: chatFor(['m1']) };
+    const refused = apply(seeded,
+      { kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'acknowledged', result } as never);
+    expect(refused.state.chat).toBe(seeded.chat);
+  },
+);
+
+test('a forget that is refused at the boundary or never answered keeps the resident’s draft', () => {
+  const seeded: AppState = { ...initialState, chat: chatFor(['m1']) };
+  const t = apply(seeded, { kind: 'forget', modelId: 'm1', nonce: 'n1', state: 'unacknowledged' } as never);
+  expect(t.state.chat).toBe(seeded.chat);
+});
+
+test('a bulk removal evicts the chat state of each requested resident it forgot, and only those', () => {
+  let bulkRemoval = enterBulkSelection(initialState.bulkRemoval, { kind: 'all' });
+  bulkRemoval = toggleBulkSelection(bulkRemoval, 'one', [bulkResident('one')]);
+  bulkRemoval = toggleBulkSelection(bulkRemoval, 'two', [bulkResident('two')]);
+  bulkRemoval = beginBulkRequest(confirmBulkSelection(bulkRemoval), 'nonce-1');
+  const seeded: AppState = { ...initialState, bulkRemoval, chat: chatFor(['one', 'two', 'foreign']) };
+
+  const stale = apply(seeded, { kind: 'forget-many', nonce: 'nonce-old', state: 'acknowledged',
+    modelIds: ['one', 'two'], results: [{ model_id: 'one', result: 'forgotten' }] } as never);
+  expect(stale.state.chat).toBe(seeded.chat);
+
+  const settled = apply(seeded, { kind: 'forget-many', nonce: 'nonce-1', state: 'acknowledged',
+    modelIds: ['one', 'two'], results: [
+      { model_id: 'two', result: 'running' },
+      { model_id: 'foreign', result: 'forgotten' },
+      { model_id: 'one', result: 'forgotten' },
+    ] } as never);
+  expect(chatIdsOf(settled.state.chat)).toEqual(everyChatMap(['foreign', 'two']));
+});
+
+test('a tree removal evicts the chat state of every resident it forgot and keeps a refused root’s draft', () => {
+  const seeded: AppState = { ...headerTreeRequest(), chat: chatFor(['root', 'child']) };
+  const refused = apply(seeded, { kind: 'forget-many', nonce: 'header-1', state: 'acknowledged',
+    modelIds: ['root', 'child'], results: [
+      { model_id: 'child', result: 'forgotten' }, { model_id: 'root', result: 'has-children' },
+    ] } as never);
+  expect(chatIdsOf(refused.state.chat)).toEqual(everyChatMap(['root']));
+
+  const removed = apply(seeded, { kind: 'forget-many', nonce: 'header-1', state: 'acknowledged',
+    modelIds: ['root', 'child'], results: [
+      { model_id: 'child', result: 'forgotten' }, { model_id: 'root', result: 'forgotten' },
+    ] } as never);
+  expect(chatIdsOf(removed.state.chat)).toEqual(everyChatMap([]));
 });

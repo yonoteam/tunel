@@ -1,0 +1,235 @@
+[
+ {
+  "seq": 3122,
+  "ts": 1795710944150,
+  "body": {
+   "type": "system",
+   "subtype": "vcs_state_changed",
+   "kind": "rebase",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000100",
+   "cwd": "/home/user/project"
+  }
+ },
+ {
+  "seq": 3465,
+  "ts": 1795716816612,
+  "body": {
+   "type": "rate_limit_event",
+   "rate_limit_info": {
+    "isUsingOverage": false,
+    "overageDisabledReason": "out_of_credits",
+    "overageStatus": "rejected",
+    "rateLimitType": "five_hour",
+    "resetsAt": 1795722000,
+    "status": "rejected",
+    "unifiedWindows": {
+     "five_hour": {
+      "resetsAt": 1795722000,
+      "status": "rejected",
+      "surpassedThreshold": 1,
+      "utilization": 1
+     },
+     "seven_day": {
+      "resetsAt": 1796230800,
+      "status": "allowed",
+      "utilization": 0.26
+     }
+    }
+   },
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000101"
+  }
+ },
+ {
+  "seq": 4489,
+  "ts": 1795741168599,
+  "body": {
+   "type": "system",
+   "subtype": "status",
+   "status": "compacting",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000102"
+  }
+ },
+ {
+  "seq": 4490,
+  "ts": 1795741198601,
+  "body": {
+   "type": "system",
+   "subtype": "status",
+   "status": "compacting",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000103"
+  }
+ },
+ {
+  "seq": 4491,
+  "ts": 1795741227430,
+  "body": {
+   "type": "system",
+   "subtype": "hook_started",
+   "hook_event": "SessionStart",
+   "hook_name": "SessionStart:compact",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000104",
+   "hook_id": "00000000-0000-4000-8000-000000000105"
+  }
+ },
+ {
+  "seq": 4492,
+  "ts": 1795741227454,
+  "body": {
+   "type": "system",
+   "subtype": "hook_response",
+   "hook_event": "SessionStart",
+   "hook_name": "SessionStart:compact",
+   "exit_code": 0,
+   "outcome": "success",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000106",
+   "hook_id": "00000000-0000-4000-8000-000000000105",
+   "output": "{\"hookSpecificOutput\": {\"hookEventName\": \"SessionStart\", \"additionalContext\": \"Example context.\"}}",
+   "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"SessionStart\", \"additionalContext\": \"Example context.\"}}",
+   "stderr": ""
+  }
+ },
+ {
+  "seq": 4493,
+  "ts": 1795741227489,
+  "body": {
+   "type": "system",
+   "subtype": "status",
+   "status": null,
+   "compact_result": "success",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000107"
+  }
+ },
+ {
+  "seq": 4494,
+  "ts": 1795741227505,
+  "body": {
+   "type": "system",
+   "subtype": "init",
+   "model": "claude-opus-5-5",
+   "permissionMode": "bypassPermissions",
+   "apiKeySource": "none",
+   "claude_code_version": "2.1.322",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000108",
+   "cwd": "/home/user/project",
+   "tools": [
+    "Bash",
+    "Read",
+    "Edit"
+   ],
+   "mcp_servers": []
+  }
+ },
+ {
+  "seq": 4495,
+  "ts": 1795741227505,
+  "body": {
+   "type": "system",
+   "subtype": "compact_boundary",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000111",
+   "compact_metadata": {
+    "trigger": "manual",
+    "pre_tokens": 956713,
+    "post_tokens": 29521,
+    "cumulative_dropped_tokens": 927192,
+    "duration_ms": 58542,
+    "pre_compact_discovered_tools": [
+     "mcp__tunel__reply_message"
+    ],
+    "preserved_messages": {
+     "all_uuids": [
+      "00000000-0000-4000-8000-000000000109"
+     ],
+     "anchor_uuid": "00000000-0000-4000-8000-000000000110",
+     "uuids": [
+      "00000000-0000-4000-8000-000000000109"
+     ]
+    },
+    "preserved_segment": {
+     "anchor_uuid": "00000000-0000-4000-8000-000000000110",
+     "head_uuid": "00000000-0000-4000-8000-000000000109",
+     "tail_uuid": "00000000-0000-4000-8000-000000000109"
+    }
+   },
+   "logical_parent_uuid": "00000000-0000-4000-8000-000000000109"
+  }
+ },
+ {
+  "seq": 4496,
+  "ts": 1795741227505,
+  "body": {
+   "type": "user",
+   "isReplay": false,
+   "isSynthetic": true,
+   "parent_tool_use_id": null,
+   "timestamp": "2026-11-27T01:00:27.094Z",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000110",
+   "message": {
+    "role": "user",
+    "content": "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\n<tools-used-before-summary>Bash, Edit, Read</tools-used-before-summary>\n</system-reminder>\nSummary:\n1. Primary Request and Intent:\n   The user asked for a small example change to a sample project and for its tests to pass.\n\n2. Key Technical Concepts:\n   - An example module with one function and its unit test.\n\n3. Files and Code Sections:\n   - src/example.ts: the function that was changed.\n\n4. Pending Tasks:\n   - None.\n\n5. Current Work:\n   The change is made and the tests pass."
+   }
+  }
+ },
+ {
+  "seq": 4497,
+  "ts": 1795741227506,
+  "body": {
+   "type": "user",
+   "isReplay": true,
+   "message": {
+    "content": "<local-command-stdout>Compacted </local-command-stdout>",
+    "role": "user"
+   },
+   "parent_tool_use_id": null,
+   "timestamp": "2026-11-27T01:00:27.588Z",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000112"
+  }
+ },
+ {
+  "seq": 4498,
+  "ts": 1795741227509,
+  "body": {
+   "type": "result",
+   "subtype": "success",
+   "is_error": false,
+   "duration_ms": 58956,
+   "duration_api_ms": 0,
+   "num_turns": 0,
+   "result": "",
+   "local_command": "compact",
+   "stop_reason": null,
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000113"
+  }
+ },
+ {
+  "seq": 4499,
+  "ts": 1795741227725,
+  "body": {
+   "type": "control_response",
+   "response": {
+    "subtype": "success",
+    "request_id": "tunel-ctx-256",
+    "response": {
+     "autoCompactThreshold": 967000,
+     "isAutoCompactEnabled": true,
+     "maxTokens": 1000000,
+     "model": "claude-opus-5-5",
+     "percentage": 8,
+     "rawMaxTokens": 1000000,
+     "totalTokens": 75132
+    }
+   }
+  }
+ }
+]

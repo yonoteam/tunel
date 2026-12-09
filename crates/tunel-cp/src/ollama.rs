@@ -45,9 +45,8 @@ const CA_BUNDLES: [&str; 2] = [
 /// Connect and read deadline for `/api/tags`, `/api/show` and `/api/ps`.
 pub const OLLAMA_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Deadline for loading a local model into memory. It stays well under the
-/// control plane's startup deadline, which keeps running while the shim waits
-/// for the load.
+/// Deadline for loading a local model into memory. The control plane's
+/// startup deadline keeps running while the shim waits for the load.
 pub const OLLAMA_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The largest body read. A longer answer is not an Ollama listing.
@@ -56,8 +55,6 @@ pub const OLLAMA_MAX_BODY: usize = 1024 * 1024;
 /// Room for a response head beyond the body ceiling.
 const HEAD_SLACK: usize = 16 * 1024;
 
-/// The address used: [`OLLAMA_URL`], or under `debug_assertions` the one
-/// [`TEST_ONLY_OLLAMA_URL_ENV`] names.
 pub fn base_url() -> String {
     if cfg!(debug_assertions) {
         if let Ok(url) = std::env::var(TEST_ONLY_OLLAMA_URL_ENV) {
@@ -69,9 +66,6 @@ pub fn base_url() -> String {
     OLLAMA_URL.to_string()
 }
 
-/// The catalogue used: [`OLLAMA_CATALOG_URL`] in a release build. A debug
-/// build reads only the one [`TEST_ONLY_OLLAMA_CATALOG_URL_ENV`] names, and
-/// none when the variable is unset.
 pub fn catalog_url() -> Option<String> {
     if cfg!(debug_assertions) {
         return std::env::var(TEST_ONLY_OLLAMA_CATALOG_URL_ENV)
@@ -199,7 +193,6 @@ fn discover_with(
     })
 }
 
-/// The catalogue's names, read inside `deadline`.
 fn catalogue(net: &Net, url: &str, deadline: Duration) -> Result<Vec<String>, OllamaError> {
     let after_scheme = url
         .find("://")
@@ -238,7 +231,6 @@ pub struct Limits {
     pub load_timeout: Duration,
 }
 
-/// Production's deadlines: [`OLLAMA_TIMEOUT`] and [`OLLAMA_LOAD_TIMEOUT`].
 pub const LIMITS: Limits = Limits {
     timeout: OLLAMA_TIMEOUT,
     load_timeout: OLLAMA_LOAD_TIMEOUT,
@@ -266,10 +258,17 @@ fn listing(body: &[u8]) -> Result<Vec<OllamaModel>, OllamaError> {
 }
 
 /// The context window Ollama serves a model with, if it can be read. A cloud
-/// model reports its own. A local one reports what it was loaded with, so it
-/// is loaded first when it is not already. Any failure or timeout is `None`.
-pub fn served_window(base: &str, model: &str, cloud: bool) -> Option<u64> {
-    served_window_within(base, model, cloud, LIMITS)
+/// model reports its own. A local one is read from the process listing when
+/// it is loaded, then worked out from its settings (see
+/// [`configured_window`]), and only when neither answers is it loaded and
+/// read. Any failure or timeout is `None`.
+pub fn served_window(
+    base: &str,
+    model: &str,
+    cloud: bool,
+    service_length: Option<u64>,
+) -> Option<u64> {
+    served_window_within(base, model, cloud, LIMITS, service_length)
 }
 
 /// A cloud model's window is the first `model_info` key ending in
@@ -277,21 +276,29 @@ pub fn served_window(base: &str, model: &str, cloud: bool) -> Option<u64> {
 /// `preserve_order`, so keys iterate alphabetically and the alphabetically
 /// first such key wins, not the first one Ollama wrote. Ollama reports one.
 ///
+/// `service_length` is the Ollama service's `OLLAMA_CONTEXT_LENGTH`
+/// ([`service_context_length`]). Loading is the last resort because a cold
+/// load can outlast [`OLLAMA_LOAD_TIMEOUT`]: measured on 9 December 2026, a
+/// 7.5B model on a 4 GB GPU did, and Ollama abandoned the load when the
+/// request was dropped, so the first turn loaded it again.
+///
 /// Every request is HTTP/1.0: Ollama answers `/api/show` in chunked encoding
 /// to an HTTP/1.1 request and plainly to an HTTP/1.0 one.
-pub fn served_window_within(base: &str, model: &str, cloud: bool, limits: Limits) -> Option<u64> {
+pub fn served_window_within(
+    base: &str,
+    model: &str,
+    cloud: bool,
+    limits: Limits,
+    service_length: Option<u64>,
+) -> Option<u64> {
     if cloud {
-        let ask = serde_json::json!({ "model": model }).to_string();
-        let body = request(base, "POST", "/api/show", Some(&ask), limits.timeout).ok()?;
-        let json = parse(&body).ok()?;
-        return json
-            .get("model_info")?
-            .as_object()?
-            .iter()
-            .find(|(key, _)| key.ends_with(".context_length"))
-            .and_then(|(_, value)| value.as_u64());
+        let json = show(base, model, limits.timeout)?;
+        return trained_window(&json);
     }
     if let Some(window) = loaded_window(base, model, limits.timeout) {
+        return Some(window);
+    }
+    if let Some(window) = configured_window(base, model, service_length, limits.timeout) {
         return Some(window);
     }
     let load = serde_json::json!({ "model": model, "keep_alive": "10m" }).to_string();
@@ -304,6 +311,95 @@ pub fn served_window_within(base: &str, model: &str, cloud: bool, limits: Limits
     )
     .ok()?;
     loaded_window(base, model, limits.timeout)
+}
+
+fn show(base: &str, model: &str, timeout: Duration) -> Option<serde_json::Value> {
+    let ask = serde_json::json!({ "model": model }).to_string();
+    let body = request(base, "POST", "/api/show", Some(&ask), timeout).ok()?;
+    parse(&body).ok()
+}
+
+/// The longest context the model was trained for.
+fn trained_window(show: &serde_json::Value) -> Option<u64> {
+    show.get("model_info")?
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.ends_with(".context_length"))
+        .and_then(|(_, value)| value.as_u64())
+}
+
+/// The window a local model will be served with, from its settings and
+/// without loading it: the model's own `num_ctx` parameter when it has one,
+/// otherwise the service's `OLLAMA_CONTEXT_LENGTH`, never more than the
+/// model was trained for. Measured on 9 December 2026 against `/api/ps` once
+/// loaded, for each case: a model's `num_ctx` of 8192, a service length of
+/// 65536 under a trained 131072, and the same service length over a trained
+/// 40960. Codex sends no `num_ctx` of its own, so no request overrides them.
+///
+/// `None` when neither setting is known: with no `OLLAMA_CONTEXT_LENGTH`
+/// Ollama picks a default of its own, which was not measured.
+fn configured_window(
+    base: &str,
+    model: &str,
+    service_length: Option<u64>,
+    timeout: Duration,
+) -> Option<u64> {
+    let json = show(base, model, timeout)?;
+    let own = json
+        .get("parameters")
+        .and_then(|p| p.as_str())
+        .and_then(num_ctx_parameter);
+    let chosen = own.or(service_length)?;
+    Some(trained_window(&json).map_or(chosen, |trained| chosen.min(trained)))
+}
+
+/// `num_ctx` from `/api/show`'s `parameters`, one `name value` per line.
+fn num_ctx_parameter(parameters: &str) -> Option<u64> {
+    parameters.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some("num_ctx"))
+            .then(|| words.next()?.trim_matches('"').parse().ok())
+            .flatten()
+    })
+}
+
+/// The Ollama service's `OLLAMA_CONTEXT_LENGTH`, read from its systemd unit,
+/// when `base` is this computer's Ollama at its standard address. A unit that
+/// sets it through an `EnvironmentFile=` is not read, and neither is one with
+/// another name: both leave the load as the way to learn the window.
+pub fn service_context_length(base: &str) -> Option<u64> {
+    if base != OLLAMA_URL {
+        return None;
+    }
+    let argv = [
+        "systemctl",
+        "show",
+        "ollama.service",
+        "--property=Environment",
+        "--value",
+    ]
+    .map(String::from);
+    let ran =
+        crate::launcher::run_bounded(&argv, std::time::Instant::now() + OLLAMA_TIMEOUT).ok()?;
+    if !ran.ok() {
+        return None;
+    }
+    context_length_in_environment(&ran.stdout)
+}
+
+/// `OLLAMA_CONTEXT_LENGTH` in a unit's `Environment` property, which systemd
+/// prints as space-separated `NAME=value` words, quoting a word that holds
+/// a space. A later assignment overrides an earlier one, as in systemd.
+fn context_length_in_environment(environment: &str) -> Option<u64> {
+    environment
+        .split_whitespace()
+        .filter_map(|word| {
+            word.trim_matches('"')
+                .strip_prefix("OLLAMA_CONTEXT_LENGTH=")
+        })
+        .next_back()
+        .and_then(|value| value.parse().ok())
+        .filter(|&length: &u64| length > 0)
 }
 
 fn loaded_window(base: &str, model: &str, timeout: Duration) -> Option<u64> {
@@ -342,7 +438,6 @@ impl Net {
     }
 }
 
-/// `SSL_CERT_FILE`, else the first of [`CA_BUNDLES`] that exists.
 fn system_ca_file() -> Option<PathBuf> {
     if let Some(file) = std::env::var_os("SSL_CERT_FILE").filter(|f| !f.is_empty()) {
         return Some(file.into());
@@ -369,7 +464,6 @@ fn tls_client(trust: Option<&X509>) -> Result<SslConnector, OllamaError> {
     Ok(builder.build())
 }
 
-/// A connection, in the clear or over TLS.
 enum Conn {
     Plain(TcpStream),
     Tls(Box<SslStream<TcpStream>>),
@@ -409,7 +503,6 @@ impl Write for Conn {
     }
 }
 
-/// `host` and `port` out of an authority, `[v6]:port` included.
 fn host_and_port(authority: &str, default: u16) -> Result<(&str, u16), OllamaError> {
     let bad = || OllamaError::BadAnswer(format!("not an address: {authority}"));
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
@@ -715,10 +808,8 @@ mod tests {
 
     #[test]
     fn nothing_listening_is_unreachable() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        assert_eq!(models(&base), Err(OllamaError::Unreachable));
+        let refused = refused();
+        assert_eq!(models(&refused.url()), Err(OllamaError::Unreachable));
     }
 
     #[test]
@@ -734,7 +825,7 @@ mod tests {
             (200, r#"{"model_info":{"general.architecture":"nemotron","nemotron.context_length":262144}}"#.into())
         });
         assert_eq!(
-            served_window_within(&fake.base, "nemotron-3-ultra:cloud", true, small()),
+            served_window_within(&fake.base, "nemotron-3-ultra:cloud", true, small(), None),
             Some(262144)
         );
         assert_eq!(fake.seen(), vec!["POST /api/show"]);
@@ -760,13 +851,114 @@ mod tests {
             _ => (404, String::new()),
         });
         assert_eq!(
-            served_window_within(&fake.base, "qwen3:0.6b", false, small()),
+            served_window_within(&fake.base, "qwen3:0.6b", false, small(), None),
             Some(4096)
         );
         assert_eq!(
             fake.seen(),
-            vec!["GET /api/ps", "POST /api/generate", "GET /api/ps"]
+            vec![
+                "GET /api/ps",
+                "POST /api/show",
+                "POST /api/generate",
+                "GET /api/ps"
+            ]
         );
+    }
+
+    /// A fake whose process listing is empty and whose `/api/show` answers
+    /// `show`. Any load fails the test.
+    fn unloaded(show: &'static str) -> Fake {
+        Fake::start(move |_, path, _| match path {
+            "/api/ps" => (200, r#"{"models":[]}"#.into()),
+            "/api/show" => (200, show.into()),
+            other => panic!("unexpected {other}"),
+        })
+    }
+
+    #[test]
+    fn a_local_window_is_the_service_length_without_loading_the_model() {
+        let fake = unloaded(
+            r#"{"parameters":"temperature 1\ntop_k 64","model_info":{"gemma4.context_length":131072}}"#,
+        );
+        assert_eq!(
+            served_window_within(&fake.base, "gemma4:e4b", false, small(), Some(65536)),
+            Some(65536)
+        );
+        assert_eq!(fake.seen(), vec!["GET /api/ps", "POST /api/show"]);
+    }
+
+    #[test]
+    fn a_service_length_over_the_trained_window_is_capped() {
+        let fake = unloaded(r#"{"parameters":"","model_info":{"qwen3.context_length":40960}}"#);
+        assert_eq!(
+            served_window_within(&fake.base, "qwen3:0.6b", false, small(), Some(65536)),
+            Some(40960)
+        );
+    }
+
+    #[test]
+    fn a_models_own_num_ctx_outranks_the_service_length() {
+        let fake = unloaded(
+            r#"{"parameters":"stop \"<|im_end|>\"\nnum_ctx                        8192\ntop_p 0.95","model_info":{"qwen3.context_length":40960}}"#,
+        );
+        assert_eq!(
+            served_window_within(&fake.base, "probe", false, small(), Some(65536)),
+            Some(8192)
+        );
+        assert_eq!(
+            served_window_within(&fake.base, "probe", false, small(), None),
+            Some(8192)
+        );
+    }
+
+    #[test]
+    fn with_no_setting_known_the_model_is_loaded_and_read() {
+        let loaded = Arc::new(Mutex::new(false));
+        let flag = loaded.clone();
+        let fake = Fake::start(move |_, path, _| match path {
+            "/api/show" => (
+                200,
+                r#"{"parameters":"top_k 20","model_info":{"qwen3.context_length":40960}}"#.into(),
+            ),
+            "/api/generate" => {
+                *flag.lock().unwrap() = true;
+                (200, r#"{"done":true}"#.into())
+            }
+            "/api/ps" if *flag.lock().unwrap() => (
+                200,
+                r#"{"models":[{"name":"qwen3:0.6b","context_length":4096}]}"#.into(),
+            ),
+            "/api/ps" => (200, r#"{"models":[]}"#.into()),
+            _ => (404, String::new()),
+        });
+        assert_eq!(
+            served_window_within(&fake.base, "qwen3:0.6b", false, small(), None),
+            Some(4096)
+        );
+    }
+
+    #[test]
+    fn the_service_length_is_read_from_the_units_environment() {
+        let read = context_length_in_environment;
+        assert_eq!(
+            read("PATH=/usr/local/sbin:/usr/bin OLLAMA_CONTEXT_LENGTH=65536"),
+            Some(65536)
+        );
+        assert_eq!(
+            read(r#""HOME=/a b" OLLAMA_CONTEXT_LENGTH=4096 OLLAMA_CONTEXT_LENGTH=32768"#),
+            Some(32768)
+        );
+        assert_eq!(read(r#""OLLAMA_CONTEXT_LENGTH=8192""#), Some(8192));
+        assert_eq!(read("PATH=/usr/bin OLLAMA_HOST=0.0.0.0"), None);
+        assert_eq!(read("OLLAMA_CONTEXT_LENGTH=0"), None);
+        assert_eq!(read("OLLAMA_CONTEXT_LENGTH=big"), None);
+        assert_eq!(read(""), None);
+    }
+
+    #[test]
+    fn another_ollama_than_this_computers_has_no_service_length() {
+        assert_eq!(service_context_length("http://127.0.0.1:9"), None);
+        assert_eq!(service_context_length("http://example.invalid:11434"), None);
     }
 
     #[test]
@@ -779,7 +971,7 @@ mod tests {
             )
         });
         assert_eq!(
-            served_window_within(&fake.base, "qwen3:0.6b", false, small()),
+            served_window_within(&fake.base, "qwen3:0.6b", false, small(), None),
             Some(8192)
         );
         assert_eq!(fake.seen(), vec!["GET /api/ps"]);
@@ -807,7 +999,7 @@ mod tests {
             (200, r#"{"models":[]}"#.into())
         });
         assert_eq!(
-            served_window_within(&fake.base, "qwen3:0.6b", false, small()),
+            served_window_within(&fake.base, "qwen3:0.6b", false, small(), None),
             None
         );
         drop(release);
@@ -842,7 +1034,7 @@ mod tests {
     fn a_500_from_show_is_none() {
         let fake = Fake::start(|_, _, _| (500, r#"{"model_info":{"x.context_length":8}}"#.into()));
         assert_eq!(
-            served_window_within(&fake.base, "m:cloud", true, small()),
+            served_window_within(&fake.base, "m:cloud", true, small(), None),
             None
         );
     }
@@ -866,12 +1058,11 @@ mod tests {
         ]
     }
 
-    /// An address nothing listens on.
-    fn refused() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        base
+    /// An address that refuses connections for as long as the guard lives.
+    /// Binding and dropping a listener would free the port for another
+    /// parallel test's fake server to take; see `proto::testing::RefusedAddr`.
+    fn refused() -> proto::testing::RefusedAddr {
+        proto::testing::RefusedAddr::new()
     }
 
     /// A certificate authority, and a leaf it signed for `host` with its key.
@@ -956,8 +1147,6 @@ mod tests {
         (ca, b.build(), leaf_key)
     }
 
-    /// A net whose lookup sends every `.test` name to `port` on loopback, and
-    /// that trusts `trust`.
     fn loopback_net(port: u16, trust: openssl::x509::X509) -> Net {
         let system = Net::system();
         Net {
@@ -1040,7 +1229,8 @@ mod tests {
     #[test]
     fn a_catalogue_that_does_not_answer_leaves_the_local_list_and_says_so() {
         let local = Fake::start(|_, _, _| (200, TAGS.to_string()));
-        let url = format!("{}/api/tags", refused());
+        let refused = refused();
+        let url = format!("{}/api/tags", refused.url());
         let got =
             discover_within(&local.base, Some(&url), small(), OLLAMA_CATALOG_TIMEOUT).unwrap();
         assert_eq!(
@@ -1057,7 +1247,12 @@ mod tests {
         let catalogue = Fake::start(|_, _, _| (200, CATALOG.to_string()));
         let url = format!("{}/api/tags", catalogue.base);
         assert_eq!(
-            discover_within(&refused(), Some(&url), small(), OLLAMA_CATALOG_TIMEOUT),
+            discover_within(
+                &refused().url(),
+                Some(&url),
+                small(),
+                OLLAMA_CATALOG_TIMEOUT
+            ),
             Err(OllamaError::Unreachable)
         );
     }
@@ -1182,7 +1377,6 @@ mod tests {
         (addr, (listener, filler))
     }
 
-    /// A net whose lookup answers `addrs` for every name.
     fn addresses_net(addrs: Vec<SocketAddr>) -> Net {
         Net {
             resolve: Arc::new(move |_, _| Ok(addrs.clone())),
@@ -1194,7 +1388,8 @@ mod tests {
     fn every_resolved_address_is_tried_when_the_first_refuses() {
         let fake = Fake::start(|_, _, _| (200, TAGS.to_string()));
         let good: SocketAddr = fake.base.trim_start_matches("http://").parse().unwrap();
-        let bad: SocketAddr = refused().trim_start_matches("http://").parse().unwrap();
+        let refused = refused();
+        let bad: SocketAddr = refused.addr();
         let net = addresses_net(vec![bad, good]);
         let body = request_with(
             &net,

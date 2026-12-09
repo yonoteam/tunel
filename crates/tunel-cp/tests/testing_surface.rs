@@ -238,37 +238,9 @@ fn a_held_request_appears_in_the_disk_mirror() {
 }
 
 fn register_running(dir: &std::path::Path, model_id: &str) {
-    let mut registry =
-        tunel_cp::registry::Registry::load_or_create(&dir.join("registry.json")).unwrap();
-    registry
-        .insert(tunel_cp::registry::ResidentRecord {
-            model_id: model_id.to_string(),
-            unit: tunel_cp::launcher::unit_for(model_id),
-            dir: std::path::PathBuf::from(format!("/nonexistent/{model_id}")),
-            mandate_path: std::path::PathBuf::from(format!("/nonexistent/{model_id}/mandate.md")),
-            session_id: None,
-            state: tunel_cp::registry::ResidentState::Running,
-            last_trace_ts: proto::frame::now_ms(),
-            disk_bytes: 0,
-            reason: None,
-            created_at: proto::frame::now_ms(),
-            state_since: proto::frame::now_ms(),
-            legacy_declared_at: None,
-            marks_owed: Vec::new(),
-            imported_through: None,
-            import_owed: None,
-            harness: proto::harness::Harness::ClaudeCode,
-            last_seen_turn_id: None,
-            harness_model: None,
-            provider: None,
-            name: String::new(),
-            parent_id: None,
-            origin: proto::payload::ResidentOrigin::Operator,
-            capabilities: proto::payload::ResidentCapabilities {
-                coordinator: false,
-                can_spawn: false,
-            },
-            execution: Default::default(),
-        })
-        .unwrap();
+    let registry = dir.join("registry.json");
+    let running = tunel_cp::registry::ResidentState::Running;
+    tunel_cp::testing::register_resident_with(&registry, model_id, running, |record| {
+        record.mandate_path = record.dir.join("mandate.md");
+    });
 }

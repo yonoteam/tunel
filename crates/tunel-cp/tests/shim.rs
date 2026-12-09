@@ -89,7 +89,6 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
         other => panic!("expected a trace of the init record, got {other:?}"),
     }
 
-    // Preserve invalid JSON as an `unparsed` trace record instead of dropping it.
     line.clear();
     reader.read_line(&mut line).unwrap();
     match serde_json::from_str::<ShimToCp>(&line).unwrap() {
@@ -99,6 +98,22 @@ fn shim_reports_session_id_traces_and_exit_then_forwards_user_messages() {
             traces.push(record);
         }
         other => panic!("expected a trace of the unparsed line, got {other:?}"),
+    }
+
+    // The shim asks for Claude's catalogue at spawn, after its first context
+    // poll and before the prompt, and the fixture answers stdin in order. So
+    // the catalogue is offered, by name, before the prompt's turn.
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    match serde_json::from_str::<ShimToCp>(&line).unwrap() {
+        ShimToCp::HarnessModelState {
+            available, entries, ..
+        } => {
+            assert_eq!(available.first().map(String::as_str), Some("opus"));
+            assert_eq!(available.len(), entries.len());
+            assert_eq!(entries[0].label, "Opus 5.5");
+        }
+        other => panic!("expected the catalogue's model state, got {other:?}"),
     }
 
     // The fixture echoes stdin to verify prompt delivery.
@@ -275,7 +290,6 @@ fn an_idle_shim_is_reachable_again_after_the_control_plane_restarts() {
         "expected the shim to re-announce itself, got {hello:?}"
     );
 
-    // Verify message delivery on the replacement connection.
     writeln!(
         writer,
         "{}",
@@ -323,7 +337,6 @@ fn the_marker_reaches_the_trace_and_never_the_harness() {
 
     let record = tunel_cp::adapter::user_message_trace_value("hello");
     assert_eq!(record["tunel_origin"], "operator");
-    // Require identical message contents in the trace and stdin copies.
     assert_eq!(
         record["message"],
         tunel_cp::adapter::user_message_value("hello")["message"]
@@ -357,7 +370,6 @@ fn a_shim_outlives_its_own_last_write() {
     let (stream, _) = listener.accept().unwrap();
     window(Duration::from_millis(120), "nobody reads the connection");
 
-    // The peer process must still exist when verification begins.
     assert!(
         child.0.try_wait().unwrap().is_none(),
         "the shim exited before the control plane read anything, so its records \
@@ -547,7 +559,6 @@ fn a_shim_that_cannot_read_its_prompt_never_reports_ready() {
     );
 }
 
-/// Print captured diagnostics when an earlier assertion panics.
 struct DiagnosticsOnFailure(std::path::PathBuf);
 impl Drop for DiagnosticsOnFailure {
     fn drop(&mut self) {

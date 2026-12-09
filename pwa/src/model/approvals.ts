@@ -8,8 +8,7 @@ export const initialApprovals: ApprovalsState = {
 
 /** The transition stores outcomes per session and request because several cards may
  * be pending in one session. Copy both maps before updating so outcomes for
- * other cards and previous immutable snapshots remain unchanged. This
- * transition records state without performing effects. */
+ * other cards and previous immutable snapshots remain unchanged. */
 export function decided(s: ApprovalsState, e: Extract<ConnEvent, { kind: 'approval' }>): ApprovalsState {
   const forModel = new Map(s.byModel.get(e.modelId) ?? []);
   forModel.set(e.requestId, {

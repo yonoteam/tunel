@@ -208,6 +208,16 @@ pub struct MessageRecord {
     pub text: String,
     #[serde(default)]
     projection_secret: String,
+    /// True from the append until just before the text is first written to
+    /// the recipient's socket, and only while the outcome is `pending`. While
+    /// it is true the text was certainly never sent, so an attempt that is
+    /// still pending at its deadline (after a crash, say) settles `refused`
+    /// rather than `unknown`. Absent reads as false: an entry written before
+    /// this field existed may have been sent, and keeps the uncertain outcome.
+    /// It is cleared on every outcome change, so it is stored only on entries
+    /// still pending before their dispatch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    undispatched: bool,
     pub outcome: MessageOutcome,
     pub outcome_history: Vec<OutcomeTransition>,
     pub native_context: Option<NativeMessageContext>,
@@ -322,6 +332,7 @@ impl MessageJournal {
             created_at_ms: draft.created_at_ms,
             text: draft.text,
             projection_secret: fresh_projection_secret(),
+            undispatched: true,
             outcome: MessageOutcome::Pending,
             outcome_history: vec![OutcomeTransition {
                 outcome: MessageOutcome::Pending,
@@ -356,9 +367,8 @@ impl MessageJournal {
         .len()
     }
 
-    /// A read-only tombstone check for admission paths. It creates and changes
-    /// no message entry. `append_pending` remains the only writer of new
-    /// entries.
+    /// A read-only tombstone check for admission paths. `append_pending`
+    /// remains the only writer of new entries.
     pub fn participant_is_retired(&self, participant_id: &str) -> anyhow::Result<bool> {
         Ok(self
             .file
@@ -367,6 +377,28 @@ impl MessageJournal {
             .retired_participants
             .iter()
             .any(|retired| retired == participant_id))
+    }
+
+    /// Records, durably, that the text may be about to reach the recipient.
+    /// Call it once, immediately before the first socket write. It fails
+    /// unless the entry is still pending with no dispatch started, so a second
+    /// dispatch of the same entry, or one after recovery has settled it,
+    /// fails before any byte is written.
+    pub fn mark_dispatch_started(&mut self, message_id: &str) -> anyhow::Result<()> {
+        let mut file = self.file.lock().expect("message journal");
+        let mut candidate = file.clone();
+        let message = candidate
+            .messages
+            .iter_mut()
+            .find(|message| message.message_id == message_id)
+            .with_context(|| format!("unknown message id {message_id}"))?;
+        if message.outcome != MessageOutcome::Pending || !message.undispatched {
+            bail!("message dispatch already started or the message is settled");
+        }
+        message.undispatched = false;
+        save(&self.path, &candidate, self.limits)?;
+        *file = candidate;
+        Ok(())
     }
 
     pub fn transition_outcome(
@@ -399,14 +431,11 @@ impl MessageJournal {
                 .iter_mut()
                 .find(|message| message.message_id == message_id)
                 .expect("message checked in current file");
-            message.outcome = MessageOutcome::Unknown;
-            message.outcome_history.push(OutcomeTransition {
-                outcome: MessageOutcome::Unknown,
-                at_ms,
-            });
+            let expired = expired_outcome(message);
+            settle(message, expired, at_ms);
             save(&self.path, &candidate, self.limits)?;
             *file = candidate;
-            return Ok(if next == MessageOutcome::Unknown {
+            return Ok(if next == expired {
                 OutcomeTransitionResult::Applied
             } else {
                 OutcomeTransitionResult::LateIgnored
@@ -421,6 +450,18 @@ impl MessageJournal {
         if !outcome_transition_allowed(current, next) {
             bail!("invalid message outcome transition {current:?} -> {next:?}");
         }
+        if next == MessageOutcome::TransportAccepted
+            && file
+                .messages
+                .iter()
+                .any(|message| message.message_id == message_id && message.undispatched)
+        {
+            // A transport outcome is evidence of a write, and every write is
+            // preceded by `mark_dispatch_started`. Refusing it here keeps a
+            // dispatch path from writing without the marker, which a crash
+            // would otherwise recover as a refusal of text that was sent.
+            bail!("message transport cannot be accepted before its dispatch is marked");
+        }
 
         let mut candidate = file.clone();
         let message = candidate
@@ -428,11 +469,7 @@ impl MessageJournal {
             .iter_mut()
             .find(|message| message.message_id == message_id)
             .expect("message checked in current file");
-        message.outcome = next;
-        message.outcome_history.push(OutcomeTransition {
-            outcome: next,
-            at_ms,
-        });
+        settle(message, next, at_ms);
         save(&self.path, &candidate, self.limits)?;
         *file = candidate;
         Ok(OutcomeTransitionResult::Applied)
@@ -452,11 +489,8 @@ impl MessageJournal {
             if !message.outcome.terminal()
                 && outcome_deadline_reached(message.created_at_ms, now_ms)
             {
-                message.outcome = MessageOutcome::Unknown;
-                message.outcome_history.push(OutcomeTransition {
-                    outcome: MessageOutcome::Unknown,
-                    at_ms: now_ms,
-                });
+                let expired = expired_outcome(message);
+                settle(message, expired, now_ms);
                 changed = true;
             }
         }
@@ -478,7 +512,7 @@ impl MessageJournal {
     }
 
     /// Returns the trace records each participant is missing for each durable
-    /// outcome stage. Nothing is projected to a forgotten participant.
+    /// outcome stage.
     pub fn projection_work(&self) -> anyhow::Result<Vec<MessageProjection>> {
         let file = self.file.lock().expect("message journal");
         let retired: HashSet<&str> = file
@@ -602,11 +636,7 @@ impl MessageJournal {
             if (message.sender_id == participant_id || message.recipient_id == participant_id)
                 && !message.outcome.terminal()
             {
-                message.outcome = MessageOutcome::Unknown;
-                message.outcome_history.push(OutcomeTransition {
-                    outcome: MessageOutcome::Unknown,
-                    at_ms,
-                });
+                settle(message, MessageOutcome::Unknown, at_ms);
                 changed = true;
             }
         }
@@ -651,11 +681,7 @@ impl MessageJournal {
             if (retired.contains(&message.sender_id) || retired.contains(&message.recipient_id))
                 && !message.outcome.terminal()
             {
-                message.outcome = MessageOutcome::Unknown;
-                message.outcome_history.push(OutcomeTransition {
-                    outcome: MessageOutcome::Unknown,
-                    at_ms,
-                });
+                settle(message, MessageOutcome::Unknown, at_ms);
                 changed = true;
             }
         }
@@ -691,11 +717,7 @@ impl MessageJournal {
             if (message.sender_id == participant_id || message.recipient_id == participant_id)
                 && !message.outcome.terminal()
             {
-                message.outcome = MessageOutcome::Unknown;
-                message.outcome_history.push(OutcomeTransition {
-                    outcome: MessageOutcome::Unknown,
-                    at_ms,
-                });
+                settle(message, MessageOutcome::Unknown, at_ms);
             }
         }
         validate_candidate(&candidate, self.limits)
@@ -729,19 +751,14 @@ impl MessageJournal {
                 || retired.contains(message.recipient_id.as_str()))
                 && !message.outcome.terminal()
             {
-                message.outcome = MessageOutcome::Unknown;
-                message.outcome_history.push(OutcomeTransition {
-                    outcome: MessageOutcome::Unknown,
-                    at_ms,
-                });
+                settle(message, MessageOutcome::Unknown, at_ms);
             }
         }
         validate_candidate(&candidate, self.limits)
     }
 
     /// Returns a `TraceDeletionReady` token only after the retirement tombstone
-    /// and every trace record needed by surviving participants are durable. Its
-    /// revision is computed over the affected message histories and receipts.
+    /// and every trace record needed by surviving participants are durable.
     pub fn trace_deletion_ready(
         &self,
         participant_id: &str,
@@ -838,6 +855,31 @@ fn validate_draft(draft: &MessageDraft) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The outcome an entry still unsettled at its deadline is given: `refused`
+/// when its dispatch never started, and `unknown` when the text may have been
+/// sent.
+fn expired_outcome(message: &MessageRecord) -> MessageOutcome {
+    if message.outcome == MessageOutcome::Pending && message.undispatched {
+        MessageOutcome::Refused
+    } else {
+        MessageOutcome::Unknown
+    }
+}
+
+/// Every outcome change ends the window in which
+/// `undispatched` means anything, so it is cleared here.
+fn settle(message: &mut MessageRecord, outcome: MessageOutcome, at_ms: u64) {
+    message.undispatched = false;
+    message.outcome = outcome;
+    message
+        .outcome_history
+        .push(OutcomeTransition { outcome, at_ms });
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn outcome_deadline_reached(created_at_ms: u64, evidence_at_ms: u64) -> bool {
     created_at_ms
         .checked_add(MESSAGE_OUTCOME_DEADLINE.as_millis() as u64)
@@ -898,6 +940,7 @@ fn validate_file(file: &MessageFile, limits: MessageJournalLimits) -> anyhow::Re
             || !message_ids.insert(message.message_id.as_str())
             || !valid_projection_secret(&message.projection_secret)
             || !history_is_valid
+            || (message.undispatched && message.outcome != MessageOutcome::Pending)
             || ((retired.contains(message.sender_id.as_str())
                 || retired.contains(message.recipient_id.as_str()))
                 && !message.outcome.terminal())

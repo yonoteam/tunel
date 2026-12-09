@@ -60,8 +60,6 @@ pub fn system_clock() -> Clock {
     Arc::new(Instant::now)
 }
 
-/// The daemon's app settings: the launcher, the public port range, and the
-/// clock.
 #[derive(Clone)]
 pub struct AppConfig {
     pub launcher: Arc<dyn AppLauncher>,
@@ -158,6 +156,7 @@ pub struct OpenRequest {
 pub struct Opened {
     pub name: String,
     pub port: u16,
+    pub from_manifest: bool,
     /// Whether this open started the process, so the phone must reload the
     /// frame.
     pub started: bool,
@@ -331,7 +330,6 @@ impl AppSupervisor {
         }
     }
 
-    /// Opens the app `req` names, for the open reserved as `generation`.
     pub fn open(
         &self,
         generation: u64,
@@ -386,7 +384,7 @@ impl AppSupervisor {
         }
     }
 
-    /// Called when `tunneld` could not relay `port`. Stops the app holding it.
+    /// Called when `tunneld` could not relay `port`.
     pub fn relay_failed(&self, port: u16) {
         let instance = take_for_stop(&mut lock(&self.inner.state), |r| r.public_port == port);
         if let Some(instance) = instance {
@@ -394,7 +392,6 @@ impl AppSupervisor {
         }
     }
 
-    /// Stops the running app once the disconnect deadline has passed.
     pub fn tick(&self) {
         let now = (self.inner.clock)();
         let instance = {
@@ -572,8 +569,6 @@ impl Inner {
         let unit = unit_for_port(port);
         self.still_live(generation)?;
 
-        // The same app is still running, so it is reused and assigned to this
-        // opener.
         let reusable = lock(&self.state)
             .running
             .as_ref()
@@ -611,6 +606,7 @@ impl Inner {
                         name: spec.name,
                         port,
                         started: false,
+                        from_manifest: spec.from_manifest,
                     });
                 }
             }
@@ -746,6 +742,7 @@ impl Inner {
             name: spec.name,
             port,
             started: true,
+            from_manifest: spec.from_manifest,
         })
     }
 
@@ -768,8 +765,6 @@ impl Inner {
         }
     }
 
-    /// Stops `instance` on a thread of its own, if it is still the running
-    /// app when the open lock is free.
     fn hand_stop(self: &Arc<Self>, instance: u64, why: &'static str) {
         let inner = self.clone();
         std::thread::spawn(move || {
@@ -904,7 +899,6 @@ mod tests {
         (app, calls)
     }
 
-    /// Lists `listed`; a stop of any unit in `failing` fails.
     struct SweepApps {
         base: PathBuf,
         listed: Vec<String>,

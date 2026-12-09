@@ -663,40 +663,24 @@ impl Link {
 
     /// Waits until the control plane closes this connection, or for `budget`.
     /// See [`SETTLE_TIMEOUT`] for why the wait exists.
-    ///
-    /// It uses `poll`, not a read: another thread reads the inbound half of
-    /// this socket, and a read here would consume an operator's message.
-    /// The event `POLLRDHUP` reports the peer's close without reading from the stream.
     fn settle(&mut self, budget: Duration) {
         let Some(sock) = self.sock.as_ref() else {
             return;
         };
-        let mut fd = libc::pollfd {
-            fd: sock.as_raw_fd(),
-            events: libc::POLLRDHUP,
-            revents: 0,
-        };
-        let ms = budget.as_millis().min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: one initialised `pollfd` describing a descriptor this
-        // `Link` owns for the duration of the call.
-        unsafe {
-            libc::poll(&mut fd, 1, ms);
-        }
+        poll_rdhup(
+            sock,
+            budget.as_millis().min(i32::MAX as u128) as libc::c_int,
+        );
     }
 }
 
-/// Whether the peer has closed its end of `sock`.
+/// Polls `sock` for the peer's close for up to `ms`, and returns `poll`'s
+/// result with the events it reported.
 ///
-/// The check is a zero-timeout `poll` that reads nothing, because another
-/// thread reads the inbound half of this socket and a read here would consume
-/// an operator's message. The event `POLLRDHUP` reports the peer's close without reading.
-/// The events `POLLHUP`, `POLLERR` and `POLLNVAL` are reported whether or not requested,
-/// and each means the connection is no longer usable.
-///
-/// A `poll` that fails or reports nothing counts as connected. Being wrong in
-/// that direction costs one redial interval, and the opposite error would drop
-/// a working connection.
-fn peer_hung_up(sock: &UnixStream) -> bool {
+/// It uses `poll`, not a read: another thread reads the inbound half of this
+/// socket, and a read here would consume an operator's message. The event
+/// `POLLRDHUP` reports the peer's close without reading from the stream.
+fn poll_rdhup(sock: &UnixStream, ms: libc::c_int) -> (libc::c_int, libc::c_short) {
     let mut fd = libc::pollfd {
         fd: sock.as_raw_fd(),
         events: libc::POLLRDHUP,
@@ -704,11 +688,23 @@ fn peer_hung_up(sock: &UnixStream) -> bool {
     };
     // SAFETY: one initialised `pollfd` describing a descriptor the caller owns
     // for the duration of the call.
-    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    let ready = unsafe { libc::poll(&mut fd, 1, ms) };
+    (ready, fd.revents)
+}
+
+/// Whether the peer has closed its end of `sock`, by a zero-timeout
+/// [`poll_rdhup`]. The events `POLLHUP`, `POLLERR` and `POLLNVAL` are reported
+/// whether or not requested, and each means the connection is no longer usable.
+///
+/// A `poll` that fails or reports nothing counts as connected. Being wrong in
+/// that direction costs one redial interval, and the opposite error would drop
+/// a working connection.
+fn peer_hung_up(sock: &UnixStream) -> bool {
+    let (ready, revents) = poll_rdhup(sock, 0);
     if ready <= 0 {
         return false;
     }
-    fd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 /// Reads one connection's inbound messages and passes them to the harness
@@ -1338,7 +1334,7 @@ fn main() -> anyhow::Result<()> {
             serve_mcp_relay(listener, Arc::clone(&link), waiters);
         }
     }
-    // Logs the starting model. A launch uses the harness's default and a
+    // A launch uses the harness's default and a
     // relaunch uses the operator's last choice, and nothing else on the shim
     // side records which of the two happened.
     if let Some(harness_model) = start_args.harness_model.as_deref() {

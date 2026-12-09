@@ -77,7 +77,6 @@ async function waitForAppFrame(
   await screen.waitForSelector(FRAME, 45_000);
 }
 
-/** Reopen an app from its row in the explorer. */
 function tapEntry(screen: Screen, entry: string): () => Promise<void> {
   return async () => {
     await screen.waitForSelector(`[data-entry="${entry}"]`);
@@ -169,7 +168,7 @@ runIf('app-tap-opens-manifest: tapping tunel-app.toml opens the folder as an app
     expect(await screen.page.locator(FRAME).getAttribute('src')).toBe(src);
     await screen.waitForFrameText(FRAME, 'VISITS-2', 45_000);
     await screen.shot('app-tap-opens-manifest-reopened');
-  }, { appPorts: 4, framableAppPorts: true });
+  }, { appPorts: 4, framableAppPorts: true }, { device: 'iPhone XR' });
 }, 180_000);
 
 runIf('app-tap-opens-html: tapping a page with no manifest opens it as an app, painted in its frame', async () => {
@@ -197,7 +196,7 @@ runIf('app-tap-opens-html: tapping a page with no manifest opens it as an app, p
     expect(await screen.page.locator('[data-app-switch]').isChecked()).toBe(true);
     await screen.assertNoOverflow();
     await screen.shot('app-tap-opens-html');
-  }, { appPorts: 4, framableAppPorts: true });
+  }, { appPorts: 4, framableAppPorts: true }, { device: 'iPhone XR' });
 }, 180_000);
 
 runIf('app-source-keeps-state: an answer typed in the app is still there after the App switch goes off and on; Back stops the app', async () => {
@@ -272,7 +271,7 @@ runIf('app-source-keeps-state: an answer typed in the app is still there after t
     expect(await screen.count(FRAME)).toBe(0);
     expect(await screen.count('[data-app-source-pane]')).toBe(0);
     await screen.waitFor(async () => appsIn(stack, folder) === 0, 'the app process to be gone');
-  }, { appPorts: 4, framableAppPorts: true });
+  }, { appPorts: 4, framableAppPorts: true }, { device: 'iPhone XR' });
 }, 180_000);
 
 /** The generated page reports the previous `localStorage` mark and replaces it
@@ -347,7 +346,7 @@ test('app-reclaimed-origin-is-empty: a full range gives the least recently opene
     expect(three.port).toBe(one.port);
     // Port reuse must not expose the previous folder’s storage.
     expect(three.read).toBe('MARK-EMPTY');
-  }, { appPorts: 2, framableAppPorts: true });
+  }, { appPorts: 2, framableAppPorts: true }, { device: 'iPhone XR' });
 }, 240_000);
 
 /** Generate neighboring path links through a resident reply. Their negative
@@ -397,13 +396,10 @@ async function twoLinkedLines(
 
 type Box = { x: number; y: number; width: number; height: number };
 
-/** The path field is populated only when the read response arrives through
- * `openPathLink` in `model/navigation.ts`. The explorer shell appears earlier
- * with no path and a loading state. Wait for reader mode so a full-gate run
- * cannot read an intermediate empty field. */
+/** The one open route draws a reply’s file in the editor. Wait until that
+ * screen replaces the conversation before reading its path field. */
 async function tapAndRead(screen: Screen, x: number, y: number): Promise<string> {
   await screen.page.touchscreen.tap(x, y);
-  // A file opened from a reply is in the editor.
   await screen.waitForSelector('[data-editor-screen]');
   return screen.page.locator('[data-file-path]').inputValue();
 }
@@ -422,7 +418,7 @@ runIf('path-links-neighbours: the lower of two neighbouring path links answers i
     ))
       .toBe('pages/notes.md');
     await screen.waitForText('NOTES-FIXTURE-MARK');
-  });
+  }, {}, { device: 'iPhone XR' });
 }, 120_000);
 
 // Only a path link’s visible label receives pointer events. The upper link’s
@@ -433,7 +429,7 @@ runIf('path-links-neighbours-upper: a tap on the upper link\'s own words opens t
     const { words } = await twoLinkedLines(stack, screen);
     expect(await tapAndRead(screen, words.x + words.width / 2, words.y + words.height / 2))
       .toBe('serve-app/server.mjs');
-  });
+  }, {}, { device: 'iPhone XR' });
 }, 120_000);
 
 // A reply’s page link must open the app with its switch on and return to the
@@ -469,5 +465,5 @@ runIf('path-link-opens-app: a path link to a page opens it as the app, with the 
     expect(await screen.count(FRAME)).toBe(0);
     expect(await screen.count('[data-files-shell]')).toBe(0);
     await screen.waitFor(async () => appsIn(stack, folder) === 0, 'the app process to be gone');
-  }, { appPorts: 4, framableAppPorts: true });
+  }, { appPorts: 4, framableAppPorts: true }, { device: 'iPhone XR' });
 }, 180_000);

@@ -1,9 +1,11 @@
 /**
  * Match the removal confirmation's sheet, scrim, backdrop dismissal and button
- * row so confirmations remain consistent. State visibly that files are
- * untouched, as in the removal sheet, to address concern about losing work.
+ * row so confirmations remain consistent. What compacting does, and that
+ * files and the transcript remain, is behind the sheet's ?: the operator
+ * knows what compacting is.
  */
-import { dismissible, el } from './parts.js';
+import { dismissible, el, helpButton, helpRow, sheetWrap, withToneIcon } from './parts.js';
+import { compactSheetLine, COMPACT_SHEET_SENTENCE } from '../model/server-words.js';
 import { noNumberReason } from './gauge.js';
 import type { CompactStatus } from '../model/types.js';
 import type { ModelRow } from './types.js';
@@ -16,32 +18,16 @@ function thousands(n: number): string {
  *  fix a harness that reports usage without a window size. */
 function unknownSentence(row: ModelRow | undefined): string {
   return noNumberReason(row) === 'no-window'
-    ? 'No percentage — the harness didn’t say how large its context is.'
-    : 'Unknown. Restart the session to see it.';
+    ? 'Context size unknown.'
+    : COMPACT_SHEET_SENTENCE.unknown;
 }
 
 /** The status text gives each outcome its own sentence. In particular, `busy` means nothing
  *  was attempted and retrying after the turn can succeed. */
 export function compactStatusText(s: CompactStatus): string {
-  if (s.state === 'pending') return 'Compacting… this can take a minute.';
-  if (s.state === 'unacknowledged') {
-    return 'No answer — it may not have compacted.';
-  }
-  switch (s.result) {
-    case 'compacted':
-      return 'Compacted. The conversation continues from a summary.';
-    case 'busy':
-      return 'Busy mid-turn — try again in a moment.';
-    case 'unanswered':
-      return 'The session didn’t answer. Restart it, then try again.';
-    case 'refused':
-    case 'failed':
-      // Preserve actionable harness detail, such as Claude's
-      // "Not enough messages to compact.", instead of a generic failure.
-      return s.detail ?? 'Compacting failed.';
-    default:
-      return `Failed (${s.result ?? 'unknown'}).`;
-  }
+  if (s.state === 'pending') return COMPACT_SHEET_SENTENCE.compacting;
+  if (s.state === 'unacknowledged') return compactSheetLine('unanswered', '').line;
+  return compactSheetLine(s.result ?? '', s.detail ?? '').line;
 }
 
 /** The status class treats `busy` as informational: nothing was lost and the operator can retry. */
@@ -51,6 +37,13 @@ export function compactStatusClass(s: CompactStatus): string {
   if (s.result === 'compacted') return 'is-ok';
   if (s.result === 'busy') return 'is-pending';
   return 'is-halt';
+}
+
+/** A request awaiting its answer, also past the server's deadline, while the
+ *  resident runs. A resident that stopped is compacting nothing, and a request
+ *  it never answered must not hold the button. */
+export function isCompacting(status: CompactStatus | undefined, row: ModelRow | undefined): boolean {
+  return status?.state === 'pending' && (row === undefined || row.state === 'running');
 }
 
 export interface CompactSheetView {
@@ -71,17 +64,18 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
   const { row, status } = v;
   const pct = row?.context_pct;
 
-  const wrap = el('div', { className: 'sheetwrap' });
-  wrap.setAttribute('data-compact-wrap', '');
-  // A click bubbling from inside the sheet must not dismiss it.
-  wrap.addEventListener('click', (ev) => { if (ev.target === wrap) h.onCloseCompact(); });
+  const wrap = sheetWrap('data-compact-wrap', () => h.onCloseCompact());
 
   const sheet = el('div', { className: 'sheet' });
   sheet.setAttribute('data-compact-sheet', v.modelId);
   sheet.setAttribute('role', 'dialog');
   sheet.setAttribute('aria-modal', 'true');
 
-  sheet.appendChild(el('h3', {}, pct !== undefined ? `Context: ${pct}% used` : 'Context'));
+  const help = helpButton({
+    about: 'Context',
+    text: 'Compacting replaces the conversation with a summary. Files and this transcript remain.',
+  });
+  sheet.append(helpRow(el('h3', {}, pct !== undefined ? `Context: ${pct}% used` : 'Context'), help), help.text);
 
   if (pct !== undefined && row?.context_used !== undefined && row?.context_window !== undefined) {
     sheet.appendChild(el('p', { className: 'hint' },
@@ -93,14 +87,9 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
   }
 
   const canCompact = v.canCompact ?? true;
-  if (canCompact) {
-    sheet.appendChild(el('p', {},
-      'Compacting asks the model to write a summary of the conversation so far and carry on from that summary. Detail is lost.'));
-    sheet.appendChild(el('p', {},
-      'Your files are untouched, and this transcript stays exactly as it is.'));
-  } else {
+  if (!canCompact) {
     const unavailable = el('p', { className: 'hint' },
-      'Context usage is available, but no measured compaction action is available for this native task.');
+      COMPACT_SHEET_SENTENCE.unsupported);
     unavailable.setAttribute('data-compaction-unavailable', '');
     sheet.appendChild(unavailable);
   }
@@ -109,13 +98,16 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
   // infer a threshold from usage alone.
   if (row?.context_threshold_pct !== undefined) {
     const t = el('p', { className: 'hint' },
-      `This session compacts itself at about ${row.context_threshold_pct}%, so there is no hurry.`);
+      `Compacts itself at about ${row.context_threshold_pct}%.`);
     t.setAttribute('data-context-threshold', String(row.context_threshold_pct));
     sheet.appendChild(t);
   }
 
-  if (status) {
+  const compacting = isCompacting(status, row);
+  // While compacting, the button itself says so and no line is drawn.
+  if (status && status.state !== 'pending') {
     const line = el('div', { className: `statusbanner ${compactStatusClass(status)}` });
+    withToneIcon(line);
     line.setAttribute('data-compact-status', status.state);
     if (status.result !== undefined) line.setAttribute('data-compact-result', status.result);
     line.setAttribute('role', 'status');
@@ -126,17 +118,18 @@ export function renderCompactSheet(v: CompactSheetView, h: CompactSheetHandlers)
     if (!red || dismissible(line, key)) sheet.appendChild(line);
   }
 
-  const no = el('button', { className: 'btn btn--wide' }, 'Not now') as HTMLButtonElement;
+  const no = el('button', { className: 'btn btn--wide' }, 'Cancel') as HTMLButtonElement;
   no.setAttribute('data-compact-no', '');
   no.addEventListener('click', () => h.onCloseCompact());
   sheet.appendChild(no);
   if (canCompact && h.onCompact) {
     // Use the accent color to distinguish compaction, which loses context detail
     // but deletes no server files, from destructive removal.
-    const yes = el('button', { className: 'btn btn--wide btn--accent' }, 'Compact') as HTMLButtonElement;
+    const yes = el('button', { className: 'btn btn--wide btn--accent' },
+      compacting ? COMPACT_SHEET_SENTENCE.compacting : 'Compact') as HTMLButtonElement;
     yes.setAttribute('data-compact-yes', '');
     // Prevent a second request from compacting an already summarised conversation.
-    yes.disabled = status?.state === 'pending';
+    yes.disabled = compacting;
     yes.addEventListener('click', () => h.onCompact!(v.modelId));
     sheet.appendChild(yes);
   }

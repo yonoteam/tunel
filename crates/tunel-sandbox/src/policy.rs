@@ -161,8 +161,6 @@ pub fn decode_path(word: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// The path must be absolute with no empty, `.` or `..` component or trailing
-/// slash, except for `/` itself.
 fn check_normal(path: &Path) -> Result<(), String> {
     let b = path.as_os_str().as_bytes();
     if b.first() != Some(&b'/') {
@@ -195,7 +193,6 @@ fn word_of(d: &Directive) -> (&'static str, Vec<&Path>) {
     }
 }
 
-/// The rendered policy preserves directive order with the version line first.
 pub fn render(directives: &[Directive]) -> String {
     let mut out = format!("{HEADER} {INTERFACE_VERSION}\n");
     for d in directives {
@@ -211,8 +208,7 @@ pub fn render(directives: &[Directive]) -> String {
 }
 
 /// The parser requires the directive syntax produced by [`render`] and the
-/// restrictions checked by [`validate`]. Empty lines and lines starting with
-/// `#` are allowed.
+/// restrictions checked by [`validate`].
 pub fn parse(text: &str) -> Result<Vec<Directive>, PolicyError> {
     let mut seen_header = false;
     let mut out: Vec<(usize, Directive)> = Vec::new();

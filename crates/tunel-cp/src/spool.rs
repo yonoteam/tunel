@@ -62,7 +62,7 @@ impl Spool {
         &self.path
     }
 
-    /// Clears the loss counters. Call it only after the loss has been reported
+    /// Call it only after the loss has been reported
     /// to the control plane, because until then the counters are its only
     /// record.
     pub fn forget_losses(&mut self) {
@@ -90,8 +90,6 @@ impl Spool {
         Ok(self.file.as_mut().expect("just opened"))
     }
 
-    /// Appends one line, or counts it as lost.
-    ///
     /// A full spool drops the *newest* record. The records already held are
     /// the start of the same outage and give the context the later ones
     /// continue from, so dropping from the front would leave a transcript that
@@ -134,8 +132,6 @@ impl Spool {
         Ok(text)
     }
 
-    /// Removes the file when it holds nothing.
-    ///
     /// Called at shim exit. Under systemd the spool is on the unit's private
     /// tmpfs and is removed with it. Outside systemd nothing else removes it,
     /// so without this call every `--no-systemd` run and every test would leave

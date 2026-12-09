@@ -54,7 +54,6 @@ runIf('live dictation fits and records from a genuine WebKit tap at iPhone metri
         fill: getComputedStyle(mic).backgroundColor, ringAnimation: ring.animationName, ringContent: ring.content,
       };
     });
-    // Recording is the button's fill and pulsing ring. No words say it.
     expect(live.text).toBe('');
     expect(live.statusHeight).toBe(0);
     expect(live.rowHeight).toBeCloseTo(52, 0);
@@ -185,7 +184,7 @@ runIf('the editor microphone records on a tap and types at the caret without foc
     await screen.page.locator('.edit-bar [data-dictate]:not([data-recording]):not([data-dictation-busy])')
       .waitFor({ timeout: ACTION_TIMEOUT });
     expect(await inEditor()).toBe(false);
-    expect(await screen.text()).not.toContain('Phone dictation');
+    expect(await screen.text()).not.toContain('Dictation: typos');
     expect(await screen.computed('.edit-bar [data-dictate]', 'background-color')).toBe(restingFill);
     expect(live.barHeight).toBeLessThanOrEqual(73);
     await screen.assertNoOverflow();

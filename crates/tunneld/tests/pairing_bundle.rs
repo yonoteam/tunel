@@ -30,7 +30,6 @@ fn the_qr_payload_carries_no_ca_fingerprint() {
         !payload.contains("ca_fingerprint"),
         "the QR still carries a fingerprint nothing checks: {payload}"
     );
-    // An explicitly populated fingerprint must also be omitted on serialization.
     let mut carried = bundle();
     carried.ca_fingerprint = Some("cd".repeat(32));
     assert!(!carried.to_qr_payload().contains("ca_fingerprint"));

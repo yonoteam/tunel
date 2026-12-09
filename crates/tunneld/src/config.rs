@@ -124,18 +124,12 @@ impl Config {
         if cfg.preview_socket.is_none() {
             cfg.preview_socket = Some(proto::preview::default_socket_beside(&cfg.unix_socket));
         }
-        if cfg.wg_helper_socket.is_none() {
-            cfg.wg_helper_socket = Some(default_wg_helper_socket_beside(&cfg.unix_socket));
-        }
-        if cfg.admin_socket.is_none() {
-            cfg.admin_socket = Some(default_admin_socket_beside(&cfg.unix_socket));
-        }
+        cfg.wg_helper_socket = Some(cfg.wg_helper_socket_path());
+        cfg.admin_socket = Some(cfg.admin_socket_path());
         Ok(cfg)
     }
 
-    /// The function applies the same default to configs constructed in code as
-    /// to loaded files. Tests construct `Config` directly and bypass
-    /// [`Config::load`].
+    /// Tests construct `Config` directly and bypass [`Config::load`].
     pub fn wg_helper_socket_path(&self) -> PathBuf {
         self.wg_helper_socket
             .clone()
@@ -149,9 +143,8 @@ impl Config {
         origin_of(&self.https_listen, &self.wg.subnet_base)
     }
 
-    /// The function applies the same default to configs constructed in code as
-    /// to loaded files. Reading the raw field would skip the desk listener in
-    /// tests that bypass [`Config::load`].
+    /// Reading the raw field would skip the desk listener in tests that bypass
+    /// [`Config::load`].
     pub fn admin_socket_path(&self) -> PathBuf {
         self.admin_socket
             .clone()

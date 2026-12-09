@@ -1,28 +1,27 @@
-import { backLabel, el, relativeTime } from './parts.js';
+import { backLabel, dismissible, el, FOLDER_D, helpButton, LOADING, message, helpRow, helpSlot, pathIcon, relativeTime, unfold, type Unfolding } from './parts.js';
+import { EXPLAIN_LEAD } from '../model/trace-words.js';
 import type { Handlers, BrowseView, Harness, LaunchModelsView, LaunchOn, LaunchRow, Provider } from './types.js';
 import { mountWheel, type Wheel } from './model-wheel.js';
 import { openingId, orderWheel } from '../model/launch-models.js';
-import { folderBasename, predictDefaultName } from '../model/default-name.js';
+import { folderBasename, MAX_RESIDENT_NAME_CHARS, predictDefaultName } from '../model/default-name.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
+/** The picker's own words. Its hints and the launch buttons draw these. */
+export const LAUNCH_WORDS = {
+  title: 'New resident',
+  chooseHarness: 'Choose a harness.',
+  folderLabel: 'Folder name',
+  create: 'Create and launch',
+} as const;
 
-/** The icon helper uses the SVG namespace. The HTML `el` helper cannot create rendering SVG nodes. */
-function icon(paths: string[], className = 'i'): SVGElement {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('class', className);
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  for (const d of paths) {
-    const p = document.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', d);
-    svg.appendChild(p);
-  }
-  return svg;
+/** A launch button that cannot start yet. It is blocked with aria-disabled so a
+ *  tap still reaches it and can say why. */
+function setBlocked(b: HTMLButtonElement, blocked: boolean): void {
+  if (blocked) b.setAttribute('aria-disabled', 'true');
+  else b.removeAttribute('aria-disabled');
 }
 
-const chevronIcon = () => icon(['M9 5l7 7-7 7'], 'i chev');
-const folderIcon = () =>
-  icon(['M3 7.5A1.5 1.5 0 014.5 6h4.2l2 2.4h8.8A1.5 1.5 0 0121 9.9V18a1.5 1.5 0 01-1.5 1.5h-15A1.5 1.5 0 013 18z'], 'i fold');
+const chevronIcon = () => pathIcon(['M9 5l7 7-7 7'], 'i chev');
+const folderIcon = () => pathIcon([FOLDER_D], 'i fold');
 
 /** The control plane validates joined paths. A malformed join cannot bypass
  *  its root boundary. */
@@ -30,8 +29,8 @@ function childPath(path: string, name: string): string {
   return path.endsWith('/') ? `${path}${name}` : `${path}/${name}`;
 }
 
-/** Label the browse root `~` for brevity because the full path is shown
- *  separately. For paths outside that root, display a single crumb rather than
+/** Label the browse root `~` for brevity. The picker shows no absolute
+ *  path: the operator reads where they are from the crumbs. For paths outside that root, display a single crumb rather than
  *  infer ancestry. The server remains authoritative for reachable paths. */
 export function crumbsFor(path: string, root: string): { label: string; path: string }[] {
   // Keep `/` as the root crumb, but strip trailing slashes from other roots.
@@ -85,7 +84,7 @@ function dirRow(
   if (e.sessions > 0) {
     const pill = el('span', { className: 'statepill is-live' });
     pill.appendChild(el('span', { className: 'dot' }));
-    pill.appendChild(el('span', {}, `${e.sessions} session${e.sessions === 1 ? '' : 's'} running`));
+    pill.appendChild(el('span', {}, `${e.sessions} resident${e.sessions === 1 ? '' : 's'} running`));
     parts.push(pill);
   }
   if (e.modified > 0) {
@@ -114,8 +113,10 @@ export function validateFolderName(name: string, taken: string[]): { ok: boolean
   return { ok: true, hint: '' };
 }
 
-/** The resident name limit matches the control plane's limit in Unicode scalar values. */
-export const MAX_RESIDENT_NAME_LENGTH = 80;
+export const MAX_RESIDENT_NAME_LENGTH = MAX_RESIDENT_NAME_CHARS;
+
+/** What the ? beside the name field says while a name is too long. */
+export const NAME_LIMIT = `A name can have at most ${MAX_RESIDENT_NAME_LENGTH} characters.`;
 
 /** JavaScript strings are UTF-16. Array iteration counts an unpaired
  *  surrogate as one scalar-looking item too, so reject malformed pairs before
@@ -136,22 +137,24 @@ function hasUnpairedSurrogate(value: string): boolean {
 
 /** Mirror server validation for immediate feedback without replacing it. Blank
  *  names are valid: the server chooses a name based on the launch folder. */
-export function validateResidentName(name: string, taken: readonly string[]): { ok: boolean; hint: string } {
+export function validateResidentName(
+  name: string, taken: readonly string[],
+): { ok: boolean; hint: string; tooLong?: true } {
   const n = name.trim();
   if (n === '') return { ok: true, hint: '' };
   if (hasUnpairedSurrogate(n)) {
     return { ok: false, hint: 'That name has an invalid character.' };
   }
+  // The limit itself is behind the ? beside the field (`NAME_LIMIT`).
   if ([...n].length > MAX_RESIDENT_NAME_LENGTH) {
-    return { ok: false, hint: `A resident name can be at most ${MAX_RESIDENT_NAME_LENGTH} characters.` };
+    return { ok: false, hint: 'That name is too long.', tooLong: true };
   }
   if (taken.includes(n)) return { ok: false, hint: `“${n}” is already used. Pick another name.` };
   return { ok: true, hint: '' };
 }
 
-/** The Ollama option runs Codex using an Ollama-served model. */
 const HARNESS_CHOICES: { harness: Harness; provider?: Provider; label: string }[] = [
-  { harness: 'claude-code', label: 'Claude Code' },
+  { harness: 'claude-code', label: 'Claude' },
   { harness: 'codex', label: 'Codex' },
   { harness: 'codex', provider: 'ollama', label: 'Ollama' },
 ];
@@ -209,7 +212,7 @@ function drawLaunchModels(
     slot.appendChild(hint);
     return hint;
   };
-  if (v.state === 'asking') line('Loading…');
+  if (v.state === 'asking') line(LOADING);
   else if (v.state === 'refused') line(v.sentence).setAttribute('data-launch-models-refused', '');
   // Empty Claude Code and Codex offers still permit launch on the harness default.
   else if (ollama) {
@@ -228,8 +231,6 @@ interface LaunchComposition {
   harnessHint: HTMLElement;
   harnessInputs: HTMLInputElement[];
   coordinatorInput: HTMLInputElement;
-  helpButton: HTMLButtonElement;
-  helpContent: HTMLElement;
   launchHere: HTMLButtonElement;
   createLaunch: HTMLButtonElement;
 }
@@ -240,22 +241,7 @@ function launchComposition(asks: boolean): LaunchComposition {
   const dock = el('div', { className: 'dock launch-dock' });
   const heading = el('div', { className: 'launch-heading' });
   heading.appendChild(el('h3', {}, 'Launch options'));
-  const helpButton = el('button', { className: 'launch-help' }, '?') as HTMLButtonElement;
-  helpButton.type = 'button';
-  helpButton.setAttribute('data-launch-help', '');
-  helpButton.setAttribute('aria-label', 'Launch option help');
-  helpButton.setAttribute('aria-expanded', 'false');
-  helpButton.setAttribute('aria-controls', 'launch-help-content');
-  heading.appendChild(helpButton);
   dock.appendChild(heading);
-
-  const helpContent = el('div', { className: 'launch-help-content' });
-  helpContent.id = 'launch-help-content';
-  helpContent.setAttribute('data-launch-help-content', '');
-  helpContent.setAttribute('role', 'note');
-  helpContent.hidden = true;
-  helpContent.textContent = 'A coordinator can message other residents.';
-  dock.appendChild(helpContent);
 
   // An empty name delegates naming to the server. The placeholder predicts it.
   const residentField = el('label', { className: 'launch-field-label' }, 'Name (optional)');
@@ -263,8 +249,11 @@ function launchComposition(asks: boolean): LaunchComposition {
   residentInput.setAttribute('data-resident-name', '');
   residentInput.setAttribute('aria-label', 'Name (optional)');
   residentInput.maxLength = 2 * MAX_RESIDENT_NAME_LENGTH;
-  residentField.appendChild(residentInput);
-  dock.appendChild(residentField);
+  // The ? beside the field is there while the name is too long.
+  const nameLimit = helpButton({ about: 'Name', text: NAME_LIMIT });
+  residentField.appendChild(helpRow(residentInput, nameLimit));
+  helpSlot(nameLimit).hidden = true;
+  dock.append(residentField, nameLimit.text);
   const residentHint = el('div', { className: 'hint' });
   residentHint.setAttribute('data-resident-name-hint', '');
   residentHint.setAttribute('aria-live', 'polite');
@@ -294,7 +283,7 @@ function launchComposition(asks: boolean): LaunchComposition {
     harnessInputs.push(input);
   }
   dock.appendChild(harnessGroup);
-  const harnessHint = el('div', { className: 'hint' }, 'Choose a harness.');
+  const harnessHint = el('div', { className: 'hint' });
   harnessHint.setAttribute('data-launch-harness-hint', '');
   harnessHint.setAttribute('aria-live', 'polite');
   dock.appendChild(harnessHint);
@@ -310,17 +299,18 @@ function launchComposition(asks: boolean): LaunchComposition {
   const coordinatorBox = el('span', { className: 'bulk-row-select' });
   coordinatorBox.append(coordinatorInput, el('span', { className: 'bulk-row-box' }));
   coordinatorLabel.append(coordinatorBox, el('span', {}, 'Coordinator'));
-  dock.appendChild(coordinatorLabel);
+  const coordinatorHelp = helpButton({ about: 'Coordinator', text: 'A coordinator can message other residents.' });
+  dock.append(helpRow(coordinatorLabel, coordinatorHelp), coordinatorHelp.text);
 
   const launchHere = el('button', { className: 'btn btn--wide btn--accent' }, 'Launch here') as HTMLButtonElement;
   launchHere.setAttribute('data-launch-here', '');
-  launchHere.disabled = true;
+  setBlocked(launchHere, true);
   dock.appendChild(launchHere);
 
-  const folderField = el('label', { className: 'launch-field-label' }, 'Folder name (required to create)');
+  const folderField = el('label', { className: 'launch-field-label' }, LAUNCH_WORDS.folderLabel);
   const folderInput = el('input') as HTMLInputElement;
   folderInput.setAttribute('data-new-dir', '');
-  folderInput.setAttribute('aria-label', 'Folder name (required to create)');
+  folderInput.setAttribute('aria-label', LAUNCH_WORDS.folderLabel);
   folderInput.placeholder = 'New folder';
   folderField.appendChild(folderInput);
   dock.appendChild(folderField);
@@ -328,15 +318,23 @@ function launchComposition(asks: boolean): LaunchComposition {
   folderHint.setAttribute('data-new-dir-hint', '');
   folderHint.setAttribute('aria-live', 'polite');
   dock.appendChild(folderHint);
-  const createLaunch = el('button', { className: 'btn btn--wide btn--accent' }, 'Create & launch') as HTMLButtonElement;
+  const createLaunch = el('button', { className: 'btn btn--wide btn--accent' }, LAUNCH_WORDS.create) as HTMLButtonElement;
   createLaunch.setAttribute('data-create-launch', '');
-  createLaunch.disabled = true;
+  setBlocked(createLaunch, true);
   dock.appendChild(createLaunch);
 
   return {
     dock, residentInput, residentHint, folderInput, folderHint, harnessHint, harnessInputs,
-    coordinatorInput, helpButton, helpContent, launchHere, createLaunch,
+    coordinatorInput, launchHere, createLaunch,
   };
+}
+
+let refusalAppearances = 0;
+
+function withUnfold(className: string, u: Unfolding): HTMLElement {
+  const line = el('div', { className });
+  line.appendChild(unfold(u));
+  return line;
 }
 
 export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, now: number = Date.now()): void {
@@ -358,25 +356,25 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     shell.setAttribute('data-browser-shell', '');
     shell.setAttribute('data-loading', String(loading));
 
+    const top = el('div', { className: 'session-top' });
     const back = el('button', { className: 'back-btn' });
     back.replaceChildren(backLabel('Workspaces'));
     back.setAttribute('data-close-browser', '');
-    shell.appendChild(back);
+    top.appendChild(back);
+    const title = el('h2', {}, LAUNCH_WORDS.title);
+    title.style.fontWeight = '600';
+    top.appendChild(title);
+    shell.appendChild(top);
 
-    // Refresh crumbs and path separately so listing changes preserve inputs.
+    // Refresh crumbs separately so listing changes preserve inputs.
     shell.appendChild(el('div', { className: 'crumbs-slot' }));
-
-    const here = el('div', { className: 'browse-path' });
-    here.setAttribute('data-browse-path', '');
-    shell.appendChild(here);
 
     shell.appendChild(el('div', { className: 'error-slot' }));
     shell.appendChild(el('div', { className: 'notice-slot' }));
-    shell.appendChild(el('div', { className: 'banner-slot' }));
     shell.appendChild(el('div', { className: 'entries-slot' }));
 
     if (loading) {
-      const wait = el('div', { className: 'browse-loading' }, 'Loading…');
+      const wait = el('div', { className: 'browse-loading' }, LOADING);
       wait.setAttribute('role', 'status');
       shell.appendChild(wait);
     } else {
@@ -386,7 +384,6 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
   }
 
   const s = shell!;
-  (s.querySelector('[data-browse-path]') as HTMLElement).textContent = view.path;
 
   const crumbsSlot = s.querySelector('.crumbs-slot') as HTMLElement;
   crumbsSlot.replaceChildren();
@@ -417,7 +414,14 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
   const errorSlot = s.querySelector('.error-slot') as HTMLElement;
   errorSlot.replaceChildren();
   if (view.error !== undefined) {
-    const line = el('div', { className: 'browse-error' }, view.error);
+    // The error key names the folder and the server's words, which carry
+    // its refusal word, so a different refusal starts closed.
+    const line = view.errorDetail === undefined
+      ? el('div', { className: 'browse-error' }, view.error)
+      : withUnfold('browse-error', {
+        key: `browse-error:${view.path}:${view.errorDetail}`, message: view.error,
+        lead: EXPLAIN_LEAD['folder-picker'], detail: view.errorDetail,
+      });
     line.setAttribute('data-browse-error', '');
     line.setAttribute('role', 'status');
     errorSlot.appendChild(line);
@@ -425,39 +429,29 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
 
   const noticeSlot = s.querySelector('.notice-slot') as HTMLElement;
   noticeSlot.replaceChildren();
+  // A refusal that repeats word for word is a new appearance once progress or
+  // nothing has been drawn in between, so an earlier dismissal does not hide it.
+  if (view.notice === undefined || view.noticeTone !== 'refusal') noticeSlot.removeAttribute('data-refusal-n');
+  else if (noticeSlot.getAttribute('data-refusal-n') === null) noticeSlot.setAttribute('data-refusal-n', String(++refusalAppearances));
   if (view.notice !== undefined) {
-    const line = el('div', { className: 'browse-notice' }, view.notice);
+    // The browser keeps no launch nonce. A new launch replaces the notice
+    // with its progress line first, so a refusal that repeats word for word
+    // still starts closed.
+    const refusal = view.noticeTone === 'refusal';
+    const words = view.noticeDetail === undefined
+      ? view.notice
+      : unfold({
+        key: `launch:${view.notice}:${view.noticeDetail}`, message: view.notice,
+        lead: EXPLAIN_LEAD['launch-unlisted'], detail: view.noticeDetail,
+      });
+    const line = refusal ? message('halt', words) : el('div', { className: 'browse-notice' });
+    if (!refusal) line.append(words);
     line.setAttribute('data-browse-notice', '');
     line.setAttribute('role', 'status');
-    noticeSlot.appendChild(line);
-  }
-
-  // This counts the current folder, unlike each child entry's `sessions`.
-  // Refresh because another device may launch without navigation on this one.
-  const hereSessions = view.here_sessions ?? 0;
-  const occupiedWorkspace = view.occupied_workspace ?? hereSessions > 0;
-
-  const bannerSlot = s.querySelector('.banner-slot') as HTMLElement;
-  bannerSlot.replaceChildren();
-  if (!loading && occupiedWorkspace) {
-    const banner = el('div', { className: 'banner is-warn' });
-    banner.setAttribute('data-occupied-warning', '');
-    banner.setAttribute('role', 'status');
-    const main = el('div', { className: 'b-main' });
-    // Keep the warning italic and on its own line for phone readability,
-    // as requested by the operator.
-    main.appendChild(el('em', {}, 'This workspace already has a resident.'));
-    banner.appendChild(main);
-    // Offer navigation to session controls only when the resident id is known.
-    if (view.occupant !== undefined) {
-      // Use the banner action class. A full-width flex sibling squeezed the
-      // sentence to a measured 536px height and pushed the listing offscreen.
-      const open = el('button', { className: 'b-act' }, 'Open it');
-      open.setAttribute('data-open-occupant', '');
-      open.onclick = () => h.onOpenModel(view.occupant!);
-      banner.appendChild(open);
-    }
-    bannerSlot.appendChild(banner);
+    if (refusal) {
+      const kept = dismissible(line, `launch:${noticeSlot.getAttribute('data-refusal-n')}:${view.notice}:${view.noticeDetail ?? ''}`);
+      if (kept) noticeSlot.appendChild(kept);
+    } else noticeSlot.appendChild(line);
   }
 
   const entriesSlot = s.querySelector('.entries-slot') as HTMLElement;
@@ -476,8 +470,11 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
     const hint = s.querySelector('[data-new-dir-hint]') as HTMLElement;
     const harnessInputs = Array.from(s.querySelectorAll('[data-harness]')) as HTMLInputElement[];
     const coordinatorInput = s.querySelector('[data-coordinator]') as HTMLInputElement;
-    const helpButton = s.querySelector('[data-launch-help]') as HTMLButtonElement;
-    const helpContent = s.querySelector('[data-launch-help-content]') as HTMLElement;
+    const coordinatorHelp = s.querySelector('[data-help="Coordinator"]') as HTMLButtonElement;
+    const nameLimit = s.querySelector('[data-help="Name"]') as HTMLButtonElement;
+    const closeHelp = (q: HTMLButtonElement): void => {
+      if (q.getAttribute('aria-expanded') === 'true') q.click();
+    };
     const launchHere = s.querySelector('[data-launch-here]') as HTMLButtonElement;
     const createBtn = s.querySelector('[data-create-launch]') as HTMLButtonElement;
     const residentNames = view.resident_names ?? [];
@@ -488,8 +485,7 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       nameInput.value = '';
       for (const input of harnessInputs) input.checked = false;
       coordinatorInput.checked = false;
-      helpContent.hidden = true;
-      helpButton.setAttribute('aria-expanded', 'false');
+      closeHelp(coordinatorHelp);
       s.setAttribute('data-launch-form-path', view.path);
     }
 
@@ -542,7 +538,7 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       // additional success caption because it is already visible in the field.
       const untouched = nameInput.value.trim() === '';
       hint.className = `hint${untouched || ok ? '' : ' is-halt'}`;
-      createBtn.disabled = !canCreate();
+      setBlocked(createBtn, !canCreate());
     };
     const judgeResident = () => {
       // Predict using all known resident names and the new folder name when
@@ -551,17 +547,19 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       const newFolder = nameInput.value.trim();
       const predicted = predictDefaultName(newFolder !== '' ? newFolder : folderBasename(view.path), residentNames);
       residentInput.placeholder = predicted ?? '';
-      const { ok, hint: msg } = validateResidentName(residentInput.value, residentNames);
+      const { ok, hint: msg, tooLong } = validateResidentName(residentInput.value, residentNames);
+      (nameLimit.parentElement as HTMLElement).hidden = tooLong !== true;
+      if (tooLong !== true) closeHelp(nameLimit);
       const untouched = residentInput.value.trim() === '';
-      residentHint.textContent = untouched && predicted !== undefined
-        ? `Leave empty to use “${predicted}”.` : msg;
+      // The placeholder already names the default, so an untouched field says nothing.
+      residentHint.textContent = untouched ? '' : msg;
       residentHint.className = `hint${untouched || ok ? '' : ' is-halt'}`;
       const chosen = selectedHarness();
       const harnessHint = s.querySelector('[data-launch-harness-hint]') as HTMLElement;
-      harnessHint.textContent = !chosen ? 'Choose a harness.' : '';
-      harnessHint.className = 'hint';
-      launchHere.disabled = !canLaunchHere();
-      createBtn.disabled = !canCreate();
+      // The hint is the answer to a tap, so choosing a harness takes it away.
+      if (chosen) { harnessHint.textContent = ''; harnessHint.className = 'hint'; }
+      setBlocked(launchHere, !canLaunchHere());
+      setBlocked(createBtn, !canCreate());
       launchHere.hidden = nothingToRun();
       createBtn.hidden = nothingToRun();
     };
@@ -582,16 +580,18 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       };
     }
     coordinatorInput.onchange = judgeResident;
-    helpButton.onclick = () => {
-      const expanded = helpButton.getAttribute('aria-expanded') !== 'true';
-      helpButton.setAttribute('aria-expanded', String(expanded));
-      helpContent.hidden = !expanded;
-    };
     drawModels();
     judgeFolder();
     judgeResident();
+    const askForHarness = (): boolean => {
+      if (selectedHarness() !== undefined) return false;
+      const t = s.querySelector('[data-launch-harness-hint]') as HTMLElement;
+      t.textContent = LAUNCH_WORDS.chooseHarness;
+      t.className = 'hint is-halt';
+      return true;
+    };
     launchHere.onclick = () => {
-      if (launchHere.disabled) return;
+      if (launchHere.getAttribute('aria-disabled') === 'true') { askForHarness(); return; }
       const harness = selectedHarness();
       if (!harness) return;
       const name = residentInput.value.trim();
@@ -601,7 +601,7 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
       h.onLaunch(view.path, false, harness, name, coordinator, ...(on ? [on] : []));
     };
     createBtn.onclick = () => {
-      if (createBtn.disabled) return;
+      if (createBtn.getAttribute('aria-disabled') === 'true') { askForHarness(); return; }
       const harness = selectedHarness();
       if (!harness) return;
       const on = launchOn();

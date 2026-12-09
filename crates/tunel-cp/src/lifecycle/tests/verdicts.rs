@@ -1,6 +1,6 @@
 use super::*;
 
-/// No refusal word may name two states. A shared word made the app print
+/// A shared word made the app print
 /// "still running" on a row labelled Handed off.
 #[test]
 fn no_refusal_word_covers_two_states() {

@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 import { expect, test, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { renderSession, type SessionState } from '../../src/views/session.js';
+import { type SessionState } from '../../src/views/session.js';
+import { renderSessionFixture as renderSession } from '../helpers/session-fixture.js';
 
 const state: SessionState = {
-  mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null, resume: null, chat: null,
+  mode: 'running', stateWord: 'running', frames: [], stop: null, resume: null, chat: null,
 };
 
 function handlers() {
   return {
-    onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(), onExpandGap: vi.fn(),
+    onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
     onSetNotify: vi.fn(), onOpenBrowser: vi.fn(), onBrowse: vi.fn(), onLaunch: vi.fn(),
     onCloseBrowser: vi.fn(), onResume: vi.fn(), onToggleEdit: vi.fn(), onConfirmForget: vi.fn(),
     onForget: vi.fn(), onApproval: vi.fn(), onDraftChanged: vi.fn(), onDictationTap: vi.fn(),
@@ -31,8 +32,9 @@ test('the action row is Send then a persistent accessible 52px microphone contro
   expect(dictate.type).toBe('button');
   expect(dictate.getAttribute('aria-label')).toBe('Dictate');
   expect(dictate.title).toBe('Dictate');
-  expect(dictate.style.width).toBe('52px');
-  expect(dictate.style.height).toBe('52px');
+  // `.dictate-button` sizes it; the device layer measures the 52px.
+  expect(dictate.classList.contains('dictate-button')).toBe(true);
+  expect(dictate.getAttribute('style')).toBeNull();
   const status = root.querySelector('[data-dictation-status]')!;
   expect(status.getAttribute('role')).toBe('status');
   expect(status.getAttribute('aria-live')).toBe('polite');
@@ -70,7 +72,6 @@ test('a tap is bound once on pointerdown and forwards the stable composer target
   renderSession(root, 'resident-a', state, h);
   const dictate = root.querySelector('[data-dictate]') as HTMLButtonElement;
   dictate.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
-  // Lifting the finger is not a second tap.
   dictate.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
   expect(h.onDictationTap).toHaveBeenCalledTimes(1);
   expect(h.onDictationTap.mock.calls[0]?.[0]).toBe('resident-a');

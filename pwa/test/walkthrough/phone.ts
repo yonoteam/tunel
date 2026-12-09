@@ -109,9 +109,11 @@ export class Phone {
   private restoreAssign: (() => void) | null = null;
   private restoreFetch: (() => void) | null = null;
 
-  /** Override the green "Update installed" duration before `open()`.
+  /** Override the green "Deploy installed" duration before `open()`.
    * An absent override uses the app's constant. */
   installedVisibleMs: number | undefined = undefined;
+  /** Lifetime of a green Stop line; the walkthrough default is long. */
+  stopVisibleMs = 60_000;
 
   /** Assign another phone's storage map before `open()` to reproduce a device reload. */
   storage = new Map<string, string>();
@@ -160,8 +162,7 @@ export class Phone {
     }
   }
 
-  /** Each pairing-code request record holds its send time and settlement.
-   * A null `sentAt` means the request has not been sent. */
+  /** A null `sentAt` means the request has not been sent. */
   private readonly pairRequests: { sentAt: number | null; settled: boolean }[] = [];
 
   /** The counter tracks server-key fetches separately from code requests. A Safari tab makes neither. */
@@ -253,7 +254,7 @@ export class Phone {
   private restoreOn: (() => void) | null = null;
 
   /** Install connection and socket capture, navigation recording and listener
-   * recording before starting the app. Return the paired startup callback.
+   * recording before starting the app.
    * The `restoreOn` callback reverses connection and listener interception after
    * startup, or at disposal if startup never completes. */
   private async prepare(): Promise<(state: Awaited<ReturnType<Conn['pair']>>) => Promise<void>> {
@@ -367,7 +368,9 @@ export class Phone {
       // to this document.
       const loadEditor = () => import('../../src/editor/editor.js');
       this.app = await run(state, keys, this.cache, this.root,
-        this.installedVisibleMs === undefined ? { loadEditor } : { installedVisibleMs: this.installedVisibleMs, loadEditor });
+        { loadEditor,
+          ...(this.installedVisibleMs !== undefined ? { installedVisibleMs: this.installedVisibleMs } : {}),
+          stopVisibleMs: this.stopVisibleMs });
     };
   }
 
@@ -514,6 +517,17 @@ export class Phone {
     return this.cache.frames(channel);
   }
 
+  /** Put `body` in place of the cached record at `seq`, as a build that
+   * could not join a record's parts left it in the cache. The current
+   * server joins every record, so a story cannot get the note from it.
+   * Rebuilt through the cache's public operations, in sequence order. */
+  holdInCache(channel: string, seq: number, body: unknown): void {
+    const held = this.cache.frames(channel);
+    if (!held.some((f) => f.seq === seq)) throw new Error(`the cache holds no record ${seq} on ${channel}`);
+    this.cache.reset(channel);
+    for (const f of held) this.cache.append(f.seq === seq ? { ...f, body } : f);
+  }
+
   /** The helper counts requests across reconnect cache resets to distinguish a fresh
    * finished-row request from a cached row that remains renderable. */
   finishedRequestCount(kind: 'list' | 'ids'): number {
@@ -546,7 +560,8 @@ export class Phone {
       : [];
   }
 
-  private activityRow(modelId: string): Record<string, unknown> | undefined {
+  /** The resident's row as the server last published it, before the app parses it. */
+  activityRow(modelId: string): Record<string, unknown> | undefined {
     return this.activityRows().find((row) => row.id === modelId);
   }
 

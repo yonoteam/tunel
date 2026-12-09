@@ -298,6 +298,7 @@ async fn full_loop_replay_gap_stop_and_range() {
             from_seq: 4,
             to_seq: 5,
             from_part: 0,
+            rid: None,
         })
         .await
         .unwrap();

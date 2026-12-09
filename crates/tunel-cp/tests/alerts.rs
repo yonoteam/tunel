@@ -507,8 +507,6 @@ fn a_later_sweep_and_drain(cp: &tunel_cp::daemon::Cp) {
     tunel_cp::testing::drain_marks_once(cp);
 }
 
-/// Every `resident_exited` notification queued for the phone, with the session
-/// each one is about.
 fn exit_alerts(link: &tunel_cp::testing::CollectedLink) -> Vec<(String, Option<String>)> {
     link.notifications()
         .into_iter()
@@ -1431,7 +1429,6 @@ fn a_mark_the_store_refuses_stays_owed() {
         .notifications()
         .contains(&("trace_store_failed".to_string(), None)));
 
-    // Once the store works, the mark that was held over is written.
     tunel_cp::testing::drain_marks_for(&cp, "proj-aaaa");
     assert_eq!(link.records("stopped").len(), 1);
 }

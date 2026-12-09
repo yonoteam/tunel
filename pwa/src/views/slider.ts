@@ -21,7 +21,15 @@ let captionSeq = 0;
 export function setSlideLabel(track: HTMLElement, label: string): void {
   const text = track.querySelector('.slider-label');
   if (text) text.textContent = label;
-  track.setAttribute('aria-label', `${label} — slide to confirm`);
+  track.setAttribute('aria-label', `${label}. Slide to confirm.`);
+}
+
+/** Publish a slider's availability. It is not a native button: its pointer
+ * and keyboard paths both read `aria-disabled`, and the class shows the
+ * operator why a slide does nothing. */
+export function setSlideAvailable(track: HTMLElement, available: boolean): void {
+  track.setAttribute('aria-disabled', String(!available));
+  track.classList.toggle('is-disabled', !available);
 }
 
 /** The control requires a deliberate slide for consequential actions such as

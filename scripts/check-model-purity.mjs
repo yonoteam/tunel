@@ -301,7 +301,7 @@ function maskSource(src) {
         continue;
       }
       if (/\s/.test(c)) {
-        i++; // whitespace does not change the preceding significant token
+        i++;
         continue;
       }
       prev = 'punct';

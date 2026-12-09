@@ -99,8 +99,8 @@ pub struct ResidentRecord {
     /// `HandingOff` and `HandedOff`, so nothing writes this field and nothing
     /// reads it after `migrate`.
     ///
-    /// Never serialized, so the first save drops it from the file, and every
-    /// mutator also clears it in memory.
+    /// Never serialized, so the first save drops it from the file, and
+    /// [`Registry::apply`] also clears it in memory.
     #[serde(default, rename = "declared_at", skip_serializing)]
     pub legacy_declared_at: Option<u64>,
     /// Lifecycle marks that this record's transitions require in the trace
@@ -869,8 +869,6 @@ impl Registry {
         self.adopt_native_below(key, observation, &parent, admission)
     }
 
-    /// Sets a native row's display label. It changes no native binding and no
-    /// authority.
     pub fn set_native_task_label(&mut self, id: &str, label: Option<String>) -> anyhow::Result<()> {
         let rec = self
             .records
@@ -1213,8 +1211,6 @@ impl Registry {
         Err(ReserveError::Taken)
     }
 
-    /// Removes a resident's record. Returns whether there was one.
-    ///
     /// The record is the only place the daemon maps a model id to its unit
     /// and trace, so this is the last step of a `forget` and never the first.
     /// A trace whose record is gone is a file nothing references.
@@ -1435,8 +1431,6 @@ impl Registry {
         })
     }
 
-    /// Clears `import_owed` if its id is `id`, and returns whether it did.
-    ///
     /// **By id, never unconditionally.** The import runs outside the registry
     /// transaction, because it appends to the store and publishes, and neither
     /// may happen inside one. Another process can record a new entry while it
@@ -1611,6 +1605,7 @@ impl Registry {
                     // adds them before sending.
                     harness_model: None,
                     harness_models: None,
+                    harness_model_entries: None,
                     // Unlike the reported model, the provider is stored in the
                     // record: it is chosen at launch and does not change.
                     provider: r.provider,
@@ -1703,7 +1698,7 @@ impl Registry {
         Ok(())
     }
 
-    /// The only mutator of an existing record's state. Runs the lifecycle
+    /// Runs the lifecycle
     /// machine on the event, writes the result, and stamps `state_since`.
     ///
     /// No other method takes a target state. A setter that did would need its
@@ -1811,9 +1806,6 @@ impl Registry {
         Ok(written)
     }
 
-    /// Records `outcome` in `owner_native_lifecycle_debt` of every active
-    /// native child of `model_id`, without saving. Returns whether any entry
-    /// was added.
     fn owe_native_owner_outcome(
         &mut self,
         model_id: &str,
@@ -1874,7 +1866,8 @@ impl Registry {
     /// owner's `outcome` for its native children, all in one save, so a crash
     /// cannot leave the session labelled as never started.
     ///
-    /// Deliberately the only writer of `state` besides [`Registry::apply`].
+    /// Deliberately the only mutator of an existing record's `state` besides
+    /// [`Registry::apply`].
     /// No event describes returning to an earlier state, and the lifecycle
     /// machine's result for a launch that never arrived is "Never started",
     /// which is wrong for a session with history. It changes only a record
@@ -2066,8 +2059,7 @@ impl Registry {
         rec.reason = reason.map(str::to_string);
         rec.state_since = proto::frame::now_ms();
         // A record loaded from an old registry can still carry the field that
-        // `state_since` replaced. Every mutator clears it, so no reader needs
-        // to know which mutator last wrote a record.
+        // `state_since` replaced.
         rec.legacy_declared_at = None;
         // The transition requires the mark, so whichever process ran the
         // transition queues it, in the same read-modify-write and save as the
@@ -2142,9 +2134,6 @@ impl Registry {
         Ok(true)
     }
 
-    /// Removes the `marks_owed` entries whose ids are in `ids`, and returns how
-    /// many it removed.
-    ///
     /// **By id, never by clearing the queue.** The writer appends a mark to the
     /// trace outside the registry transaction, because a store append and an
     /// outbox publish must not run inside one. Another process can queue a
@@ -2167,9 +2156,6 @@ impl Registry {
     }
 }
 
-/// Appends one entry to `marks_owed`, dropping the oldest when the queue is
-/// full.
-///
 /// Every entry goes through this function, so every kind is bounded the same
 /// way. A lifecycle mark is queued once per transition, but a refusal is
 /// queued once per malformed frame, at whatever rate such frames arrive, so
@@ -2369,7 +2355,6 @@ fn default_resident_name<'a>(dir: &Path, used: impl Iterator<Item = &'a str>) ->
     if !used.contains(whole.as_str()) {
         return Some(whole);
     }
-    // The number is kept whole, and the folder name is shortened to fit it.
     (2u32..)
         .map(|n| {
             let suffix = format!(" {n}");
@@ -2508,8 +2493,6 @@ pub const ID_SUFFIX_BYTES: usize = 5;
 /// residents is never cut.
 const MAX_STEM_LEN: usize = 48;
 
-/// The longest id minting can produce: a capped stem, the separator, and the
-/// suffix in hex.
 pub const MAX_MINTED_ID_LEN: usize = MAX_STEM_LEN + 1 + 2 * ID_SUFFIX_BYTES;
 
 /// How many suffixes [`Registry::reserve`] tries before giving up. Reaching
@@ -2519,7 +2502,6 @@ pub const MAX_MINTED_ID_LEN: usize = MAX_STEM_LEN + 1 + 2 * ID_SUFFIX_BYTES;
 /// waits on.
 const RESERVE_ATTEMPTS: usize = 8;
 
-/// Why a reservation did not produce an id.
 #[derive(Debug)]
 pub enum ReserveError {
     /// Every id offered was already held by a record. From
@@ -2569,8 +2551,6 @@ pub fn model_id_with_suffix(dir: &Path, suffix: &[u8]) -> String {
     format!("{}-{}", cap_stem(&name), hex::encode(suffix))
 }
 
-/// A sanitised stem cut to [`MAX_STEM_LEN`].
-///
 /// A trailing separator left by the cut is trimmed, because a cut on one
 /// produces `name--0011223344`, which reads as an empty component rather than
 /// a shortened name. Every character in a sanitised stem is ASCII, so the cut
@@ -2601,8 +2581,6 @@ fn obligation_id() -> String {
     hex::encode(bytes)
 }
 
-/// Maps anything outside a unit name's character set to `-`, collapses runs of
-/// `-`, and trims them from the ends.
 fn sanitise_id_stem(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {

@@ -18,13 +18,10 @@ export function emptyDoc(modelId: string, path: string, from: OpenedFrom): Edito
   return { modelId, path, from, total: 0, loaded: '', bytes: 0, complete: false };
 }
 
-/** The editor takes no typing while a save is in flight or a conflict is
- * open, and never for a file whose loading stuck. */
 export function editorReadOnly(doc: EditorDoc): boolean {
   return doc.saving !== undefined || doc.conflict !== undefined || doc.stuck !== undefined;
 }
 
-/** The UTF-8 length of a string, counted without an encoder. */
 export function utf8Bytes(text: string): number {
   let n = 0;
   for (let i = 0; i < text.length; i += 1) {

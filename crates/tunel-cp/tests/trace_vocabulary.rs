@@ -9,29 +9,13 @@ use std::sync::Arc;
 
 use proto::link::{RefusalReason, RefusedCommand};
 use tunel_cp::daemon::Cp;
-use tunel_cp::launcher::{LaunchSpec, Liveness, Peer, ResidentLauncher, StopOutcome};
 use tunel_cp::lifecycle::{Event, MarkerBody};
 use tunel_cp::registry::{Obligation, Registry, ResidentState};
 use tunel_cp::testing::{register_resident_with_session as register_at, CpBuilder};
 
-/// The launcher reports gone so reconciliation cannot restore a live state
-/// during trace assertions.
-struct GoneLauncher;
-
-impl ResidentLauncher for GoneLauncher {
-    fn launch(&self, _spec: &LaunchSpec) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn stop(&self, _unit: &str) -> anyhow::Result<StopOutcome> {
-        Ok(StopOutcome::Stopped)
-    }
-    fn liveness(&self, _unit: &str) -> Liveness {
-        Liveness::Gone
-    }
-    fn verify_peer(&self, _model_id: &str, _peer: Peer) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
+#[path = "support/gone_launcher.rs"]
+mod gone_launcher;
+use gone_launcher::GoneLauncher;
 
 struct Harness {
     cp: Arc<Cp>,

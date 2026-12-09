@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
-// Exercise `run()` handlers with real views and only the connection mocked. The session
-// folder control requires the optional `onOpenFiles` handler. A view test that supplies
-// its own handler cannot detect missing app wiring, which would remove access to files
-// entirely.
+// The session folder control requires the optional `onOpenFiles` handler. A view test
+// that supplies its own handler cannot detect missing app wiring, which would remove
+// access to files entirely.
 import { test, expect, vi, beforeEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import { testWindow } from './helpers/test-window.js';
@@ -46,7 +45,7 @@ vi.mock('../src/conn.js', () => ({
       return 'p1';
     }
     hasPendingForget(): boolean { return false; }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -156,7 +155,7 @@ test('a window puts the file on screen, and a read nobody answers says so', asyn
 
   mocks.onCb!({ kind: 'read-unanswered', modelId: 'm1', path: 'notes.md' });
   const said = root.querySelector('[data-files-error]');
-  expect(said?.textContent).toContain('Nothing came back');
+  expect(said?.textContent).toContain('Couldn’t open. Try again.');
 });
 
 test('forgetting a session takes its remembered location with it', async () => {
@@ -188,8 +187,7 @@ test('a tap the operator moves on from does not open the explorer over where the
 });
 
 /* The control plane verifies PDF bytes in `preview::verify` before returning a preview
- * token. The app draws the PDF in its own sandboxed viewer frame. Exercise success,
- * a viewer failure and unanswered-preview status through app handlers.
+ * token. The app draws the PDF in its own sandboxed viewer frame.
  */
 
 /** Replace the whole location object because jsdom makes `Location.assign`
@@ -231,11 +229,11 @@ test('tapping a document asks for a preview and puts the operator on the screen 
   const root = await standingOnAPage();
   (root.querySelector('[data-entry="state-of-play.pdf"] .rowhit') as HTMLElement).click();
 
-  // Preview is signed and read is unsigned. Verify the tap requests only preview.
+  // Preview is signed and read is unsigned.
   expect(mocks.previews).toEqual([{ modelId: 'm1', path: 'state-of-play.pdf', extra: [] }]);
   expect(mocks.reads).toEqual([]);
   expect(root.querySelector('[data-files-shell]')).toBeNull();
-  expect(root.querySelector('[data-preview-status]')?.textContent).toMatch(/opening/i);
+  expect(root.querySelector('[data-preview-status]')?.getAttribute('data-preview-state')).toBe('opening');
 });
 
 test('the answer draws the document in the app, and the view never leaves it', async () => {
@@ -251,14 +249,12 @@ test('the answer draws the document in the app, and the view never leaves it', a
     expect(root.querySelector('[data-preview-shell]')).not.toBeNull();
     const frame = root.querySelector('iframe[data-pdf-frame]') as HTMLIFrameElement;
     expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
-    // The bar carries the way back and nothing else.
     expect(Array.from(root.querySelectorAll('.filesnav button, .filesnav input, .filesnav a'))
       .map((c) => c.getAttribute('data-preview-back') !== null)).toEqual([true]);
     expect(root.querySelector('[data-scripts-switch]')).toBeNull();
     expect(mocks.previews).toHaveLength(1);
     expect(mocks.reads).toEqual([]);
 
-    // Further events redraw the screen, never the viewer.
     mocks.onCb!({ kind: 'status', state: 'live' } as ConnEvent);
     expect(root.querySelector('iframe[data-pdf-frame]')).toBe(frame);
   } finally {

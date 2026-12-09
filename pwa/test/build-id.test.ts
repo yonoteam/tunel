@@ -77,9 +77,8 @@ test('no hand-maintained version string survives in the built worker', () => {
   expect(sw).not.toMatch(/tunel-shell-v\d+/);
 });
 
-// Compare the worker's `ASSETS` with `DIGESTED_ASSETS`. A precached asset omitted from
-// the digest can change without invalidating the installed cache, as a stylesheet-only
-// deploy demonstrated.
+// A precached asset omitted from the digest can change without invalidating the installed
+// cache, as a stylesheet-only deploy demonstrated.
 test('every asset the service worker precaches is covered by the digest', () => {
   const swSrc = readFileSync(path.join(pwa, 'src/sw.ts'), 'utf8');
   const match = swSrc.match(/const ASSETS = \[([^\]]*)\]/);

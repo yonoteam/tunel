@@ -9,12 +9,11 @@
 //! `Outbox::append_silently` writes records the phone may fetch but was never
 //! sent (an imported conversation held at a keyboard), so a sequence the phone
 //! has not received does not mean a record was lost. An eviction produces the
-//! same kind of missing range, and both reach the app as the same gap marker,
-//! so the store does not distinguish them.
+//! same kind of missing range, so the store does not distinguish them.
 
 use proto::frame::{Frame, MAX_FRAME_BYTES};
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -43,11 +42,13 @@ pub struct TraceStore {
     /// first [`TraceStore::close`] takes it, so a second call is a no-op rather
     /// than a second join.
     evictor: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// How many times [`TraceStore::range`] has been entered on this store.
+    /// How many times a read of a channel's records has been entered on this
+    /// store: every `range`, `range_page`, `seq_bounds` and `tail_page` call.
     ///
-    /// `range` reads a channel's whole file, and a channel is bounded only by
-    /// `cap_bytes` (tens of megabytes of conversation), so one call costs work
-    /// proportional to the conversation's length. The lifecycle paths (stop,
+    /// A read that finds no current index for its channel parses the whole
+    /// file, and a channel is bounded only by `cap_bytes` (tens of megabytes
+    /// of conversation), so one call can cost work proportional to the
+    /// conversation's length. The lifecycle paths (stop,
     /// resume, forget, handoff, a clean exit, a lost shim, a mark drain) each
     /// hold that model's stop gate, and a remote stop must never wait behind a
     /// scan, because it has to work when a harness is wedged.
@@ -58,17 +59,30 @@ pub struct TraceStore {
     /// thousand records, drives each path that takes the gate, and asserts
     /// that this count does not change.
     ///
-    /// Compiled only with the `testing` feature. Nothing in production reads
+    /// Nothing in production reads
     /// it.
     #[cfg(feature = "testing")]
     range_reads: std::sync::atomic::AtomicU64,
+    /// How many reads parsed a whole channel file because no index matched
+    /// it. A test of the index compares this before and after a read to tell
+    /// a read through the index from a scan, which return the same frames.
+    #[cfg(feature = "testing")]
+    full_scans: std::sync::atomic::AtomicU64,
     /// Channels whose every append is refused, for tests of a failed trace
     /// write. Placing a directory at the channel's path cannot simulate this
     /// once the file exists, and a channel written to before the test reaches
     /// the step under test always exists.
     #[cfg(feature = "testing")]
     failing_appends: Mutex<std::collections::HashSet<String>>,
+    /// Runs inside a scan between reading the file and installing the index
+    /// it built, where the scan holds no lock. A test appends from here to
+    /// put a record in the file that the scan's read did not see.
+    #[cfg(feature = "testing")]
+    after_scan_read: Mutex<Option<ScanHook>>,
 }
+
+#[cfg(feature = "testing")]
+type ScanHook = Box<dyn Fn(&TraceStore) + Send + Sync>;
 
 /// A request to the eviction thread.
 ///
@@ -88,36 +102,42 @@ enum EvictJob {
 /// The default per-channel trace size on disk, used when the config names no
 /// `trace_cap_bytes`.
 ///
-/// **Chosen from a measurement.** Every read of a channel goes through
-/// `range`, which reads the whole file and parses every line. `range_page`,
-/// `tail_page` and `seq_bounds` are each one filter over one `range`, and
-/// `seq_bounds` is `range(channel, 0, u64::MAX)`. A page of a hundred records
-/// therefore costs as much as the entire channel, and the cap on the file also
-/// caps the server's cost of one history request from a phone.
+/// **Chosen from a measurement.** A channel's first read after the daemon
+/// starts, and its first after each eviction rewrites it, finds no offset
+/// index: it reads the whole file, parses every line and builds the index on
+/// the way. Every later `range`, `range_page`, `tail_page` and `seq_bounds`
+/// seeks through the index and costs in proportion to what it returns. The
+/// cap on the file therefore caps the server's cost of that first read, the
+/// one a phone opening a stopped resident's history meets.
 /// `range_page_cost_by_channel_size` in `tests/store.rs` is the benchmark. On
 /// the development host, release profile, records averaging about 640 bytes,
-/// the file already in page cache:
+/// the file already in page cache, median of three runs:
 ///
-/// | channel | records | `range_page` | `seq_bounds` |
-/// | --- | --- | --- | --- |
-/// | 64 MiB | 109,124 | 179 ms | 122 ms |
-/// | 128 MiB | 218,067 | 293 ms | 267 ms |
-/// | 256 MiB | 435,953 | 536 ms | 448 ms |
+/// | channel | records | first page (a scan) | a later page | `seq_bounds` |
+/// | --- | --- | --- | --- | --- |
+/// | 64 MiB | 109,124 | 210 ms | 0.70 ms | 10 µs |
+/// | 128 MiB | 218,067 | 342 ms | 0.71 ms | 10 µs |
+/// | 256 MiB | 435,953 | 789 ms | 0.72 ms | 11 µs |
 ///
-/// The cost is linear in the file size, as `range` reads the whole file, and
-/// these times are a lower bound: a file not in page cache adds the disk read.
-/// Memory decided the value, not time. `range` collects every parsed record
-/// of the channel into one `Vec<Frame>`, and the 256 MiB run peaked at 898 MB
-/// resident to answer a page of eighty frames. That is a transient allocation
-/// per request in the daemon that also holds the registry and the stop path,
-/// on a machine where `systemd-oomd` kills by memory pressure across the whole
-/// user slice.
+/// The page read right after a scan measured slower than the later ones and
+/// grew with the file (8 ms at 64 MiB, 28 ms at 256 MiB), though it reads no
+/// more of the file. Before the index every read cost a scan: on the same
+/// host the same day, 217 ms at 64 MiB for `range_page` and 158 ms for
+/// `seq_bounds`, and 675 ms and 575 ms at 256 MiB.
 ///
-/// 64 MiB is the largest measured size at which one history page stays under
-/// a fifth of a second and a quarter of a gigabyte. It is also far more trace
-/// than a phone reads: `MAX_HISTORY_FRAMES` is 512 and the app's per-channel
-/// cache holds 512 records, so a full channel is about two hundred times what
-/// the screen holds.
+/// The scan is linear in the file size, and these times are a lower bound: a
+/// file not in page cache adds the disk read. Memory decided the value, not
+/// time. A scan collects every parsed record of the requested interval into
+/// one `Vec<Frame>`, and the 256 MiB run peaked at about 900 MB resident to
+/// answer a page of eighty frames, with and without the index. That is a
+/// transient allocation in the daemon that also holds the registry and the
+/// stop path, on a machine where `systemd-oomd` kills by memory pressure
+/// across the whole user slice.
+///
+/// 64 MiB is the largest measured size at which that scan stays under a
+/// quarter of a second and a quarter of a gigabyte. It is also far more trace
+/// than a phone reads: a history reply carries at most `MAX_HISTORY_FRAMES`
+/// frames, and the phone draws a bounded window of rows.
 pub const DEFAULT_TRACE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The part of a store the eviction thread shares: the directory, the
@@ -143,7 +163,125 @@ struct Channels {
     /// Keyed by the channel's **file**, not its name: an eviction queued from a
     /// directory listing has only the path, and `file_for` is injective, so
     /// each channel name maps to exactly one key.
-    locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    ///
+    /// Each lock guards that channel's [`OffsetIndex`] as well as its file, so
+    /// the index is only ever read or changed by whoever may also be changing
+    /// the file.
+    locks: Mutex<HashMap<PathBuf, ChannelLock>>,
+}
+
+type ChannelLock = Arc<Mutex<Option<OffsetIndex>>>;
+
+/// Where each record of one channel file starts, so a read can seek to the
+/// records it wants instead of reading and parsing the whole file.
+///
+/// Valid only for the exact file it describes. `file` is checked against the
+/// open file on every lookup, and any difference makes the read fall back to
+/// a full scan that rebuilds the index. The explicit drops on eviction and
+/// removal are therefore not what keeps a read correct: a file appended to by
+/// another process, rewritten by a one-shot command or replaced behind this
+/// store's back no longer matches its key.
+struct OffsetIndex {
+    file: FileKey,
+    /// `(seq, byte offset of the line)` for every line that parses as a frame
+    /// of this channel, in file order.
+    lines: Vec<(u64, u64)>,
+    /// Whether the sequences strictly increase in file order. Only then can a
+    /// sequence be found by binary search and a read stop early, so a channel
+    /// where they do not is always scanned. One writer per channel keeps them
+    /// increasing; two processes appending to one channel need not.
+    ordered: bool,
+}
+
+/// What identifies one version of one channel file. A channel file is only
+/// ever appended to in place or replaced by a rename, so the same inode at the
+/// same length holds the same bytes. The modification time guards the case of
+/// a file deleted and recreated, which may reuse the inode number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+impl FileKey {
+    fn of(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime: (md.mtime(), md.mtime_nsec()),
+        }
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+impl OffsetIndex {
+    /// Indexes every line of `text`, which starts at byte `base` of the file.
+    fn extend(&mut self, channel: &str, text: &str, base: u64) {
+        for (at, f) in channel_lines(text, channel) {
+            self.push(f.seq, base + at);
+        }
+    }
+
+    fn push(&mut self, seq: u64, at: u64) {
+        if self.lines.last().is_some_and(|&(last, _)| seq <= last) {
+            self.ordered = false;
+        }
+        self.lines.push((seq, at));
+    }
+
+    /// The position of the first line whose sequence is at least `seq`.
+    fn first_at(&self, seq: u64) -> usize {
+        self.lines.partition_point(|&(s, _)| s < seq)
+    }
+
+    /// The bytes holding lines `start` up to `end` (exclusive), at most
+    /// `limit` of them, as a half-open byte range.
+    fn window(&self, start: usize, end: usize, limit: usize) -> (u64, u64) {
+        let end = end.min(start.saturating_add(limit));
+        if start >= end {
+            return (0, 0);
+        }
+        let to = self.lines.get(end).map_or(self.file.len, |&(_, at)| at);
+        (self.lines[start].1, to)
+    }
+}
+
+/// Every line of `text` that parses as a frame of `channel`, with the byte
+/// offset in `text` where the line starts. A line that does not parse, such
+/// as one a killed writer left unfinished, is skipped.
+fn channel_lines<'a>(text: &'a str, channel: &'a str) -> impl Iterator<Item = (u64, Frame)> + 'a {
+    text.lines()
+        .filter_map(move |line| {
+            let at = (line.as_ptr() as usize - text.as_ptr() as usize) as u64;
+            serde_json::from_str::<Frame>(line).ok().map(|f| (at, f))
+        })
+        // Defence in depth: if a bug in `file_for` let two channels share
+        // a file, frames of the other channel are still not returned.
+        .filter(move |(_, f)| f.channel == channel)
+}
+
+/// The frames of `channel` in `[from_seq, to_seq)` among the lines of `text`.
+fn frames_in(text: &str, channel: &str, from_seq: u64, to_seq: u64) -> Vec<Frame> {
+    channel_lines(text, channel)
+        .map(|(_, f)| f)
+        .filter(|f| f.seq >= from_seq && f.seq < to_seq)
+        .collect()
+}
+
+/// A channel's file opened under its lock, with what its index could answer.
+enum Opened<R> {
+    Absent,
+    /// The index matched the open file, and `R` is what it answered.
+    Indexed(std::fs::File, R),
+    /// No current, ordered index: the caller scans the file.
+    Unindexed(std::fs::File),
 }
 
 /// Channel names arrive from the wire, so they are mapped to a filename
@@ -172,11 +310,11 @@ impl Channels {
     /// The lock for one channel, created on first use. Entries are never
     /// removed, so the map holds one per channel this store has written: one
     /// per resident plus `control`.
-    fn lock_for(&self, channel: &str) -> Arc<Mutex<()>> {
+    fn lock_for(&self, channel: &str) -> ChannelLock {
         self.lock_for_file(&self.file_for(channel))
     }
 
-    fn lock_for_file(&self, path: &Path) -> Arc<Mutex<()>> {
+    fn lock_for_file(&self, path: &Path) -> ChannelLock {
         let mut locks = self.locks.lock().expect("channel locks");
         locks.entry(path.to_path_buf()).or_default().clone()
     }
@@ -203,7 +341,7 @@ impl Channels {
     /// unparseable line, which `range` skips.
     fn evict_to(&self, path: &Path, target: u64) -> anyhow::Result<()> {
         let lock = self.lock_for_file(path);
-        let _held = lock.lock().expect("channel lock");
+        let mut index = lock.lock().expect("channel lock");
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             // The channel was removed after the job was queued, which leaves
@@ -226,9 +364,10 @@ impl Channels {
             out.push_str(line);
             out.push('\n');
         }
-        // Renamed into place rather than truncated and refilled: `range` opens
-        // the file by path on every call, so a reader reads either the whole
+        // Renamed into place rather than truncated and refilled: a reader
+        // opens the file by path on every call, so it reads either the whole
         // old file or the whole new one, never a half-written file.
+        *index = None;
         crate::lockfile::write_replacing(path, &out)?;
         Ok(())
     }
@@ -318,7 +457,11 @@ impl TraceStore {
             #[cfg(feature = "testing")]
             range_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
+            full_scans: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             failing_appends: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "testing")]
+            after_scan_read: Mutex::new(None),
         })
     }
 
@@ -395,13 +538,27 @@ impl TraceStore {
         Ok(())
     }
 
-    /// The number of whole-channel reads since the store was opened: every
-    /// [`TraceStore::range`] call, which includes every `range_page`,
-    /// `seq_bounds` and `tail_page` call. The `range_reads` field says how a
-    /// test uses it.
+    /// The number of reads of a channel's records since the store was opened:
+    /// every `range`, `range_page`, `seq_bounds` and `tail_page` call, whether
+    /// or not it found an index. The `range_reads` field says how a test uses
+    /// it.
     #[cfg(feature = "testing")]
     pub fn range_reads(&self) -> u64 {
         self.range_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The number of reads that parsed a whole channel file. The `full_scans`
+    /// field says how a test uses it.
+    #[cfg(feature = "testing")]
+    pub fn full_scans(&self) -> u64 {
+        self.full_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the hook a scan runs between its read and its index install. The
+    /// `after_scan_read` field says what it is for.
+    #[cfg(feature = "testing")]
+    pub fn after_scan_read_for_test(&self, hook: impl Fn(&TraceStore) + Send + Sync + 'static) {
+        *self.after_scan_read.lock().expect("scan hook") = Some(Box::new(hook));
     }
 
     /// Makes every later append to `channel` fail, as a full or broken disk
@@ -447,13 +604,14 @@ impl TraceStore {
         Ok(last)
     }
 
-    /// Appends a frame, and queues an eviction if the channel is then over
-    /// its cap.
-    ///
     /// **Lock order: the channel's lock, then `next_seq`, never the reverse.**
     /// An append waiting for an eviction of its own channel must not hold the
     /// `next_seq` mutex every other channel's append needs. Otherwise a rewrite
     /// of one resident's trace would stall every channel, `control` included.
+    ///
+    /// The channel's index, if it describes the file as it was just before
+    /// the write, is extended by the new line. Otherwise it is dropped, and
+    /// the next read rebuilds it.
     pub fn append(&self, mut frame: Frame) -> anyhow::Result<Frame> {
         #[cfg(feature = "testing")]
         if self
@@ -465,7 +623,7 @@ impl TraceStore {
             anyhow::bail!("append to {} refused by a test", frame.channel);
         }
         let channel_lock = self.channels.lock_for(&frame.channel);
-        let _held = channel_lock.lock().expect("channel lock");
+        let mut slot = channel_lock.lock().expect("channel lock");
         let mut next = self.next_seq.lock().expect("store lock");
         let seq = match next.get(&frame.channel) {
             Some(n) => *n,
@@ -477,7 +635,25 @@ impl TraceStore {
             .create(true)
             .append(true)
             .open(self.file_for(&frame.channel))?;
-        writeln!(fh, "{}", serde_json::to_string(&frame)?)?;
+        let line = serde_json::to_string(&frame)?;
+        let before = fh.metadata().ok().as_ref().map(FileKey::of);
+        // Taken before the write, so a write that fails part-way leaves no
+        // index behind that misses the bytes it did write.
+        let index = slot.take();
+        writeln!(fh, "{line}")?;
+        let after = fh.metadata().ok().as_ref().map(FileKey::of);
+        if let (Some(mut index), Some(before), Some(after)) = (index, before, after) {
+            // The length check catches another process appending between the
+            // two `metadata` calls, which would put this line elsewhere.
+            if index.file == before
+                && after.same_file(&before)
+                && after.len == before.len + line.len() as u64 + 1
+            {
+                index.push(seq, before.len);
+                index.file = after;
+                *slot = Some(index);
+            }
+        }
 
         // The sequence advances only after the frame is written. If the write
         // above fails, `next` is unchanged and the next attempt reuses the
@@ -505,25 +681,138 @@ impl TraceStore {
     /// The frames with `from_seq <= seq < to_seq`, the interval the tunnel's
     /// `RangeRequest` uses.
     pub fn range(&self, channel: &str, from_seq: u64, to_seq: u64) -> anyhow::Result<Vec<Frame>> {
-        // Counted on entry rather than on success: a call that read the whole
-        // file and then failed still spent the time this count measures.
-        // Counted here rather than in `range_page`, `seq_bounds` and
-        // `tail_page`, so a new caller of `range` is counted too.
+        self.records(channel, from_seq, to_seq, usize::MAX)
+    }
+
+    /// `range`, except that a read through the index stops after `limit`
+    /// records. A scan returns every record of the interval regardless.
+    fn records(
+        &self,
+        channel: &str,
+        from_seq: u64,
+        to_seq: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Frame>> {
+        let opened = self.open_indexed(channel, |index| {
+            index.window(index.first_at(from_seq), index.first_at(to_seq), limit)
+        })?;
+        match opened {
+            Opened::Absent => Ok(vec![]),
+            Opened::Indexed(file, window) => read_window(&file, window, channel, from_seq, to_seq),
+            Opened::Unindexed(file) => self.scan(channel, &file, from_seq, to_seq),
+        }
+    }
+
+    /// Opens a channel's file under its lock and, when the channel's index
+    /// describes exactly that file and its sequences are ordered, lets `ask`
+    /// answer from the index.
+    ///
+    /// The lock covers the open and the lookup, so the index consulted is the
+    /// one for the file opened. It is not held while the file is read. The
+    /// bytes an index points at never change: an append writes after them
+    /// and an eviction writes a new file, and the open file keeps the inode
+    /// it was opened on.
+    fn open_indexed<R>(
+        &self,
+        channel: &str,
+        ask: impl FnOnce(&OffsetIndex) -> R,
+    ) -> anyhow::Result<Opened<R>> {
         #[cfg(feature = "testing")]
         self.range_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let text = match std::fs::read_to_string(self.file_for(channel)) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        let path = self.file_for(channel);
+        // Checked before taking the lock, so a request naming a channel that
+        // was never written adds no entry to the lock map.
+        match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Opened::Absent),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let lock = self.channels.lock_for_file(&path);
+        let slot = lock.lock().expect("channel lock");
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Opened::Absent),
             Err(e) => return Err(e.into()),
         };
-        Ok(text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Frame>(l).ok())
-            // Defence in depth: if a bug in `file_for` let two channels share
-            // a file, frames of the other channel are still not returned.
-            .filter(|f| f.channel == channel && f.seq >= from_seq && f.seq < to_seq)
-            .collect())
+        let key = FileKey::of(&file.metadata()?);
+        Ok(match slot.as_ref() {
+            Some(index) if index.ordered && index.file == key => Opened::Indexed(file, ask(index)),
+            _ => Opened::Unindexed(file),
+        })
+    }
+
+    /// Reads and parses the whole file, as every read did before the index,
+    /// and builds the channel's index on the way.
+    ///
+    /// The scan runs without the channel lock, so an append to a busy channel
+    /// never waits for a whole file to be parsed. A last line with no newline
+    /// may be a record being written at that moment, so it is left out of the
+    /// index here, and the lines from its start onwards are indexed again
+    /// under the lock, when no append is in progress.
+    fn scan(
+        &self,
+        channel: &str,
+        file: &std::fs::File,
+        from_seq: u64,
+        to_seq: u64,
+    ) -> anyhow::Result<Vec<Frame>> {
+        #[cfg(feature = "testing")]
+        self.full_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut text = String::new();
+        let mut reader = file;
+        reader.read_to_string(&mut text)?;
+        #[cfg(feature = "testing")]
+        if let Some(hook) = self.after_scan_read.lock().expect("scan hook").as_ref() {
+            hook(self);
+        }
+        let settled = text.rfind('\n').map_or(0, |i| i + 1) as u64;
+        let mut index = OffsetIndex {
+            // Replaced by `install`, which takes the key under the lock.
+            file: FileKey::of(&file.metadata()?),
+            lines: Vec::new(),
+            ordered: true,
+        };
+        let mut frames = Vec::new();
+        for (at, f) in channel_lines(&text, channel) {
+            if at < settled {
+                index.push(f.seq, at);
+            }
+            if f.seq >= from_seq && f.seq < to_seq {
+                frames.push(f);
+            }
+        }
+        // The frames are already read; failing to keep an index for next
+        // time is not a reason to fail this read.
+        let _ = self.install(channel, file, index, settled);
+        Ok(frames)
+    }
+
+    /// Completes an index built by `scan` from `settled` to the end of the
+    /// file and keeps it, if the channel's path still names the file that
+    /// was scanned. A file replaced by an eviction or removed meanwhile gets
+    /// no index, and the next read scans again.
+    fn install(
+        &self,
+        channel: &str,
+        file: &std::fs::File,
+        mut index: OffsetIndex,
+        settled: u64,
+    ) -> anyhow::Result<()> {
+        let path = self.file_for(channel);
+        let lock = self.channels.lock_for_file(&path);
+        let mut slot = lock.lock().expect("channel lock");
+        let now = FileKey::of(&file.metadata()?);
+        let named = FileKey::of(&std::fs::metadata(&path)?);
+        if !now.same_file(&named) || now.len < settled {
+            return Ok(());
+        }
+        let rest = read_span(file, settled, now.len)?;
+        index.extend(channel, &rest, settled);
+        index.file = now;
+        *slot = Some(index);
+        Ok(())
     }
 
     /// One page of `[from_seq, to_seq)`: the leading pieces of that interval
@@ -549,8 +838,12 @@ impl TraceStore {
         max_frames: usize,
         max_bytes: usize,
     ) -> anyhow::Result<Vec<Frame>> {
+        // A page holds at most `max_frames` pieces, and every record gives at
+        // least one, except the record at `from_seq` when `from_part` skips
+        // all of its pieces. One record more than the frame limit is
+        // therefore always enough to fill the page.
         Ok(page(
-            self.range(channel, from_seq, to_seq)?,
+            self.records(channel, from_seq, to_seq, max_frames.saturating_add(1))?,
             from_seq,
             from_part,
             max_frames,
@@ -569,8 +862,23 @@ impl TraceStore {
     /// per channel and continue across a restart, but eviction drops a
     /// channel's oldest records, so the file need not begin at its first
     /// record.
+    ///
+    /// Answered from the index without reading the file when there is one.
     pub fn seq_bounds(&self, channel: &str) -> anyhow::Result<Option<(u64, u64)>> {
-        let frames = self.range(channel, 0, u64::MAX)?;
+        // `u64::MAX` is excluded, as it is from `range(channel, 0, u64::MAX)`.
+        let opened = self.open_indexed(channel, |index| {
+            let end = index.first_at(u64::MAX);
+            index.lines[..end]
+                .first()
+                .zip(index.lines[..end].last())
+                .map(|(&(lo, _), &(hi, _))| (lo, hi))
+        })?;
+        let file = match opened {
+            Opened::Absent => return Ok(None),
+            Opened::Indexed(_, bounds) => return Ok(bounds),
+            Opened::Unindexed(file) => file,
+        };
+        let frames = self.scan(channel, &file, 0, u64::MAX)?;
         let lo = frames.iter().map(|f| f.seq).min();
         let hi = frames.iter().map(|f| f.seq).max();
         Ok(lo.zip(hi))
@@ -600,7 +908,25 @@ impl TraceStore {
         if tail == 0 {
             return Ok(vec![]);
         }
-        let frames = self.range(channel, after_seq.saturating_add(1), u64::MAX)?;
+        let from_seq = after_seq.saturating_add(1);
+        let opened = self.open_indexed(channel, |index| {
+            let end = index.first_at(u64::MAX);
+            let start = index.first_at(from_seq).max(end.saturating_sub(tail));
+            let first = index.lines[..end].get(start).map(|&(seq, _)| seq);
+            // As in `range_page`: the tail is entered at piece 0, so every
+            // record gives at least one piece and `max_frames` records fill
+            // the page.
+            (first, index.window(start, end, max_frames))
+        })?;
+        let file = match opened {
+            Opened::Absent | Opened::Indexed(_, (None, _)) => return Ok(vec![]),
+            Opened::Indexed(file, (Some(first), window)) => {
+                let frames = read_window(&file, window, channel, first, u64::MAX)?;
+                return Ok(page(frames, first, 0, max_frames, max_bytes));
+            }
+            Opened::Unindexed(file) => file,
+        };
+        let frames = self.scan(channel, &file, from_seq, u64::MAX)?;
         let mut seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
         seqs.sort_unstable();
         seqs.dedup();
@@ -615,8 +941,8 @@ impl TraceStore {
 
     /// The on-disk path of a channel's file, for a reader that follows a
     /// channel incrementally (seeking to a remembered offset and reading only
-    /// what was appended since) instead of calling `range`, which reads the
-    /// whole file on every call. `Cp::tail` is that reader.
+    /// what was appended since) instead of calling `range`. `Cp::tail` is
+    /// that reader.
     pub fn channel_path(&self, channel: &str) -> PathBuf {
         self.file_for(channel)
     }
@@ -638,13 +964,42 @@ impl TraceStore {
         // its rewritten copy into place after the removal and restore a trace
         // the operator asked to forget.
         let lock = self.channels.lock_for(channel);
-        let _held = lock.lock().expect("channel lock");
+        let mut slot = lock.lock().expect("channel lock");
+        *slot = None;
         match std::fs::remove_file(self.file_for(channel)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(anyhow::Error::from(e)),
         }
     }
+}
+
+/// The bytes `[from, to)` of `file`, which an index places on line boundaries.
+fn read_span(file: &std::fs::File, from: u64, to: u64) -> anyhow::Result<String> {
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(from))?;
+    let mut text = String::new();
+    reader.take(to - from).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The frames of `[from_seq, to_seq)` in the byte window an index chose.
+fn read_window(
+    file: &std::fs::File,
+    (from, to): (u64, u64),
+    channel: &str,
+    from_seq: u64,
+    to_seq: u64,
+) -> anyhow::Result<Vec<Frame>> {
+    if from >= to {
+        return Ok(vec![]);
+    }
+    Ok(frames_in(
+        &read_span(file, from, to)?,
+        channel,
+        from_seq,
+        to_seq,
+    ))
 }
 
 /// The largest serialized frame delivered, below the tunnel's per-frame limit
@@ -700,8 +1055,6 @@ fn page(
         } else {
             split_record(&frame, MAX_DELIVER_BYTES)
         };
-        // Only the record at `from_seq` starts at `from_part`. `skip` is
-        // reset to 0 for every other record.
         for p in pieces.into_iter().skip(std::mem::take(&mut skip) as usize) {
             if out.len() >= max_frames {
                 return out;

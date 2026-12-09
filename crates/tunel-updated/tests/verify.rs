@@ -111,7 +111,7 @@ fn far_future() -> u64 {
 #[test]
 fn a_correctly_signed_current_payload_verifies() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0xab, 64);
@@ -136,7 +136,7 @@ fn a_correctly_signed_current_payload_verifies() {
 #[test]
 fn a_payload_whose_claimed_hash_is_one_byte_off_is_refused() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0xab, 64);
@@ -180,7 +180,7 @@ fn a_payload_whose_claimed_hash_is_one_byte_off_is_refused() {
 #[test]
 fn a_payload_replayed_after_the_first_successful_verification_is_spent() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0xcd, 64);
@@ -204,7 +204,7 @@ fn a_payload_replayed_after_the_first_successful_verification_is_spent() {
 #[test]
 fn a_payload_replayed_after_the_stage_was_consumed_is_still_spent() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0xef, 64);
@@ -236,7 +236,7 @@ fn a_payload_replayed_after_the_stage_was_consumed_is_still_spent() {
 #[test]
 fn a_stale_signature_over_a_superseded_bundle_is_refused() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let request_id = hex_id(0x55, 32);
@@ -266,7 +266,7 @@ fn a_stale_signature_over_a_superseded_bundle_is_refused() {
 #[test]
 fn a_signature_computed_over_a_different_request_id_is_refused() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x03, 64);
@@ -298,8 +298,8 @@ fn a_signature_computed_over_a_different_request_id_is_refused() {
 #[test]
 fn a_valid_signature_from_an_unpinned_key_is_refused() {
     let (_dir, store) = temp_store();
-    let pinned_key = SigningKey::generate(&mut rand::rngs::OsRng);
-    let unpinned_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let pinned_key = proto::identity::new_signing_key();
+    let unpinned_key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(pinned_key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x04, 64);
@@ -320,7 +320,7 @@ fn a_valid_signature_from_an_unpinned_key_is_refused() {
 #[test]
 fn no_pinned_signer_at_all_is_refused_distinctly() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
 
     let sha256 = hex_id(0x05, 64);
     let meta = stage(&store, &hex_id(0x88, 32), &sha256, far_future());
@@ -340,7 +340,7 @@ fn no_pinned_signer_at_all_is_refused_distinctly() {
 #[test]
 fn an_unknown_request_id_is_refused() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x06, 64);
@@ -373,7 +373,7 @@ fn an_unknown_request_id_is_refused() {
 #[test]
 fn a_claimed_serial_that_does_not_match_the_store_is_refused() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x07, 64);
@@ -402,7 +402,7 @@ fn an_expired_stage_is_refused() {
     // `proto::frame::now_ms() >= meta.expires_at` refusal accepted the expired
     // stage instead of returning `Expired`.
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x08, 64);
@@ -420,7 +420,7 @@ fn a_wrong_action_word_is_refused() {
     // so field-type checks cannot reject it. Observed mutation: removing the
     // `action != DEPLOY_ACTION` refusal accepted this payload.
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x09, 64);
@@ -442,7 +442,7 @@ fn a_wrong_action_word_is_refused() {
 #[test]
 fn a_payload_missing_a_required_field_is_malformed() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x0a, 64);
@@ -466,7 +466,7 @@ fn a_payload_missing_a_required_field_is_malformed() {
 #[test]
 fn a_request_id_that_is_not_lowercase_hex_is_the_wrong_shape() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x0b, 64);
@@ -505,7 +505,7 @@ fn concurrent_verification_of_the_same_payload_is_not_a_race() {
     for round in 0..ROUNDS {
         let (_dir, store) = temp_store();
         let store = Arc::new(store);
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = proto::identity::new_signing_key();
         pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
         let sha256 = hex_id(0x0c, 64);
@@ -556,7 +556,7 @@ fn a_refusal_is_recorded_in_the_log() {
     let (_dir, store) = temp_store();
     // An unknown request on an unprovisioned updater fails as
     // `NoSuchRequest`, before checking the empty pinned set.
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     let bogus_request_id = hex_id(0x0d, 32);
     let bogus_sha256 = hex_id(0x0e, 64);
     let message = deploy_inner_string(&bogus_request_id, &bogus_sha256, 1);
@@ -610,7 +610,6 @@ fn a_forged_constant_against_a_weak_pinned_key_is_refused() {
     let meta = stage(&store, &hex_id(0x1a, 32), &sha256, far_future());
     let serial = store.peek_next_serial().unwrap();
 
-    // The forged signature is `01` followed by 63 zero bytes.
     let forged_sig_bytes: Vec<u8> = std::iter::once(0x01u8)
         .chain(std::iter::repeat_n(0u8, 63))
         .collect();
@@ -630,13 +629,14 @@ fn a_forged_constant_against_a_weak_pinned_key_is_refused() {
 }
 
 /// Invalid base64 must return `BadEncoding` before cryptographic checks.
-/// Predicted mutation, not run: replacing `decode_signature`'s base64 error
-/// return with `unwrap_or_default()` would still return `BadEncoding` at the
-/// independent length check, so this case cannot distinguish that mutation.
+/// Observed mutation: replacing `decode_signature`'s base64 error return with
+/// `unwrap_or_default()` still returned `BadEncoding` at the independent
+/// length check, and every test in this file passed, so this case cannot
+/// distinguish that mutation.
 #[test]
 fn a_deploy_sig_that_is_not_valid_base64_is_bad_encoding() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x1b, 64);
@@ -660,7 +660,7 @@ fn a_deploy_sig_that_is_not_valid_base64_is_bad_encoding() {
 #[test]
 fn a_deploy_sig_of_the_wrong_decoded_length_is_bad_encoding() {
     let (_dir, store) = temp_store();
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = proto::identity::new_signing_key();
     pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
 
     let sha256 = hex_id(0x1d, 64);
@@ -675,6 +675,136 @@ fn a_deploy_sig_of_the_wrong_decoded_length_is_bad_encoding() {
             field: "deploy_sig"
         })
     );
+}
+
+/// The group order `L` of Ed25519, little-endian: `2^252 +
+/// 27742317777372353535851937790883648493`.
+const ED25519_L: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+];
+
+/// `y = 2` with the sign bit clear. No point on Ed25519 has this `y`, so the
+/// encoding does not decompress, yet it is 32 well-formed bytes (64 hex
+/// characters).
+const NOT_A_POINT: [u8; 32] = {
+    let mut b = [0u8; 32];
+    b[0] = 0x02;
+    b
+};
+
+/// A signature whose scalar `s` is replaced by `s + L` is the same value mod
+/// `L` but not canonical. It is 64 well-formed bytes, so the scalar check
+/// inside verification refuses it as `BadSignature`, never `BadEncoding`.
+/// The unaltered signature then verifies, so only the scalar decided.
+/// Observed mutation: a canonical-scalar check added to `decode_signature`
+/// (`s >= L` returned `BadEncoding`) failed this test. Every other test in
+/// this file still passed.
+#[test]
+fn a_non_canonical_scalar_is_bad_signature_not_bad_encoding() {
+    let (_dir, store) = temp_store();
+    let key = proto::identity::new_signing_key();
+    pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
+
+    let sha256 = hex_id(0x2b, 64);
+    let meta = stage(&store, &hex_id(0x2c, 32), &sha256, far_future());
+    let serial = store.peek_next_serial().unwrap();
+    let message = deploy_inner_string(&meta.request_id, &sha256, serial);
+    let sig = key.sign(message.as_bytes()).to_bytes();
+
+    // s < L < 2^253, so s + L fits in the 32 little-endian scalar bytes.
+    let mut tampered = sig;
+    let mut carry = 0u16;
+    for (byte, l) in tampered[32..].iter_mut().zip(ED25519_L) {
+        let sum = u16::from(*byte) + u16::from(l) + carry;
+        *byte = sum as u8;
+        carry = sum >> 8;
+    }
+    assert_eq!(carry, 0);
+
+    let mut payload = valid_payload(&meta, serial, &key);
+    payload["deploy_sig"] = json!(B64.encode(tampered));
+    assert_eq!(
+        verify_deploy(&store, &payload),
+        Err(VerifyError::BadSignature)
+    );
+
+    payload["deploy_sig"] = json!(B64.encode(sig));
+    assert!(verify_deploy(&store, &payload).is_ok());
+}
+
+/// A signature whose `R` does not decode as a curve point is 64 well-formed
+/// bytes as well, so it is `BadSignature`, never `BadEncoding`.
+/// Observed mutation: a point-decoding check added to `decode_signature`
+/// (`R` failing `VerifyingKey::from_bytes` returned `BadEncoding`) failed this
+/// test. Every other test in this file still passed.
+#[test]
+fn an_undecodable_r_is_bad_signature_not_bad_encoding() {
+    let (_dir, store) = temp_store();
+    let key = proto::identity::new_signing_key();
+    pin_signer(&store, &hex::encode(key.verifying_key().as_bytes()));
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&NOT_A_POINT).is_err());
+
+    let sha256 = hex_id(0x2d, 64);
+    let meta = stage(&store, &hex_id(0x2e, 32), &sha256, far_future());
+    let serial = store.peek_next_serial().unwrap();
+    let message = deploy_inner_string(&meta.request_id, &sha256, serial);
+    let mut sig = key.sign(message.as_bytes()).to_bytes();
+    sig[..32].copy_from_slice(&NOT_A_POINT);
+
+    let mut payload = valid_payload(&meta, serial, &key);
+    payload["deploy_sig"] = json!(B64.encode(sig));
+    assert_eq!(
+        verify_deploy(&store, &payload),
+        Err(VerifyError::BadSignature)
+    );
+}
+
+/// A deploy approval made by the phone's own code (`pwa/src/deploy-identity.ts`,
+/// with its vendored noble Ed25519) verifies with the real updater. The fixture
+/// was produced once by that code; `pwa/test/deploy-identity.test.ts` reproduces
+/// the signature and fingerprint from the same file, so a change on either side
+/// fails one of the two tests. The key is pinned through `trust_candidate`, as
+/// the desk does, and the fingerprint it returns must be the one the phone shows.
+/// Observed mutation: one changed byte of the fixture's `deploy_sig` gave
+/// `BadSignature` and failed this test.
+#[test]
+fn a_deploy_signature_made_by_the_phone_verifies() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/phone-deploy-signature.json")).unwrap();
+    let field = |name: &str| fixture[name].as_str().unwrap().to_string();
+    let serial = fixture["serial"].as_u64().unwrap();
+
+    // The seed and its public key were both written by the phone's code;
+    // deriving one from the other here checks they belong together.
+    let seed: [u8; 32] = hex::decode(field("seed_hex")).unwrap().try_into().unwrap();
+    let derived = SigningKey::from_bytes(&seed).verifying_key();
+    assert_eq!(hex::encode(derived.as_bytes()), field("public_hex"));
+
+    let request_id = field("request_id");
+    let sha256 = field("bundle_sha256");
+    assert_eq!(
+        deploy_inner_string(&request_id, &sha256, serial),
+        field("inner")
+    );
+
+    let (_dir, store) = temp_store();
+    let fingerprint = store.trust_candidate(&field("public_hex")).unwrap();
+    assert_eq!(fingerprint, field("fingerprint"));
+    store.promote_candidate(&fingerprint).unwrap();
+
+    stage(&store, &request_id, &sha256, far_future());
+    assert_eq!(store.peek_next_serial().unwrap(), serial);
+    let payload = json!({
+        "action": "deploy",
+        "request_id": request_id,
+        "bundle_sha256": sha256,
+        "serial": serial,
+        "deploy_sig": field("deploy_sig"),
+    });
+    let verified = verify_deploy(&store, &payload).expect("the phone's signature verifies");
+    assert_eq!(verified.request_id, request_id);
+    assert_eq!(verified.serial, serial);
 }
 
 /// Compare the independent envelope parser and verifier using
@@ -768,4 +898,42 @@ fn deploy_response_inner_and_verify_deploy_agree_on_shape() {
         reject_seen,
         "the fixed case set must exercise at least one reject case"
     );
+}
+
+/// Every refusal names its cause in one closed word, and each word belongs
+/// to the refused vocabulary a device has sentences for.
+///
+/// Mutation: map `Expired` to `invalid` in `VerifyError::reason_word`. Run:
+/// the `Expired` case fails.
+#[test]
+fn verify_refusal_reason_words() {
+    use proto::update::deploy_reason as w;
+    let cases: Vec<(VerifyError, &str)> = vec![
+        (VerifyError::Expired, w::EXPIRED),
+        (VerifyError::RequestSpent, w::ALREADY_USED),
+        (VerifyError::NoSuchRequest, w::NOT_WAITING),
+        (VerifyError::BadSignature, w::KEY_NOT_TRUSTED),
+        (VerifyError::NoPinnedSigner, w::KEY_NOT_TRUSTED),
+        (VerifyError::Malformed { field: "serial" }, w::INVALID),
+        (
+            VerifyError::WrongShape {
+                field: "request_id",
+            },
+            w::INVALID,
+        ),
+        (VerifyError::WrongAction, w::INVALID),
+        (
+            VerifyError::BadEncoding {
+                field: "deploy_sig",
+            },
+            w::INVALID,
+        ),
+        (VerifyError::HashMismatch, w::MISMATCH),
+        (VerifyError::SerialMismatch, w::MISMATCH),
+        (VerifyError::StoreError("disk".into()), w::INTERNAL),
+    ];
+    for (err, word) in cases {
+        assert_eq!(err.reason_word(), word, "{err:?}");
+        assert!(w::REFUSED.contains(&word), "{word} is not a refused word");
+    }
 }

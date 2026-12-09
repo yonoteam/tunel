@@ -28,11 +28,11 @@ use proto::link::{RefusalReason, RefusedCommand};
 use proto::payload::{
     Activity, ApprovalAck, ChatAck, CommandAck, CompactAck, CompactResult, Entry, ExecutionKind,
     FileEntry, FileListing, FileWindow, ForgetManyAck, FoundTranscript, HarnessModelAck,
-    HarnessModelResult, Heartbeat, LaunchAck, Listing, ModelRow, NativeState, NotifyState,
-    PayloadError, PreviewReady, Refused, ResidentCapabilities, ResidentExited, ResidentOrigin,
-    ServerPayload, APPROVAL_ACK, CHAT_ACK, FILE_LISTING, FILE_WINDOW, FORGET_ACK, FORGET_MANY_ACK,
-    FOUND_TRANSCRIPT, FOUND_TRANSCRIPT_REFUSALS, HEARTBEAT, LAUNCH_ACK, LISTING, MODELS,
-    NOTIFY_STATE, PREVIEW_READY, REFUSED, RESIDENT_EXITED, RESUME_ACK, STOP_ACK,
+    HarnessModelEntry, HarnessModelResult, Heartbeat, LaunchAck, Listing, ModelRow, NativeState,
+    NotifyState, PayloadError, PreviewReady, Refused, ResidentCapabilities, ResidentExited,
+    ResidentOrigin, ServerPayload, APPROVAL_ACK, CHAT_ACK, FILE_LISTING, FILE_WINDOW, FORGET_ACK,
+    FORGET_MANY_ACK, FOUND_TRANSCRIPT, FOUND_TRANSCRIPT_REFUSALS, HEARTBEAT, LAUNCH_ACK, LISTING,
+    MODELS, NOTIFY_STATE, PREVIEW_READY, REFUSED, RESIDENT_EXITED, RESUME_ACK, STOP_ACK,
 };
 
 /// A whole (unsplit) record on the control channel, which is the frame every
@@ -53,7 +53,6 @@ fn frame_of(kind: &str, body: serde_json::Value) -> Frame {
     }
 }
 
-/// Reads a body the way a device does, through the frame that carried it.
 fn read<P: ServerPayload>(kind: &str, body: serde_json::Value) -> Result<P, PayloadError> {
     P::from_frame(&frame_of(kind, body))
 }
@@ -1215,6 +1214,7 @@ fn a_body_can_be_built_without_a_frame_to_put_it_in() {
         here_sessions: Some(1),
         entries: vec![entry],
         error: None,
+        reason: None,
         nonce: None,
     };
     assert_eq!(
@@ -1253,6 +1253,7 @@ fn a_body_can_be_built_without_a_frame_to_put_it_in() {
         context_threshold_pct: None,
         harness_model: None,
         harness_models: None,
+        harness_model_entries: None,
         provider: None,
         stopping: false,
         stopping_note: None,
@@ -1363,6 +1364,7 @@ fn a_row_that_reports_no_context_stays_the_bytes_it_is_today() {
         context_threshold_pct: None,
         harness_model: None,
         harness_models: None,
+        harness_model_entries: None,
         provider: None,
         stopping: false,
         stopping_note: None,
@@ -1475,6 +1477,7 @@ fn a_context_reading_survives_a_round_trip_whole() {
         context_threshold_pct: Some(97),
         harness_model: None,
         harness_models: None,
+        harness_model_entries: None,
         provider: None,
         stopping: false,
         stopping_note: None,
@@ -1649,6 +1652,7 @@ fn a_row_reporting_no_model() -> ModelRow {
         context_threshold_pct: None,
         harness_model: None,
         harness_models: None,
+        harness_model_entries: None,
         provider: None,
         stopping: false,
         stopping_note: None,
@@ -1720,6 +1724,71 @@ fn a_row_from_a_server_that_predates_these_fields_still_reads() {
         serde_json::from_str(r#"{"id":"m","state":"running","last_activity":1}"#).unwrap();
     assert_eq!(row.harness_model, None);
     assert_eq!(row.harness_models, None);
+}
+
+#[test]
+fn offered_models_carry_their_names_through_a_round_trip() {
+    // The sheet shows each offered model by the name its harness gives it,
+    // and a switch still sends the id. An entry with no resolved model id
+    // omits the field rather than writing `null`.
+    let row = ModelRow {
+        harness_model: Some("claude-opus-5-5".into()),
+        harness_models: Some(vec!["opus".into(), "claude-opus-4-8".into()]),
+        harness_model_entries: Some(vec![
+            HarnessModelEntry {
+                id: "opus".into(),
+                label: "Opus 5.5".into(),
+                resolved: Some("claude-opus-5-5".into()),
+            },
+            HarnessModelEntry {
+                id: "claude-opus-4-8".into(),
+                label: "Opus 4.8".into(),
+                resolved: None,
+            },
+        ]),
+        ..a_row_reporting_no_model()
+    };
+    let body = serde_json::to_value(&row).unwrap();
+    assert_eq!(
+        body["harness_model_entries"],
+        serde_json::json!([
+            {"id": "opus", "label": "Opus 5.5", "resolved": "claude-opus-5-5"},
+            {"id": "claude-opus-4-8", "label": "Opus 4.8"},
+        ])
+    );
+    let back: ModelRow = serde_json::from_value(body).unwrap();
+    assert_eq!(back, row);
+}
+
+#[test]
+fn a_row_without_named_models_reads_as_before_and_writes_none() {
+    // A server older than the names, or a resident that offered no catalogue,
+    // sends only the ids. That row still reads, and a row holding no names
+    // writes none.
+    let row: ModelRow = serde_json::from_str(
+        r#"{"id":"m","state":"running","last_activity":1,"harness_models":["opus"]}"#,
+    )
+    .unwrap();
+    assert_eq!(row.harness_models, Some(vec!["opus".to_string()]));
+    assert_eq!(row.harness_model_entries, None);
+    let body = serde_json::to_string(&row).unwrap();
+    assert!(!body.contains("harness_model_entries"), "{body}");
+}
+
+#[test]
+fn a_named_model_entry_of_the_wrong_shape_is_refused() {
+    for body in [
+        r#"{"id":"m","state":"running","last_activity":1,"harness_model_entries":null}"#,
+        r#"{"id":"m","state":"running","last_activity":1,"harness_model_entries":["opus"]}"#,
+        r#"{"id":"m","state":"running","last_activity":1,"harness_model_entries":[{"id":"opus"}]}"#,
+        r#"{"id":"m","state":"running","last_activity":1,"harness_model_entries":[{"id":"opus","label":"Opus","resolved":null}]}"#,
+        r#"{"id":"m","state":"running","last_activity":1,"harness_model_entries":[{"id":"opus","label":7}]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ModelRow>(body).is_err(),
+            "read a malformed entry: {body}"
+        );
+    }
 }
 
 #[test]
@@ -2111,7 +2180,6 @@ fn a_refusal_carries_its_nonce_only_when_it_has_one() {
     );
     let back: Refused = read(REFUSED, with.to_body()).unwrap();
     assert_eq!(back.nonce.as_deref(), Some("0a1b2c3d4e5f6071"));
-    // An older record with no nonce still parses.
     let old: Refused = read(
         REFUSED,
         serde_json::json!({ "command": "launch", "because": "stale" }),
@@ -2206,7 +2274,6 @@ fn resolve_paths_body_bounds() {
             "candidates": vec!["c".repeat(bytes); count],
         })
     };
-    // A request exactly at every bound is accepted.
     let widest = ResolvePaths::from_body(&body(
         MAX_RESOLVE_CANDIDATES,
         MAX_RESOLVE_CANDIDATE_BYTES,
@@ -2216,7 +2283,6 @@ fn resolve_paths_body_bounds() {
     assert_eq!(widest.candidates.len(), MAX_RESOLVE_CANDIDATES);
     assert_eq!(widest.model_id, "tunel-a1b2");
 
-    // One past any bound is refused, naming the field that exceeded it.
     let field = |body: serde_json::Value| match ResolvePaths::from_body(&body) {
         Err(PayloadError::Invalid { field, .. }) => field,
         other => panic!("{body} was not refused as invalid: {other:?}"),
@@ -2240,7 +2306,6 @@ fn resolve_paths_body_bounds() {
             "an empty {empty} was read"
         );
     }
-    // An empty candidate list is still a valid request.
     assert!(ResolvePaths::from_body(&body(0, 0, 16)).is_ok());
     assert!(matches!(
         ResolvePaths::from_body(

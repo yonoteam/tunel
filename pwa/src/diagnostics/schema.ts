@@ -1,0 +1,249 @@
+export const DIAG_SCHEMA = 1;
+export const DIAG_PIECE_FRAME_BYTES = 48 * 1024;
+export const DIAG_MAX_STRING_BYTES = 16 * 1024;
+export const DIAG_MAX_T_MS = 86_400_000;
+export const DIAG_MAX_PX = 10_000_000;
+export const DIAG_GAP_MS = 50;
+export const DIAG_OLDER_SERVER_REFUSAL = "clients may not send 'diagnostics' frames";
+
+export const DIAG_WORDS = {
+  activity: ['scrolling', 'drawing'],
+  browser: ['safari', 'chrome', 'firefox', 'edge', 'other'],
+  bundle: ['app.js', 'editor.js'],
+  card_change: ['shown', 'answered', 'withdrawn', 'redrawn', 'removed'],
+  card_kind: ['approval', 'question', 'deploy', 'root', 'enroll', 'other'],
+  direction: ['older', 'newer'],
+  display: ['home-screen', 'browser'],
+  error_category: ['type-error', 'range-error', 'reference-error', 'syntax-error', 'rejection', 'pdf', 'unknown'],
+  focus_cause: ['rebuild', 'navigation'],
+  focus_change: ['gained', 'lost'],
+  history_phase: ['asked', 'read-sent', 'read-answered', 'committed', 'cancelled', 'edge', 'failed'],
+  lifecycle_change: [
+    'visible', 'hidden', 'pageshow-new', 'pageshow-restored',
+    'pagehide', 'pagehide-persisted', 'controller-changed', 'reload',
+  ],
+  link_change: ['opened', 'closed', 'resumed', 'ack'],
+  pane: ['resident', 'subagent', 'found', 'file'],
+  pdf_stage: ['ready', 'rendered', 'fatal'],
+  render_reason: ['frame', 'history', 'navigation', 'preference', 'resize', 'other'],
+  touch_phase: ['start', 'end', 'cancel'],
+  viewport_trigger: ['resize', 'scroll', 'focus', 'visibility', 'pageshow', 'media-settled'],
+} as const;
+
+export type Activity = typeof DIAG_WORDS.activity[number];
+export type Browser = typeof DIAG_WORDS.browser[number];
+export type Bundle = typeof DIAG_WORDS.bundle[number];
+export type CardChange = typeof DIAG_WORDS.card_change[number];
+export type CardKind = typeof DIAG_WORDS.card_kind[number];
+export type Direction = typeof DIAG_WORDS.direction[number];
+export type Display = typeof DIAG_WORDS.display[number];
+export type ErrorCategory = typeof DIAG_WORDS.error_category[number];
+export type FocusCause = typeof DIAG_WORDS.focus_cause[number];
+export type FocusChange = typeof DIAG_WORDS.focus_change[number];
+export type HistoryPhase = typeof DIAG_WORDS.history_phase[number];
+export type LifecycleChange = typeof DIAG_WORDS.lifecycle_change[number];
+export type LinkChange = typeof DIAG_WORDS.link_change[number];
+export type Pane = typeof DIAG_WORDS.pane[number];
+export type PdfStage = typeof DIAG_WORDS.pdf_stage[number];
+export type RenderReason = typeof DIAG_WORDS.render_reason[number];
+export type TouchPhase = typeof DIAG_WORDS.touch_phase[number];
+export type ViewportTrigger = typeof DIAG_WORDS.viewport_trigger[number];
+
+export interface DiagPiece {
+  schema: typeof DIAG_SCHEMA;
+  recording: string;
+  segment: number;
+  piece: number;
+  last?: boolean;
+  dropped: { events: number; pieces: number };
+  events: DiagEvent[];
+}
+
+export interface StartEvent {
+  kind: 'start';
+  t: number;
+  build: string;
+  display: Display;
+  browser: Browser;
+  browser_major: number;
+  screen_w: number;
+  screen_h: number;
+  viewport_w: number;
+  viewport_h: number;
+  dpr_pct: number;
+  format_messages: boolean;
+  thinking_animation: boolean;
+}
+
+export interface ScrollEvent {
+  kind: 'scroll';
+  t: number;
+  pane: Pane;
+  pane_no: number;
+  at?: string;
+  top: number;
+  height: number;
+  viewport: number;
+}
+
+export interface HistoryEvent {
+  kind: 'history';
+  t: number;
+  pane_no: number;
+  batch: number;
+  at: string;
+  direction: Direction;
+  phase: HistoryPhase;
+  since_ask_ms: number;
+  floor: boolean;
+  newest: boolean;
+  rows_added?: number;
+  rows_removed?: number;
+  correction?: number;
+  seq?: number;
+  part?: number;
+}
+
+export interface CallbackGapEvent {
+  kind: 'callback-gap';
+  t: number;
+  gap_ms: number;
+  activity: Activity;
+}
+
+export interface TouchEvent {
+  kind: 'touch';
+  t: number;
+  phase: TouchPhase;
+  control: string;
+  at?: string;
+  gesture: number;
+  acted?: boolean;
+}
+
+/** A two-finger text-zoom pinch: its start, then how it ended. */
+export interface PinchEvent {
+  kind: 'pinch';
+  t: number;
+  phase: TouchPhase;
+  at?: string;
+  moves: number;
+  ratio_pct: number;
+}
+
+export interface FocusEvent {
+  kind: 'focus';
+  t: number;
+  field: string;
+  change: FocusChange;
+  cause?: FocusCause;
+  text?: string;
+}
+
+export interface ViewportEvent {
+  kind: 'viewport';
+  t: number;
+  height: number;
+  offset_top: number;
+  scale_pct: number;
+  trigger: ViewportTrigger;
+}
+
+export interface LifecycleEvent {
+  kind: 'lifecycle';
+  t: number;
+  change: LifecycleChange;
+}
+
+export interface LinkEvent {
+  kind: 'link';
+  t: number;
+  change: LinkChange;
+  code?: number;
+  rtt_ms?: number;
+}
+
+export interface CardEvent {
+  kind: 'card';
+  t: number;
+  card: CardKind;
+  request_id: string;
+  change: CardChange;
+}
+
+export interface RenderEvent {
+  kind: 'render';
+  t: number;
+  reason: RenderReason;
+  pane_no?: number;
+  at?: string;
+  rows: number;
+  correction?: number;
+}
+
+export interface ErrorEvent {
+  kind: 'error';
+  t: number;
+  category: ErrorCategory;
+  bundle?: Bundle;
+  line?: number;
+  column?: number;
+  pdf_stage?: PdfStage;
+}
+
+export type DiagEvent =
+  | StartEvent
+  | ScrollEvent
+  | HistoryEvent
+  | CallbackGapEvent
+  | TouchEvent
+  | PinchEvent
+  | FocusEvent
+  | ViewportEvent
+  | LifecycleEvent
+  | LinkEvent
+  | CardEvent
+  | RenderEvent
+  | ErrorEvent;
+
+export const DIAG = {
+  start(fields: Omit<StartEvent, 'kind'>): StartEvent {
+    return { ...fields, kind: 'start' };
+  },
+  scroll(fields: Omit<ScrollEvent, 'kind'>): ScrollEvent {
+    return { ...fields, kind: 'scroll' };
+  },
+  history(fields: Omit<HistoryEvent, 'kind'>): HistoryEvent {
+    return { ...fields, kind: 'history' };
+  },
+  'callback-gap'(fields: Omit<CallbackGapEvent, 'kind'>): CallbackGapEvent {
+    return { ...fields, kind: 'callback-gap' };
+  },
+  touch(fields: Omit<TouchEvent, 'kind'>): TouchEvent {
+    return { ...fields, kind: 'touch' };
+  },
+  pinch(fields: Omit<PinchEvent, 'kind'>): PinchEvent {
+    return { ...fields, kind: 'pinch' };
+  },
+  focus(fields: Omit<FocusEvent, 'kind'>): FocusEvent {
+    return { ...fields, kind: 'focus' };
+  },
+  viewport(fields: Omit<ViewportEvent, 'kind'>): ViewportEvent {
+    return { ...fields, kind: 'viewport' };
+  },
+  lifecycle(fields: Omit<LifecycleEvent, 'kind'>): LifecycleEvent {
+    return { ...fields, kind: 'lifecycle' };
+  },
+  link(fields: Omit<LinkEvent, 'kind'>): LinkEvent {
+    return { ...fields, kind: 'link' };
+  },
+  card(fields: Omit<CardEvent, 'kind'>): CardEvent {
+    return { ...fields, kind: 'card' };
+  },
+  render(fields: Omit<RenderEvent, 'kind'>): RenderEvent {
+    return { ...fields, kind: 'render' };
+  },
+  error(fields: Omit<ErrorEvent, 'kind'>): ErrorEvent {
+    return { ...fields, kind: 'error' };
+  },
+};

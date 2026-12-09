@@ -8,9 +8,8 @@ import { RAIL_ABOVE_BYTES, WINDOW_TARGET_BYTES } from '../../src/views/reader-li
 import type { FileEntry } from '../../src/frame-body.js';
 
 const h: FilesHandlers & Record<string, ReturnType<typeof vi.fn>> = {
-  onListDir: vi.fn(), onOpenFile: vi.fn(), onReaderBack: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
-  onReaderIdle: vi.fn(), onOpenPath: vi.fn(), onCloseFiles: vi.fn(), onPreview: vi.fn(),
-  onOpenApp: vi.fn(),
+  onListDir: vi.fn(), onOpenFile: vi.fn(), onFileBack: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(),
+  onReaderIdle: vi.fn(), onOpenPath: vi.fn(), onCloseFiles: vi.fn(),
 };
 
 beforeEach(() => {
@@ -52,6 +51,21 @@ const pathField = (root: HTMLElement): HTMLInputElement =>
 
 const rowNames = (root: HTMLElement): string[] =>
   Array.from(root.querySelectorAll('[data-entry]')).map((r) => r.getAttribute('data-entry')!);
+
+// Mutation: omit the listing row size from the open call.
+test('every file row calls the one open handler with its folder and size', () => {
+  const names = ['notes.txt', 'page.html', 'paper.pdf', 'tunel-app.toml'];
+  const sizes = [3, 10, 1887437, 40];
+  const root = mount(view({ modelId: 'm1', path: 'Programs/yearly',
+    entries: names.map((name, i) => entry({ name, size: sizes[i] })) }));
+  for (const name of names) {
+    const button = root.querySelector(`[data-entry="${name}"] .rowhit`) as HTMLButtonElement;
+    expect(button.getAttribute('aria-label')).toBe(`${name === 'paper.pdf' ? 'View' : 'Open'} ${name}`);
+    button.click();
+  }
+  expect(vi.mocked(h.onOpenFile).mock.calls).toEqual(names.map((name, i) =>
+    ['m1', `Programs/yearly/${name}`, { kind: 'listing', folder: 'Programs/yearly' }, sizes[i]]));
+});
 
 // A redraw that replaces a focused path field loses its value and dismisses
 // the iOS keyboard. Check identity and focus: existence alone also passes
@@ -124,48 +138,19 @@ test('a folder row asks for a listing and a file row opens the file', () => {
   expect(h.onOpenFile).not.toHaveBeenCalled();
 
   tap('browse.rs');
-  expect(h.onOpenFile).toHaveBeenCalledWith('dotfiles-db55', 'crates/tunel-cp/src/browse.rs');
+  expect(h.onOpenFile).toHaveBeenCalledWith('dotfiles-db55', 'crates/tunel-cp/src/browse.rs',
+    { kind: 'listing', folder: 'crates/tunel-cp/src' }, 8_601);
   expect(h.onListDir).toHaveBeenCalledTimes(1);
 });
 
-// Route HTML pages to apps, PDFs to the document viewer, and other
-// files to the editor based on the displayed name.
-test('a page opens as an app, a PDF as a document, and everything else in the editor', () => {
-  const root = mount(view({
-    entries: [
-      entry({ name: 'state-of-play.html', size: 58_000, modified: 5 }),
-      entry({ name: 'index.htm', size: 900, modified: 5 }),
-      entry({ name: 'report.PDF', size: 1_887_437, modified: 5 }),
-      entry({ name: 'read.rs', size: 8_601, modified: 5 }),
-      entry({ name: 'htmlish', size: 12, modified: 5 }),
-    ],
-  }));
-  const tap = (name: string) =>
-    (root.querySelector(`[data-entry="${name}"] .rowhit`) as HTMLButtonElement).click();
-
-  tap('state-of-play.html');
-  tap('index.htm');
-  expect(vi.mocked(h.onOpenApp).mock.calls).toEqual([
-    ['dotfiles-db55', 'crates/tunel-cp/src/state-of-play.html'],
-    ['dotfiles-db55', 'crates/tunel-cp/src/index.htm'],
-  ]);
-  // Extension matching must be case-insensitive or `report.PDF` would
-  // open as unreadable text.
-  tap('report.PDF');
-  expect(vi.mocked(h.onPreview).mock.calls).toEqual([
-    ['dotfiles-db55', 'crates/tunel-cp/src/report.PDF', 1_887_437],
-  ]);
-  expect(h.onOpenFile).not.toHaveBeenCalled();
-
-  // A substring in the filename is insufficient for extension matching.
-  tap('read.rs');
-  tap('htmlish');
-  expect(vi.mocked(h.onOpenFile).mock.calls).toEqual([
-    ['dotfiles-db55', 'crates/tunel-cp/src/read.rs'],
-    ['dotfiles-db55', 'crates/tunel-cp/src/htmlish'],
-  ]);
-  expect(h.onPreview).toHaveBeenCalledTimes(1);
-  expect(h.onOpenApp).toHaveBeenCalledTimes(2);
+// Mutation: omit the listing size from the unified open call.
+test('case-insensitive extensions and plain names use the same open handler', () => {
+  const entries = [entry({ name: 'index.htm', size: 900 }), entry({ name: 'report.PDF', size: 1_887_437 }),
+    entry({ name: 'read.rs', size: 8_601 }), entry({ name: 'htmlish', size: 12 })];
+  const root = mount(view({ entries }));
+  for (const e of entries) (root.querySelector('[data-entry="' + e.name + '"] .rowhit') as HTMLElement).click();
+  expect(vi.mocked(h.onOpenFile).mock.calls).toEqual(entries.map((e) =>
+    ['dotfiles-db55', 'crates/tunel-cp/src/' + e.name, { kind: 'listing', folder: 'crates/tunel-cp/src' }, e.size]));
 });
 
 test('a file row carries its size and a folder row does not', () => {
@@ -248,7 +233,6 @@ function measurable(root: HTMLElement): HTMLElement {
   return root;
 }
 
-// Send movement and release to the document after pressing the ball.
 // This exercises fallback tracking when the pointer leaves the 44px ball.
 // The distance `by` is pixels, and release can be deferred.
 function drag(root: HTMLElement, by: number, release = true): void {
@@ -376,7 +360,6 @@ test('the ball reports where the reader has scrolled to, not where the span begi
 
   const at = 3 * WINDOW_TARGET_BYTES / (READER_TOTAL - WINDOW_TARGET_BYTES);
   expect(Number(ballOf(root).getAttribute('data-rail-at'))).toBeCloseTo(at, 3);
-  // Update the tag with the visible line and percentage as well as the ball.
   expect(tagOf(root).textContent).toContain('line 301');
   expect(tagOf(root).textContent).toContain(`${Math.round(at * 100)}%`);
 });
@@ -449,7 +432,6 @@ test('every window the reader holds is drawn, in the order they sit in the file'
     .toEqual(['1', '2']);
 });
 
-// Keep the current text readable while requesting the next window.
 test('a window in flight waits under the text rather than in place of it', () => {
   const root = mount(reading({ loading: true }));
   expect(root.querySelector('[data-reader-text]')?.textContent).toContain('canonicalize');
@@ -481,9 +463,8 @@ test('each refusal word has its own sentence, and not_text does not leave an emp
   expect(banner.getAttribute('data-reader-refused')).toBe('not_text');
   expect(banner.textContent).toBe('Not a text file.');
   expect(root.querySelector('[data-reader-text]')).toBeNull();
-  // Keep the size beside the approved refusal sentence without extra
-  // explanation about extensions.
-  expect(root.querySelector('.reader-note')?.textContent).toBe('24 KB.');
+  // Mutation: retain the size line under a refusal.
+  expect(root.querySelector('.reader-note')).toBeNull();
   expect(root.textContent).not.toMatch(/extension/);
 
   renderFiles(root, reading({ refused: 'unreadable' }), h);
@@ -494,14 +475,12 @@ test('each refusal word has its own sentence, and not_text does not leave an emp
   const tooLarge = (root.querySelector('[data-reader-refused]') as HTMLElement).textContent!;
   expect(tooLarge).not.toBe(unreadable);
 
-  // Use a readable fallback for unknown refusal words.
   renderFiles(root, reading({ refused: 'a_word_from_a_newer_server' }), h);
   const unknown = (root.querySelector('[data-reader-refused]') as HTMLElement).textContent!;
   expect(unknown.length).toBeGreaterThan(10);
   expect(unknown).not.toContain('a_word_from_a_newer_server');
 });
 
-// Opening a file must preserve the focused path input and its partial text.
 test('opening the reader leaves the half-typed path, and the keyboard, alone', () => {
   const root = mount(view());
   const input = pathField(root);
@@ -516,13 +495,13 @@ test('opening the reader leaves the half-typed path, and the keyboard, alone', (
   expect(document.activeElement).toBe(after);
 });
 
-// The reader's Back has its own handler: the model decides where it goes.
-test('the reader’s way back is its own, labelled Files unless told where it goes', () => {
+// Mutation: wire the reader Back to onCloseFiles.
+test('the reader’s Back is the one Back', () => {
   const root = mount(reading());
   const back = root.querySelector('[data-files-back]') as HTMLButtonElement;
   expect(back.textContent).toBe('Files');
   back.click();
-  expect(h.onReaderBack).toHaveBeenCalledOnce();
+  expect(h.onFileBack).toHaveBeenCalledOnce();
   expect(h.onListDir).not.toHaveBeenCalled();
   expect(h.onCloseFiles).not.toHaveBeenCalled();
   renderFiles(root, { ...reading(), readerBack: 'Chat' }, h);
@@ -532,7 +511,7 @@ test('the reader’s way back is its own, labelled Files unless told where it go
 test('a file too large to edit says so above its text', () => {
   const root = mount({ ...reading(), file: { ...reading().file!, tooLargeToEdit: true } });
   expect(root.querySelector('[data-too-large-to-edit]')!.textContent)
-    .toBe('This file is too large to edit on the phone.');
+    .toBe('This file is too large to edit.');
   renderFiles(root, reading(), h);
   expect(root.querySelector('[data-too-large-to-edit]')).toBeNull();
 });
@@ -629,7 +608,7 @@ describe('the reader as a span', () => {
     renderFiles(root, readerView({ total: 40, windows: [
       ...windows, { offset: 20, length: 20, text: 'third\n', first_line: 3 },
     ] }), h);
-    expect(root.querySelector('[data-reader-window="0"]')).not.toBe(row);
+    expect(root.querySelector('[data-reader-window="0"]')).toBe(row);
     expect([...root.querySelectorAll('[data-reader-window]')]
       .map((b) => b.getAttribute('data-reader-window'))).toEqual(['0', '20']);
   });
@@ -644,19 +623,18 @@ describe('the reader as a span', () => {
     expect(sp.textContent).toBe('');
   });
 
-  // Refusals include file size, which may change as a file grows.
-  // Include `total` in the render signature or a repeated `too_large`
-  // refusal at the same path would retain the old byte count.
-  it('redraws a second refusal that names a different size', () => {
+  // Mutation: retain the size line under a refusal after its size changes.
+  it('a refusal has no size line even after the file grows', () => {
     const refused = (total: number) =>
       readerView({ total, windows: [], refused: 'too_large' });
 
     const root = mount(refused(24_576));
-    expect(root.querySelector('[data-reader]')?.textContent).toContain(fileSize(24_576));
+    expect(root.querySelector('[data-reader]')?.textContent).toBe('This file is too large to open.');
 
     renderFiles(root, refused(98_304), h);
     const shown = root.querySelector('[data-reader]')?.textContent ?? '';
-    expect(shown).toContain(fileSize(98_304));
+    expect(shown).toBe('This file is too large to open.');
+    expect(root.querySelector('.reader-note')).toBeNull();
     expect(shown).not.toContain(fileSize(24_576));
   });
 
@@ -686,7 +664,7 @@ describe('the reader as a span', () => {
       { offset: 9000, length: 9000, text: 'here', first_line: 40 },
     ] }));
     const sc = root.querySelector('[data-reader-scroll]') as HTMLElement;
-    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 0 });
+    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 1 });
     giveGeometry(root.querySelector('[data-reader-spacer="0"]') as HTMLElement,
       { offsetTop: 0, offsetHeight: 900 });
     sc.dispatchEvent(new Event('scroll'));
@@ -703,7 +681,7 @@ describe('the reader as a span', () => {
       { offset: 33576, length: 9000, text: 'here', first_line: 40 },
     ] }));
     const sc = root.querySelector('[data-reader-scroll]') as HTMLElement;
-    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 0 });
+    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 1 });
     giveGeometry(root.querySelector('[data-reader-spacer="24576"]') as HTMLElement,
       { offsetTop: 0, offsetHeight: 900 });
     sc.dispatchEvent(new Event('scroll'));
@@ -720,7 +698,7 @@ describe('the reader as a span', () => {
     const held = readerView({ total: 100000, windows: [{ offset: 24576, length: 9000, text: 'x' }] });
     const root = mountWith(handlers, held);
     const sc = scrollerOf(root);
-    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 0 });
+    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 1 });
 
     renderFiles(root, held, handlers);   // Simulate a redraw after layout becomes measurable.
     expect(spy).not.toHaveBeenCalled();
@@ -753,8 +731,6 @@ describe('the reader as a span', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  // A refused edge must explain the stopped loading while retaining
-  // the text already available.
   it('says the operator\'s sentence at a dead edge, with the text that is already held still on screen', () => {
     const spy = vi.fn();
     const root = mountWith({ ...h, onReadWindow: spy }, readerView({
@@ -763,14 +739,14 @@ describe('the reader as a span', () => {
     }));
     const sc = scrollerOf(root);
     expect(sc.textContent).toContain('still readable up to here');
-    expect(sc.textContent).toContain('Either try to reload the file or the file is corrupted.');
+    expect(sc.textContent).toContain('The rest of this file couldn’t be read. Try again.');
 
     // Repeated scrolls at a refused edge must neither request again
     // nor change the explanation. This checks the view-side guard.
     giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 1500 });
     for (let i = 0; i < 4; i += 1) sc.dispatchEvent(new Event('scroll'));
     expect(spy).not.toHaveBeenCalled();
-    expect(sc.textContent).toContain('Either try to reload the file or the file is corrupted.');
+    expect(sc.textContent).toContain('The rest of this file couldn’t be read. Try again.');
   });
 
   it('says the sentence at the top when the top edge is the one the server refused, without touching the bottom', () => {
@@ -780,7 +756,7 @@ describe('the reader as a span', () => {
     }));
     const sc = scrollerOf(root);
     const kids = [...sc.children];
-    expect(kids[0]?.textContent).toContain('Either try to reload the file or the file is corrupted.');
+    expect(kids[1]?.textContent).toContain('The rest of this file couldn’t be read. Try again.');
     expect(sc.textContent).toContain('held from the middle');
   });
 
@@ -791,16 +767,17 @@ describe('the reader as a span', () => {
     const waiting = (root: HTMLElement) => {
       const kids = [...scrollerOf(root).children];
       return {
-        first: kids[0]?.hasAttribute('data-reader-loading') === true,
-        last: kids[kids.length - 1]?.hasAttribute('data-reader-loading') === true,
+        first: kids[1]?.querySelector('[data-reader-loading]') !== null
+          && kids[1]?.hasAttribute('data-history-status') === true,
+        last: kids.at(-1)?.querySelector('[data-reader-loading]') !== null
+          && kids.at(-1)?.hasAttribute('data-history-end') === true,
       };
     };
 
-    // Scrolling at the top requests the preceding window.
     const up = vi.fn();
     const upHandlers = { ...h, onReadWindow: up };
     const above = mountWith(upHandlers, readerView({ total: 100000, windows: held }));
-    giveGeometry(scrollerOf(above), { clientHeight: 600, scrollHeight: 2000, scrollTop: 0 });
+    giveGeometry(scrollerOf(above), { clientHeight: 600, scrollHeight: 2000, scrollTop: 1 });
     scrollerOf(above).dispatchEvent(new Event('scroll'));
     expect(up).toHaveBeenCalledWith('m1', 'f.md', 0);
     renderFiles(above, readerView({ total: 100000, windows: held, loading: true }), upHandlers);
@@ -816,20 +793,35 @@ describe('the reader as a span', () => {
     expect(waiting(below)).toEqual({ first: false, last: true });
   });
 
-  it('does not evict while the reader is still scrolling', () => {
-    vi.useFakeTimers();
+  it('evicts once after shared settlement, even when scrollend precedes finger release', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     const spy = vi.fn();
     const root = mountWith({ ...h, onReaderIdle: spy }, readerView(bigSpan()));
-    const sc = root.querySelector('[data-reader-scroll]') as HTMLElement;
-    giveGeometry(sc, { clientHeight: 600, scrollHeight: 90000, scrollTop: 40000 });
-    sc.dispatchEvent(new Event('scroll'));
-    vi.advanceTimersByTime(100);
-    sc.dispatchEvent(new Event('scroll'));   // The next scroll restarts the idle timer.
-    vi.advanceTimersByTime(100);
-    expect(spy).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(60);              // The elapsed idle interval is now 160ms, beyond the 150ms threshold.
-    expect(spy).toHaveBeenCalled();
-    vi.useRealTimers();
+    document.body.append(root);
+    try {
+      const sc = scrollerOf(root);
+      giveGeometry(sc, { clientHeight: 600, scrollHeight: 90000, scrollTop: 40000 });
+      sc.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(150);
+      expect(spy).not.toHaveBeenCalled();
+
+      const touch = (type: string, count: number) => {
+        const event = new Event(type);
+        Object.defineProperty(event, 'touches', { value: { length: count } });
+        sc.dispatchEvent(event);
+      };
+      touch('touchstart', 1);
+      sc.dispatchEvent(new Event('scrollend'));
+      vi.advanceTimersByTime(150);
+      expect(spy).not.toHaveBeenCalled();
+      touch('touchend', 0);
+      vi.advanceTimersByTime(149);
+      expect(spy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(spy).toHaveBeenCalledTimes(1);
+      sc.dispatchEvent(new Event('scrollend'));
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally { root.remove(); vi.useRealTimers(); }
   });
 });
 
@@ -868,4 +860,40 @@ test('a row that opens in the editor is named Open, a PDF View, a folder Open', 
   expect(label('read.rs')).toBe('Open read.rs');
   expect(label('bin')).toBe('Open bin');
   expect(label('a.pdf')).toBe('View a.pdf');
+});
+
+// Mutation: show only the generic listing error and omit its disclosure.
+test('an unlisted listing error keeps its words behind the triangle across redraws', () => {
+  const v = { ...view(), error: 'Couldn’t open. Try again.', errorDetail: 'reading /srv/private: denied' };
+  const root = mount(v);
+  const disclosure = root.querySelector<HTMLDetailsElement>('[data-files-error] details.unfold')!;
+  expect(disclosure).not.toBeNull();
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.querySelector('summary')?.textContent).toBe(v.error);
+  expect(disclosure.querySelector('[data-unfold-text]')?.textContent)
+    .toBe('The folder could not be opened.\n\n' + v.errorDetail);
+  expect(rowNames(root)).toEqual(['bin', 'daemon', 'browse.rs', 'launcher.rs']);
+  disclosure.open = true;
+  disclosure.dispatchEvent(new Event('toggle'));
+  renderFiles(root, v, h);
+  expect(root.querySelector<HTMLDetailsElement>('details')?.open).toBe(true);
+  renderFiles(root, view(), h);
+  renderFiles(root, v, h);
+  expect(root.querySelector<HTMLDetailsElement>('details')?.open).toBe(false);
+  renderFiles(root, { ...v, errorDetail: '' }, h);
+  expect(root.querySelector('details')).toBeNull();
+});
+
+// An empty folder is the computer's own thing, not Tunel's, so it says nothing.
+// The word for a wait is Loading, on the left inside the reader and centred for the list.
+test('an empty folder draws no text, and a wait draws the one word', async () => {
+  const { LOADING } = await import('../../src/views/parts.js');
+  const empty = mount(view({ entries: [] }));
+  expect(empty.querySelector('.browse-loading'), 'no text stands in for an empty folder').toBeNull();
+  expect(empty.querySelectorAll('.entries-slot > :not(.is-up)')).toHaveLength(0);
+  expect(empty.querySelector('[data-files-empty]')).toBeNull();
+  const waiting = mount(view({ entries: [], loading: true }));
+  expect(waiting.querySelector('.browse-loading')?.textContent).toBe(LOADING);
+  const reading_ = mount(reading({ loading: true }));
+  expect(reading_.querySelector('[data-reader-loading]')?.textContent).toBe(LOADING);
 });

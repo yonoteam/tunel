@@ -117,7 +117,7 @@ make_repo() {
 }
 
 # Isolate fixture runs from the enclosing runner so fake gate results cannot
-# enter the real manifest. Pass only `gate_manifest` when set.
+# enter the real manifest.
 # Merge stdout and stderr into the output file except for --list-selected:
 # write its stderr to <output>.err so stdout contains only gate names.
 gate_manifest=''
@@ -274,8 +274,6 @@ if grep -Fq 'test:unit' "$command_log"; then
     exit 1
 fi
 
-# The live manifest must record the selection before gate results, in the
-# same order as the printed manifest.
 live="$test_root/live-manifest"
 out="$test_root/live.out"
 gate_manifest=$live
@@ -289,7 +287,6 @@ assert_equal "live manifest gates" \
     "$(sed -n '/^QUALITY GATE MANIFEST$/,/^QUALITY GATE FAILED$/p' "$out" | grep -E '^(PASS|FAIL|NOT-RUN) ')" \
     "$(tail -n +2 "$live")"
 
-# Bare `make check` must fail through the runner and name both targets.
 out="$test_root/bare.out"
 if (cd "$repo" && env -u TUNEL_RUN_MANIFEST -u TUNEL_RUN_HOLDER make --no-print-directory check) >"$out" 2>&1; then
     printf 'bare make check unexpectedly succeeded\n' >&2
@@ -304,7 +301,6 @@ if (cd "$repo" && make -n --no-print-directory check-fast) >"$test_root/check-fa
     exit 1
 fi
 
-# An empty change set must exit non-zero.
 out="$test_root/empty.out"
 if run_gate "$repo" "$out" '' --affected; then
     printf 'an empty change set unexpectedly passed\n' >&2
@@ -365,6 +361,7 @@ cases=(
     'crates/tunel-cp/tests/chat.rs'           'cargo-clippy cargo-fmt cargo-test test-waits'
     'crates/proto/tests/vectors/a.json'       "$rust"
     'crates/tunel-cp/tests/constants.json'    "$rust"
+    'crates/tunel-cp/tests/phone-sentences.json' "$rust"
     'crates/tunel-cp/tests/fixtures/fake-claude.sh' "$rust"
     'crates/tunel-cp/tests/fixtures/subagents/a.jsonl' 'cargo-clippy cargo-fmt cargo-test test-waits'
     'crates/tunel-cp/src/lifecycle/tests/marks.rs' "$rust"
@@ -420,7 +417,6 @@ for ((i = 0; i < ${#cases[@]}; i += 2)); do
     [[ ${cases[$i]} != pwa/src/app.ts ]] || pwa_out=$out
 done
 
-# Report deferred device coverage only when pwa-device was not selected.
 device_note='pwa-device was not selected: the full gate runs WebKit before a merge.'
 assert_contains "device note for a Rust path" "$device_note" "$rust_out"
 if grep -Fq "$device_note" "$pwa_out"; then
@@ -439,7 +435,7 @@ assert_equal "loop-stops last command" 'node||scripts/check-test-waits.mjs' "$(t
 assert_contains "loop-stops manifest" 'NOT-RUN cargo-test (stage static failed)' "$out"
 assert_contains "loop-stops manifest" 'NOT-RUN pwa-walkthrough (stage static failed)' "$out"
 
-# Gate selection must not execute gates. The --paths input uses the current
+# The --paths input uses the current
 # dependency table.
 out="$test_root/list-paths.out"
 run_gate "$rust_repo" "$out" '' --list-selected --paths <<<'crates/proto/src/frame.rs' || { cat "$out" >&2; exit 1; }
@@ -452,7 +448,6 @@ out="$test_root/list-everything.out"
 run_gate "$rust_repo" "$out" '' --list-selected --everything || { cat "$out" >&2; exit 1; }
 assert_equal "list-selected --everything" "$(tr ' ' '\n' <<<"$all_gates")" "$(cat "$out")"
 
-# A docs-only change must skip every gate and report each skip.
 assert_equal "docs-only manifest" \
     "$(printf 'QUALITY GATE MANIFEST\n'; for g in $all_gates; do printf 'SKIP %s (no changed path selects it)\n' "$g"; done; printf 'QUALITY GATE PASSED\n')" \
     "$(manifest_from "$docs_only_out")"
@@ -717,7 +712,6 @@ printf "const r = spawnSync('x', [], { env: { ...process.env, PATH: dir } });\n"
 out="$test_root/lint-clean.out"
 "$real_node" "$repo_root/scripts/check-test-waits.mjs" "$clean" >"$out" 2>&1 || { cat "$out" >&2; exit 1; }
 
-# A PATH violation alone must fail the lint independently of sleep findings.
 path_only="$test_root/lint-path-only"
 mkdir -p "$path_only/crates/a/tests"
 printf 'fn a() { std::env::set_var("PATH", fake); }\n' >"$path_only/crates/a/tests/t.rs"
@@ -726,7 +720,6 @@ if "$real_node" "$repo_root/scripts/check-test-waits.mjs" "$path_only" >"$test_r
     exit 1
 fi
 
-# Each missing prerequisite is isolated from the others and scoped to cargo-test.
 for missing in minisign socat python3; do
     missing_bin="$test_root/no-$missing"
     mkdir -p "$missing_bin"

@@ -1,5 +1,5 @@
 /** Test pairing, reconnects, ranges, gaps and request families without a dedicated
- * suite. Shared paired connections come from `helpers/conn-fixture.ts`.
+ * suite.
  *
  * Keep read, preview, found-transcript, root-card, harness-model and launch-model tests
  * in their matching `conn-*.test.ts` files. Add a separate file for each new request
@@ -38,6 +38,39 @@ async function flushMicrotasks(n = 5): Promise<void> {
 
 const textEnc = new TextEncoder();
 const constants = JSON.parse(readFileSync(new URL('../../crates/proto/tests/constants.json', import.meta.url), 'utf8'));
+
+test('diagnostics sends its declared frame and suppresses only the old-server refusal', async () => {
+  const { conn, events, sent, feed, serverSession } = pairedConn();
+  const piece = constants.diagnostics.exemplars.piece;
+  expect(conn.sendDiagnostics(piece)).toBe(true);
+  expect(lastSentFrame(sent, serverSession)).toMatchObject({
+    channel: 'control', seq: 0, type: 'diagnostics', content_type: 'application/json', body: piece,
+  });
+  serverSend(feed, serverSession, { op: 'error', message: constants.diagnostics.older_server_refusal });
+  serverSend(feed, serverSession, { op: 'error', message: 'unrelated error' });
+  expect(events).toEqual([{ kind: 'diagnostics-refused' }, { kind: 'error', message: 'unrelated error' }]);
+});
+
+test('a_close_code_reaches_the_link_event', async () => {
+  const keys = generateDeviceKeys();
+  const serverKey = x25519.utils.randomSecretKey();
+  const server = new IKResponder(serverKey);
+  const transport = fakeTransport();
+  const diagnosticsLink = vi.fn();
+  const conn = new Conn({ keys, cache: new TraceCache(8), connect: () => transport.t, diagnosticsLink });
+  try {
+    const resumed = conn.resume({
+      serverPubHex: hex(x25519.getPublicKey(serverKey)), deviceId: 'test', wsUrl: 'wss://server/ws',
+    });
+    server.readMsg1(transport.sent[1] as Uint8Array);
+    transport.feed(server.writeMsg2());
+    await resumed;
+    transport.drop(1006);
+    expect(diagnosticsLink.mock.calls.map(([event]) => event)).toEqual([
+      { change: 'opened' }, { change: 'ack', rtt_ms: expect.any(Number) }, { change: 'closed', code: 1006 },
+    ]);
+  } finally { conn.dispose(); }
+});
 
 function dictationConn() {
   const keys = generateDeviceKeys();
@@ -172,7 +205,6 @@ test('a decrypted frame is dispatched and cached', () => {
 });
 
 test('pair() aborts when the responder key does not match the pinned bundle key', async () => {
-  // Use a random responder key against the all-zero pinned key to force a pin mismatch.
   const clientKeys = generateDeviceKeys();
   const serverStaticPriv = x25519.utils.randomSecretKey();
   const responder = new XXResponder(serverStaticPriv);
@@ -202,101 +234,6 @@ test('pair() aborts when the responder key does not match the pinned bundle key'
   // Abort before message 3 so the mismatched responder receives no client static key or
   // possession proof.
   expect(sent.length).toBeLessThan(3);
-});
-
-test('a live frame after a seq skip emits a non-null gap before it is cached', () => {
-  const clientKeys = generateDeviceKeys();
-  const serverNoisePriv = x25519.utils.randomSecretKey();
-
-  const clientHs = new XXInitiator(clientKeys.noisePriv);
-  const serverHs = new XXResponder(serverNoisePriv);
-
-  const m1 = clientHs.writeMsg1();
-  serverHs.readMsg1(m1);
-  const m2 = serverHs.writeMsg2();
-  clientHs.readMsg2(m2);
-  const m3 = clientHs.writeMsg3();
-  serverHs.readMsg3(m3);
-
-  const clientSession = clientHs.intoSession();
-  const serverSession = serverHs.intoSession();
-
-  const { t, feed } = fakeTransport();
-  const cache = new TraceCache(8);
-  const conn = new Conn({ keys: clientKeys, cache, connect: () => t });
-  const events: ConnEvent[] = [];
-  conn.on((e) => events.push(e));
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const anyConn = conn as any;
-  anyConn.session = clientSession;
-  anyConn.transport = t;
-  t.onBinary((b: Uint8Array) => anyConn.onTransport(b));
-
-  conn.subscribe('trace/m1', 'live');
-
-  const frame1: Frame = {
-    v: 1, channel: 'trace/m1', seq: 1, ts: 1000,
-    type: 'text', content_type: 'text/plain', body: { text: 'one' },
-  };
-  feed(serverSession.encrypt(textEnc.encode(JSON.stringify({ op: 'frame', frame: frame1 }))));
-
-  const frame5: Frame = {
-    v: 1, channel: 'trace/m1', seq: 5, ts: 1004,
-    type: 'text', content_type: 'text/plain', body: { text: 'five' },
-  };
-  feed(serverSession.encrypt(textEnc.encode(JSON.stringify({ op: 'frame', frame: frame5 }))));
-
-  expect(events).toContainEqual({ kind: 'gap', channel: 'trace/m1', from: 2, to: 4, count: 3 });
-});
-
-test('requestRange sends a range_request with the given bounds, and a history reply is dispatched as an event', () => {
-  const clientKeys = generateDeviceKeys();
-  const serverNoisePriv = x25519.utils.randomSecretKey();
-
-  const clientHs = new XXInitiator(clientKeys.noisePriv);
-  const serverHs = new XXResponder(serverNoisePriv);
-
-  const m1 = clientHs.writeMsg1();
-  serverHs.readMsg1(m1);
-  const m2 = serverHs.writeMsg2();
-  clientHs.readMsg2(m2);
-  const m3 = clientHs.writeMsg3();
-  serverHs.readMsg3(m3);
-
-  const clientSession = clientHs.intoSession();
-  const serverSession = serverHs.intoSession();
-
-  const { t, feed, sent } = fakeTransport();
-  const cache = new TraceCache(8);
-  const conn = new Conn({ keys: clientKeys, cache, connect: () => t });
-  const events: ConnEvent[] = [];
-  conn.on((e) => events.push(e));
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const anyConn = conn as any;
-  anyConn.session = clientSession;
-  anyConn.transport = t;
-  t.onBinary((b: Uint8Array) => anyConn.onTransport(b));
-
-  conn.requestRange('trace/m1', 2, 4);
-  const lastSent = sent[sent.length - 1] as Uint8Array;
-  const decoded = JSON.parse(new TextDecoder().decode(serverSession.decrypt(lastSent))) as {
-    op: string; channel: string; from_seq: number; to_seq: number; from_part: number;
-  };
-  expect(decoded).toEqual({
-    op: 'range_request', channel: 'trace/m1', from_seq: 2, to_seq: 4, from_part: 0,
-  });
-
-  const histFrame: Frame = {
-    v: 1, channel: 'trace/m1', seq: 3, ts: 1002,
-    type: 'text', content_type: 'text/plain', body: { text: 'three' },
-  };
-  feed(serverSession.encrypt(textEnc.encode(JSON.stringify({
-    op: 'history', channel: 'trace/m1', frames: [histFrame],
-  }))));
-
-  expect(events).toContainEqual({ kind: 'history', channel: 'trace/m1', frames: [histFrame] });
 });
 
 test('sendStop signs mode: "stop" inside the body, with no mode parameter', () => {
@@ -504,59 +441,6 @@ function pieceFrame(channel: string, seq: number, chunk: string, part: number, p
   };
 }
 
-test('expanding a gap walks it page by page until the whole range is back', () => {
-  const { conn, events, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-
-  // The transport rejects messages over 64KiB, so a long history range must be returned
-  // in several pages.
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 2, missing_to: 10 });
-  conn.expandGap('trace/m1');
-
-  let asked = reader.rangeRequests();
-  expect(asked.length).toBe(1);
-  // Use a half-open end matching the server. Passing the inclusive gap end unchanged
-  // would omit its last frame.
-  expect(asked[0]).toEqual({ from_seq: 2, to_seq: 11 });
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: [histFrame(2), histFrame(3), histFrame(4)] });
-
-  // Continue automatically because expanding the whole gap requests all pages, not one
-  // server response.
-  asked = reader.rangeRequests();
-  expect(asked.length).toBe(2);
-  expect(asked[1]).toEqual({ from_seq: 5, to_seq: 11 });
-  const narrowed = events.filter((e) => e.kind === 'gap').at(-1);
-  expect(narrowed).toEqual({ kind: 'gap', channel: 'trace/m1', from: 5, to: 10, count: 6 });
-
-  serverSend(feed, serverSession, {
-    op: 'history', channel: 'trace/m1',
-    frames: [histFrame(5), histFrame(6), histFrame(7), histFrame(8), histFrame(9), histFrame(10)],
-  });
-
-  expect(events.some((e) => e.kind === 'gap-closed')).toBe(true);
-  expect(reader.rangeRequests().length).toBe(2);
-  conn.dispose();
-});
-
-test('a history reply that brings nothing back closes the gap instead of asking forever', () => {
-  const { conn, events, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 2, missing_to: 10 });
-  conn.expandGap('trace/m1');
-  expect(reader.rangeRequests().length).toBe(1);
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: [] });
-
-  expect(reader.rangeRequests().length).toBe(1);
-  expect(events.some((e) => e.kind === 'gap-closed')).toBe(true);
-  conn.dispose();
-});
-
-// Multipart records share a sequence and differ by `part`. Emit only the rejoined
-// record above `rejoin`, rather than exposing separate chunk bodies to the app.
 test('rejoins a record delivered in pieces and emits it once', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   conn.subscribe('trace/m-01', 'live');
@@ -574,226 +458,6 @@ test('rejoins a record delivered in pieces and emits it once', () => {
   expect(frames[0]!.seq).toBe(5);
   expect(frames[0]!.body).toEqual(body);
   expect(frames[0]!.part).toBeUndefined();
-  conn.dispose();
-});
-
-// Resume history with `(seq, part)` when a page ends inside a record. Advancing to the
-// next sequence would permanently skip remaining parts because an incomplete buffer
-// means more parts are still expected.
-test('does not advance past a record whose pieces it has not all seen', () => {
-  const { conn, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (conn as any).noteGap('trace/m-01', 5, 9);
-  // Start the fetch so the history page reaches `advanceGap`. A reply for an idle gap
-  // is ignored and would never exercise the part cursor.
-  conn.expandGap('trace/m-01');
-
-  serverSend(feed, serverSession, {
-    op: 'history', channel: 'trace/m-01',
-    frames: [pieceFrame('trace/m-01', 5, '{"a":', 0, 2)],
-  });
-
-  expect(reader.lastRangeRequest()).toEqual({
-    op: 'range_request', channel: 'trace/m-01', from_seq: 5, to_seq: 10, from_part: 1,
-  });
-  conn.dispose();
-});
-
-function histFrames(from: number, to: number): Frame[] {
-  const out: Frame[] = [];
-  for (let s = from; s <= to; s += 1) out.push(histFrame(s));
-  return out;
-}
-
-// Bounded expansion fetches the newest missing records nearest the visible tail.
-// Fetching an entire long conversation could transfer megabytes for a tap requesting
-// only another screenful.
-test('a bounded expansion asks for the newest page of a gap and stops there', () => {
-  const { conn, events, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 500 });
-
-  conn.expandGap('trace/m1', 100);
-
-  let asked = reader.rangeRequests();
-  expect(asked.length).toBe(1);
-  expect(asked[0]).toEqual({ from_seq: 401, to_seq: 501 });
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(401, 500) });
-
-  asked = reader.rangeRequests();
-  expect(asked.length).toBe(1);
-  expect(events.filter((e) => e.kind === 'gap').at(-1))
-    .toEqual({ kind: 'gap', channel: 'trace/m1', from: 1, to: 400, count: 400 });
-  expect(events.some((e) => e.kind === 'gap-closed')).toBe(false);
-  conn.dispose();
-});
-
-// The record limit applies across server pages. A bounded request may need multiple
-// replies because each reply must fit the transport limit.
-test('a bounded expansion finishes its own page when the server answers in parts', () => {
-  const { conn, events, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 500 });
-
-  conn.expandGap('trace/m1', 100);
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(401, 450) });
-
-  let asked = reader.rangeRequests();
-  expect(asked.length).toBe(2);
-  expect(asked[1]).toEqual({ from_seq: 451, to_seq: 501 });
-  // Defer gap announcements until the bounded range finishes. Mid-fetch missing records
-  // consist of both the older remainder and the current range, which one marker cannot
-  // count separately.
-  expect(events.filter((e) => e.kind === 'gap').at(-1))
-    .toEqual({ kind: 'gap', channel: 'trace/m1', from: 1, to: 500, count: 500 });
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(451, 500) });
-
-  asked = reader.rangeRequests();
-  expect(asked.length).toBe(2);
-  expect(events.filter((e) => e.kind === 'gap').at(-1))
-    .toEqual({ kind: 'gap', channel: 'trace/m1', from: 1, to: 400, count: 400 });
-  conn.dispose();
-});
-
-// Finish split records even during bounded expansion. Stopping between their parts
-// would leave them incomplete with no later request to fetch the rest.
-test('a bounded expansion still finishes a record its page stopped inside', () => {
-  const { conn, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (conn as any).noteGap('trace/m-01', 1, 500);
-
-  conn.expandGap('trace/m-01', 100);
-  expect(reader.lastRangeRequest()).toEqual({
-    op: 'range_request', channel: 'trace/m-01', from_seq: 401, to_seq: 501, from_part: 0,
-  });
-
-  serverSend(feed, serverSession, {
-    op: 'history', channel: 'trace/m-01',
-    frames: [pieceFrame('trace/m-01', 450, '{"a":', 0, 2)],
-  });
-
-  expect(reader.lastRangeRequest()).toEqual({
-    op: 'range_request', channel: 'trace/m-01', from_seq: 450, to_seq: 501, from_part: 1,
-  });
-  conn.dispose();
-});
-
-// A truncation marker can be tapped before its live tail arrives. The first live tail
-// frame then detects the gap again from a zero cursor. Preserve the active fetch when
-// updating that gap or its next history page will be ignored and fetching will stop
-// after one page.
-test('a live frame revealing a gap does not stop a walk already running', () => {
-  const { conn, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 500 });
-  conn.expandGap('trace/m1');
-  expect(reader.rangeRequests().length).toBe(1);
-
-  // Deliver the tail after the tap to trigger another announcement of the missing span
-  // while a fetch is active.
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(501) });
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(1, 200) });
-
-  const asked = reader.rangeRequests();
-  expect(asked.length).toBe(2);
-  expect(asked[1]).toEqual({ from_seq: 201, to_seq: 501 });
-  conn.dispose();
-});
-
-// Preserve `rest` when a live frame updates a bounded fetch's gap. Losing that older
-// remainder would remove the marker after the requested page even though older records
-// are still missing.
-test('a live frame arriving mid-walk does not drop what a bounded ask set aside', () => {
-  const { conn, events, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 500 });
-
-  conn.expandGap('trace/m1', 100);
-  expect(reader.rangeRequests()).toEqual([{ from_seq: 401, to_seq: 501 }]);
-
-  // Deliver the tail after the tap to trigger another announcement of the missing span
-  // while a fetch is active.
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(501) });
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(401, 500) });
-
-  expect(events.some((e) => e.kind === 'gap-closed')).toBe(false);
-  expect(events.filter((e) => e.kind === 'gap').at(-1))
-    .toEqual({ kind: 'gap', channel: 'trace/m1', from: 1, to: 400, count: 400 });
-
-  // Verify the retained marker can request its missing range, rather than only display
-  // its count.
-  conn.expandGap('trace/m1');
-  expect(reader.rangeRequests().at(-1)).toEqual({ from_seq: 1, to_seq: 401 });
-  conn.dispose();
-});
-
-// Preserve both sequence and part cursor when live traffic updates an active gap.
-// Resetting the part cursor would request already-buffered initial parts again.
-test('a live frame arriving mid-record does not reset the walk\'s piece cursor', () => {
-  const { conn, cache, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-  // Seed sequence 100 so the next detected gap starts at 101, the record whose part
-  // cursor must be preserved across the announcement.
-  cache.append(histFrame(100));
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 101, missing_to: 500 });
-
-  conn.expandGap('trace/m1');
-  expect(reader.lastRangeRequest()).toEqual({
-    op: 'range_request', channel: 'trace/m1', from_seq: 101, to_seq: 501, from_part: 0,
-  });
-
-  serverSend(feed, serverSession, {
-    op: 'history', channel: 'trace/m1',
-    frames: [pieceFrame('trace/m1', 101, '{"a":', 0, 2)],
-  });
-  expect(reader.lastRangeRequest()).toEqual({
-    op: 'range_request', channel: 'trace/m1', from_seq: 101, to_seq: 501, from_part: 1,
-  });
-
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(600) });
-
-  conn.expandGap('trace/m1');
-  expect(reader.lastRangeRequest()).toEqual({
-    op: 'range_request', channel: 'trace/m1', from_seq: 101, to_seq: 600, from_part: 1,
-  });
-  conn.dispose();
-});
-
-// The older remainder after bounded expansion must still support fetching the entire
-// range.
-test('after a bounded expansion, asking for everything walks what is left', () => {
-  const { conn, events, sent, feed, serverSession } = pairedConn();
-  const reader = clientReader(sent, serverSession);
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 500 });
-
-  conn.expandGap('trace/m1', 100);
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(401, 500) });
-
-  conn.expandGap('trace/m1');
-  let asked = reader.rangeRequests();
-  expect(asked.length).toBe(2);
-  expect(asked[1]).toEqual({ from_seq: 1, to_seq: 401 });
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(1, 200) });
-  asked = reader.rangeRequests();
-  expect(asked.length).toBe(3);
-  expect(asked[2]).toEqual({ from_seq: 201, to_seq: 401 });
-
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: histFrames(201, 400) });
-  expect(reader.rangeRequests().length).toBe(3);
-  expect(events.some((e) => e.kind === 'gap-closed')).toBe(true);
   conn.dispose();
 });
 
@@ -1087,8 +751,16 @@ test('a listing frame becomes a listing event', () => {
   conn.dispose();
 });
 
-// Preserve the resolved root and current-directory resident count in addition to
-// child-directory counts.
+test('a listing’s reason word reaches the listing event, and its absence stays absent', () => {
+  for (const extra of [{ reason: 'outside' }, {}]) {
+    const { conn, events, feed, serverSession } = pairedConn();
+    const body = { path: '/x', parent: null, entries: [], error: 'outside the root', ...extra };
+    serverSend(feed, serverSession, { op: 'frame', frame: listingFrame(body) });
+    expect(events.filter((e) => e.kind === 'listing')).toStrictEqual([{ kind: 'listing', ...body }]);
+    conn.dispose();
+  }
+});
+
 test('a listing carries the root and what is running where we are looking', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, {
@@ -1107,8 +779,7 @@ test('a listing carries the root and what is running where we are looking', () =
   conn.dispose();
 });
 
-// Keep missing `root` and `here_sessions` absent for older servers. Do not reject the
-// listing or fabricate values.
+// Do not reject the listing or fabricate values.
 test('a listing from a server that predates root and here_sessions omits them rather than fabricating them', () => {
   const { conn, events, feed, serverSession } = pairedConn();
   serverSend(feed, serverSession, {
@@ -1291,8 +962,6 @@ test('a resume is pending until its own ack lands, and the outcome is reported',
   conn.dispose();
 });
 
-// Report an unanswered resume explicitly instead of retaining pending status
-// indefinitely.
 test('a resume that is never acknowledged is reported, not left pending forever', () => {
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
@@ -2138,17 +1807,9 @@ test('sendDeployResponse returns null on a wrong PIN, and nothing reaches the wi
   conn.dispose();
 }, 20_000);
 
-// Intercept direct sequence-zero fingerprint replies before joining, gap detection and
-// caching. Otherwise sequence-based deduplication could drop distinct replies, and
-// cache positions would mix unstored replies with real update records.
-// Mutations: remove `noteFingerprintAnswer`, or move it below `this.rejoin`.
-// The frame then reaches `cache.gapBefore`, which reads "same seq as last time"
-// as a repeat rather than a second, distinct answer, and every later live frame
-// on `update` compares against a cache position this direct reply never actually
-// advanced.
-// This test covers only the visible effects: no gap event, range request or cache entry
-// for a frame that was never stored. It does not test duplicate suppression directly.
-test('a deploy_fingerprint is consumed above gap detection — no gap, no cache entry', () => {
+// Intercept direct sequence-zero fingerprint replies before joining and
+// caching. Otherwise unstored replies would mix with real update records.
+test('a deploy_fingerprint is dispatched without touching the trace cache', () => {
   const { conn, cache, events, sent, feed, serverSession } = pairedConn();
   conn.subscribe('update', 'backlog');
   const nonce = conn.sendDeployEnroll('aa'.repeat(32));
@@ -2156,7 +1817,6 @@ test('a deploy_fingerprint is consumed above gap detection — no gap, no cache 
 
   expect(events).toContainEqual({ kind: 'deploy-fingerprint', fingerprint: 'ab12cd34', nonce });
   expect(cache.frames('update')).toEqual([]);
-  expect(events.some((e) => e.kind === 'gap')).toBe(false);
   const reader = clientReader(sent, serverSession);
   expect(reader.rangeRequests()).toEqual([]);
   conn.dispose();
@@ -2180,9 +1840,8 @@ test('a second deploy_fingerprint at the same seq: 0 is not swallowed as a repea
   conn.dispose();
 });
 
-// Require `update` as well as `deploy_fingerprint`. The server fences the
-// resident-accessible link from update traffic, but matching only frame type here would
-// still accept a forged control-channel reply.
+// The server fences the resident-accessible link from update traffic, but matching only
+// frame type here would still accept a forged control-channel reply.
 // Mutation: remove `frame.channel !== 'update'` from `noteFingerprintAnswer`'s guard.
 // A `deploy-fingerprint` event is emitted, failing the no-event assertion.
 test('a deploy_fingerprint on a channel other than "update" is not treated as one', () => {
@@ -2275,7 +1934,6 @@ test('a reconnect asks for "update" from 0 and empties its cache, leaving contro
   const restaged = { ...CARD_BODY, request_id: 'req-2' };
   serverSend((b) => transports[1]!.feed(b), serverSession2, { op: 'frame', frame: deployCardFrame(1, restaged) });
   expect(cache.frames('update').map((f) => (f.body as { request_id: string }).request_id)).toEqual(['req-2']);
-  expect(events.some((e) => e.kind === 'gap' && e.channel === 'update')).toBe(false);
 
   conn.dispose();
   vi.useRealTimers();
@@ -2349,8 +2007,7 @@ test('a compact is pending until its own ack lands, and the harness\'s sentence 
 });
 
 test('busy comes back as its own word and never as a failure', () => {
-  // Preserve `busy` separately from failed compaction. A resident already working has
-  // not necessarily encountered a compaction error.
+  // A resident already working has not necessarily encountered a compaction error.
   const { conn, events, feed, serverSession } = pairedConn();
   const nonce = conn.sendCompact('m1');
   serverSend(feed, serverSession, { op: 'frame', frame: compactAckFrame(nonce, 'busy') });
@@ -2373,6 +2030,31 @@ test("the phone's own compact deadline outlasts the server's, so one tap gives o
 
   vi.advanceTimersByTime(60_000);
   expect(events).toContainEqual({ kind: 'compact', modelId: 'm1', nonce, state: 'unacknowledged' });
+  conn.dispose();
+  vi.useRealTimers();
+});
+
+// A compaction can outlast the server's deadline. "No answer yet" keeps the
+// request compacting, the phone's own deadline no longer ends it, and the
+// harness's late outcome still lands, once.
+// Mutation: take the late entry out of `noteCompactAck` (the late outcome is dropped),
+// or emit the unanswered ack (the sheet would leave Compacting…).
+test('a compaction the server has had no answer on stays compacting, and its late outcome lands', () => {
+  vi.useFakeTimers();
+  const { conn, events, feed, serverSession } = pairedConn();
+  const nonce = conn.sendCompact('m1');
+  serverSend(feed, serverSession, { op: 'frame', frame: compactAckFrame(nonce, 'unanswered') });
+  vi.advanceTimersByTime(600_000);
+  expect(events.filter((e) => e.kind === 'compact')).toEqual([
+    { kind: 'compact', modelId: 'm1', nonce, state: 'pending' },
+  ]);
+
+  serverSend(feed, serverSession, { op: 'frame', frame: compactAckFrame(nonce, 'compacted') });
+  serverSend(feed, serverSession, { op: 'frame', frame: compactAckFrame(nonce, 'failed', 'again') });
+  expect(events.filter((e) => e.kind === 'compact')).toEqual([
+    { kind: 'compact', modelId: 'm1', nonce, state: 'pending' },
+    { kind: 'compact', modelId: 'm1', nonce, state: 'acknowledged', result: 'compacted' },
+  ]);
   conn.dispose();
   vi.useRealTimers();
 });
@@ -2488,8 +2170,6 @@ test('with a link the device list is sent and says so', () => {
   conn.dispose();
 });
 
-// With no link, revocation must return unsent without throwing or arming an unanswered
-// deadline for a request that never left.
 // Mutation: remove the link guard in `sendRevoke`. The missing transport causes a throw,
 // failing the no-throw assertion.
 test('a revoke with no link sends nothing, arms nothing, and does not throw', () => {
@@ -2509,7 +2189,6 @@ test('a revoke with no link sends nothing, arms nothing, and does not throw', ()
   }
 });
 
-// Intercept rename refusal before record dispatch.
 // Mutation: omit `noteRenameRefused`. No `rename-refused` event is emitted. A frame event
 // is emitted and the non-record reply is cached, failing all three assertions.
 test('a rename_refused arrives as its own event and never as a record', () => {
@@ -2563,8 +2242,7 @@ test("a refusal carries the server's own word, and does not read as an outcome t
 });
 
 test('a revoke nobody answers becomes silence, not a refusal', () => {
-  // Distinguish refused from unanswered revocation. A refusal reports no action, while
-  // a missing answer leaves access status uncertain.
+  // A refusal reports no action, while a missing answer leaves access status uncertain.
   vi.useFakeTimers();
   const { conn, events } = pairedConn();
   const nonce = conn.sendRevoke('b')!;
@@ -2834,7 +2512,7 @@ describe('every signed command the app sends says when it was signed', () => {
 
 // A conversation opened offline must request its stored tail on reconnect. A ring-only
 // resume after deploy would return no history because the restarted ring is empty.
-// Inspect the outgoing subscription and displayed gap. Calling `resubscribeAll()`
+// Inspect the outgoing subscription and opening floor. Calling `resubscribeAll()`
 // exercises the final part of resume.
 // "I cannot load the previous conversations from any of the residents that
 // were there before the deploy" … "It seems they were all taking some time to
@@ -2865,17 +2543,22 @@ describe('a conversation tail is re-asked until the server says it is complete',
     anyConn.resubscribeAll();
     expect(lastSubscribe(reader)).toEqual({ op: 'subscribe', channel: 'trace/m1', after_seq: 0, tail: 100 });
 
-    serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 400 });
+    serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 241, missing_to: 400 });
+    expect(conn.historyBounds('trace/m1')).toBeUndefined();
     for (let s = 401; s <= 500; s++) serverSend(feed, serverSession, { op: 'frame', frame: trace(s) });
     serverSend(feed, serverSession, { op: 'tail_complete', channel: 'trace/m1' });
 
-    expect(anyConn.gaps.get('trace/m1')).toMatchObject({ from: 1, to: 400 });
+    expect(conn.historyBounds('trace/m1')).toEqual({ floor: 241, newest: 500 });
     expect(cache.lastSeq('trace/m1')).toBe(500);
 
     // Only `tail_complete` switches future reconnects to cursor-based replay without
     // another tail request.
     anyConn.resubscribeAll();
     expect(lastSubscribe(reader)).toEqual({ op: 'subscribe', channel: 'trace/m1', after_seq: 500, tail: 0 });
+    serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 501, missing_to: 510 });
+    serverSend(feed, serverSession, { op: 'frame', frame: trace(511) });
+    expect(conn.historyBounds('trace/m1')).toEqual({ floor: 241, newest: 511 });
+    expect(reader.rangeRequests()).toEqual([]);
     conn.dispose();
   });
 
@@ -3103,105 +2786,4 @@ test('an unreadable answer hangs up the code pairing socket', async () => {
   ct.feed(new Uint8Array([1, 2, 3]));
   await expect(p).rejects.toThrow();
   expect(ct.closes()).toBe(1);
-});
-
-// Include evicted records in the gap count, but never count records still cached.
-// Counting a held record would fetch it again, reducing the marker without adding
-// visible history.
-
-function markerSpan(events: ConnEvent[]): { from: number; to: number } | null {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const e = events[i]!;
-    if (e.kind === 'gap-closed' && e.channel === 'trace/m1') return null;
-    if (e.kind === 'gap' && e.channel === 'trace/m1') return { from: e.from, to: e.to };
-  }
-  return null;
-}
-
-function heldSeqs(cache: TraceCache): number[] {
-  return cache.frames('trace/m1').map((f) => f.seq);
-}
-
-test('a record the cache drops from under a front gap widens the marker by exactly that record', () => {
-  const { conn, events, cache, feed, serverSession } = pairedConn({ cacheSize: 4 });
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
-  for (let s = 11; s <= 14; s += 1) serverSend(feed, serverSession, { op: 'frame', frame: histFrame(s) });
-  expect(markerSpan(events)).toEqual({ from: 1, to: 10 });
-
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(15) });
-
-  expect(heldSeqs(cache)).toEqual([12, 13, 14, 15]);
-  expect(markerSpan(events)).toEqual({ from: 1, to: 11 });
-  conn.dispose();
-});
-
-test('with records still held below a middle gap, a drop is not counted until the marker can count it alone', () => {
-  const { conn, events, cache, feed, serverSession } = pairedConn({ cacheSize: 4 });
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(1) });
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(2) });
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(20) });
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(21) });
-  expect(markerSpan(events)).toEqual({ from: 3, to: 19 });
-
-  // Record 2 still separates evicted record 1 from the gap. Merging would incorrectly
-  // count record 2 while it remains cached.
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(22) });
-  expect(heldSeqs(cache)).toEqual([2, 20, 21, 22]);
-  const span = markerSpan(events)!;
-  const held = heldSeqs(cache);
-  expect(held.filter((s) => s >= span.from && s <= span.to), 'the marker counts no held record').toEqual([]);
-  expect(span).toEqual({ from: 3, to: 19 });
-
-  // Once record 2 is evicted too, no held record separates the spans. Merge both
-  // evictions into the missing range.
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(23) });
-  expect(heldSeqs(cache)).toEqual([20, 21, 22, 23]);
-  expect(markerSpan(events)).toEqual({ from: 1, to: 19 });
-  conn.dispose();
-});
-
-test('a drop while a walk runs waits for the walk, then is counted with what it leaves', () => {
-  const { conn, events, cache, feed, serverSession } = pairedConn({ cacheSize: 6 });
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
-  for (let s = 11; s <= 16; s += 1) serverSend(feed, serverSession, { op: 'frame', frame: histFrame(s) });
-  // Deliberately omit reservation so the bounded history page overflows the cache and
-  // exposes eviction accounting.
-  conn.expandGap('trace/m1', 2);
-  const gapEventsBefore = events.filter((e) => e.kind === 'gap').length;
-
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(17) });
-  expect(heldSeqs(cache)).toEqual([12, 13, 14, 15, 16, 17]);
-  expect(events.filter((e) => e.kind === 'gap').length, 'nothing announced mid-walk').toBe(gapEventsBefore);
-
-  // Append as the shell does before delivering history: the page evicts its own
-  // records, then ends the fetch with the older remainder still missing.
-  const page = [histFrame(9), histFrame(10)];
-  for (const f of page) conn.noteEvicted('trace/m1', cache.append(f));
-  serverSend(feed, serverSession, { op: 'history', channel: 'trace/m1', frames: page });
-
-  expect(heldSeqs(cache)).toEqual([12, 13, 14, 15, 16, 17]);
-  expect(markerSpan(events)).toEqual({ from: 1, to: 11 });
-  conn.dispose();
-});
-
-// A reconnect can replace a gap after its history reply was lost, without calling
-// `endWalk`. Include evictions accumulated during that abandoned fetch instead of
-// leaving them deferred forever.
-test('a gap replaced without a walk takes in what was dropped while the abandoned walk ran', () => {
-  const { conn, events, cache, feed, serverSession } = pairedConn({ cacheSize: 4 });
-  conn.subscribe('trace/m1', 'live');
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
-  for (let s = 11; s <= 14; s += 1) serverSend(feed, serverSession, { op: 'frame', frame: histFrame(s) });
-  conn.expandGap('trace/m1', 2);
-  serverSend(feed, serverSession, { op: 'frame', frame: histFrame(15) });
-  expect(heldSeqs(cache)).toEqual([12, 13, 14, 15]);
-  expect(markerSpan(events)).toEqual({ from: 1, to: 10 });
-
-  serverSend(feed, serverSession, { op: 'replay_gap', channel: 'trace/m1', missing_from: 1, missing_to: 10 });
-
-  expect(markerSpan(events)).toEqual({ from: 1, to: 11 });
-  conn.dispose();
 });

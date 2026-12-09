@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub fn scratch() -> std::io::Result<tempfile::TempDir> {
-    let root = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tmp/install-fixtures"
-    ));
-    std::fs::create_dir_all(root).unwrap();
-    tempfile::tempdir_in(relative(&root.canonicalize()?))
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+    let checkout = crate_dir.parent().unwrap().parent().unwrap();
+    // Preserve the short checkout alias even when scratch lives outside it.
+    let root = relative(&checkout.join("tmp/install-fixtures"));
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::tempdir_in(root)
 }
 
 /// Socket names omit the absolute checkout prefix. Children inherit this cwd.

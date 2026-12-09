@@ -2,7 +2,7 @@
 //! keeping an index.
 //!
 //! Lexical normalisation only chooses which path to look up.
-//! [`crate::read::resolve`] decides whether that path is inside the file root.
+//! `read::resolve` decides whether that path is inside the file root.
 use std::path::{Path, PathBuf};
 
 use proto::payload::ResolvedPath;
@@ -179,8 +179,7 @@ pub fn resolve_candidates(root: &Path, candidates: &[String]) -> Vec<Resolution>
     results
 }
 
-/// Remove `.` and empty components and apply `..` lexically, keeping a
-/// leading `/`. A `..` with nothing left to remove climbs above the start of
+/// A `..` with nothing left to remove climbs above the start of
 /// the spelling, and the result is `None`. This decides only the spelling.
 /// `read::resolve` remains the only check of where it lands on disk.
 fn normalise(spelling: &str) -> Option<String> {

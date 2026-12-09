@@ -55,16 +55,16 @@ Reply with the folder's path in a code span, relative to your working directory,
 
 The operator sees one of these sentences. Fix the cause and tell them to open it again. Nothing needs registering.
 
-- "This folder has no tunel-app.toml." Add `tunel-app.toml` to the folder that you named.
-- "tunel-app.toml could not be read: ..." The text after the colon names the field. Fix it. Common causes: both `[static]` and `[serve]`, neither, an empty `command`, or a `writes` path with `..`, an absolute path, or a symlink outside the folder.
-- "The app's command could not be started." The program in `command` is missing or not executable. Use a program that exists, with its full path if needed.
-- "Tunel could not establish the shared resident safety boundary. No App was started." Tunel could not configure its shared resident/App slice or finish stopping legacy units. Tell the operator; changing the App's command will not resolve this.
-- "A writable filesystem is at Tunel’s emergency reserve. No App was started. Free space, then try again." Tunel is stopping resident and App work globally. Inspect available space; this does not identify which process caused the pressure.
-- "Tunel could not read the disk safety status. No App was started. Try again shortly." Tunel has no current usable admission decision. Retry after its disk observer can publish one.
-- "The app stopped while starting." The process exited before it answered. Run the same command by hand with `PORT` set and read its error.
+- "This folder is not an app." It has no `tunel-app.toml`. Add `tunel-app.toml` to the folder that you named.
+- "The app’s settings file has a mistake." `tunel-app.toml` could not be read. The parser's message, shown underneath, names the field. Fix it. Common causes: both `[static]` and `[serve]`, neither, an empty `command`, or a `writes` path with `..`, an absolute path, or a symlink outside the folder.
+- "The app’s command could not be started." The program in `command` is missing or not executable. Use a program that exists, with its full path if needed.
+- "Safety limits could not be set up. No app was started." Tunel could not configure its shared resident/App slice or finish stopping legacy units. Tell the operator; changing the App's command will not resolve this.
+- "The disk is almost full. No app was started. Free space, then try again." A writable filesystem is at Tunel’s emergency reserve, and Tunel is stopping resident and App work globally. Inspect available space; this does not identify which process caused the pressure.
+- "The disk could not be checked. No app was started. Try again." Tunel could not read the disk safety status and has no current usable admission decision. Retry after its disk observer can publish one.
+- "Stopped while starting." The process exited before it answered. Run the same command by hand with `PORT` set and read its error.
 - "The app started but did not answer in time." It did not listen on `127.0.0.1:$PORT` within 20 seconds. The usual cause is a hard-coded port, or a slow build that belongs before you finish.
-- "The app answered, but its first page did not load." `/` did not give a 2xx. Fix the route, or the `entry` file of a static app.
-- "The app was listening on your home network, so it was stopped. It must listen on 127.0.0.1 only." Bind to `127.0.0.1`, not `0.0.0.0` or `localhost` that resolves elsewhere.
-- "This app refuses to be shown inside tunel." Remove `X-Frame-Options`, and make `frame-ancestors` list tunel's origin.
-- "The app's address is in use by something else." Another program holds the port. Stop it and open again.
+- "Its first page did not load." The app answered, but `/` did not give a 2xx. Fix the route, or the `entry` file of a static app.
+- "The app was reachable from your network, so it was stopped." It must listen on `127.0.0.1` only. Bind to `127.0.0.1`, not `0.0.0.0` or `localhost` that resolves elsewhere.
+- "This app can’t be shown here." The app refuses to be framed. Remove `X-Frame-Options`, and make `frame-ancestors` list tunel's origin.
+- "The app’s address is in use by something else." Another program holds the port. Stop it and open again.
 - "Too many apps have been opened, and no address is free." Each app folder keeps its address for good, and the range holds a fixed number of folders; closing an app frees none. Nothing in your folder fixes this. Tell the operator that freeing an address means removing a folder's entry from `apps.json` in tunel-cp's store directory, at the desk.

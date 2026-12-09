@@ -274,7 +274,7 @@ fn a_pick_up_shows_the_last_exchange_and_leaves_the_rest_behind_the_gap_marker()
             "second answer",
             "a question nobody answered",
         ],
-        "the store does not hold the whole held period, so the gap marker leads nowhere"
+        "the store does not hold the whole held period, so scrolling up would reach nowhere"
     );
 
     // Undelivered records still consume sequences in storage. Their missing live sequences are
@@ -420,7 +420,6 @@ fn a_second_pick_up_carries_nothing_across_a_second_time() {
         "the cursor does not name the last record carried across"
     );
 
-    // Restore the original stopped timestamp while retaining the cursor.
     {
         let mut registry = Registry::load_or_create(&cp.config().registry_path).unwrap();
         let mut rec = registry.get("proj-aaaa").unwrap().clone();
@@ -1060,7 +1059,6 @@ fn a_pick_up_carries_sub_agents_spawned_at_the_keyboard_into_rows_of_their_own()
         once,
         "a second pick-up carries nothing again"
     );
-    // Keep child output out of the owner's conversation.
     let owner = bodies("proj-aaaa")
         .iter()
         .map(|b| b.to_string())

@@ -415,6 +415,7 @@ fn app_ready(o: &Opened, port: u16) -> CpToTun {
         name: "Notes".into(),
         port,
         started: true,
+        manifest: Some(true),
     }
 }
 
@@ -556,4 +557,29 @@ async fn an_open_relayed_connection_ends_on_release() {
     let open = connect(&tls, port, b"").await.unwrap();
     relays.release(port);
     ends(open, "a connection open across the release").await;
+}
+
+#[path = "common/nodelay.rs"]
+mod nodelay;
+
+#[tokio::test]
+async fn a_relayed_connection_sets_tcp_nodelay() {
+    let port = 21611;
+    let tls = tls();
+    let mut app = fake_app(port).await;
+    let relays = relays(&tls);
+    relays.ensure(port).await.unwrap();
+
+    let mut stream = connect(&tls, port, b"").await.unwrap();
+    let local = stream.get_ref().local_addr().unwrap();
+    // The app seeing the request shows the relay has finished accepting.
+    stream.write_all(&request(port)).await.unwrap();
+    tokio::time::timeout(WAIT, app.recv())
+        .await
+        .expect("the app saw no request")
+        .unwrap();
+    assert_eq!(
+        nodelay::server_side_nodelay(([127, 0, 0, 1], port).into(), local),
+        Some(true)
+    );
 }

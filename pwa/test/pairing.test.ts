@@ -18,7 +18,6 @@ function later<T>() {
   return { promise, resolve, reject };
 }
 
-/** Advance the promise reactions used by the pairing flow. */
 async function settle(): Promise<void> {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 }
@@ -70,7 +69,7 @@ test('the first screen shows the code and asks with the fetched key', async () =
   const { root, deps, asks } = harness();
   renderPairing(root, deps);
   await settle();
-  expect(text(root)).toContain('Pair this device.');
+  expect(text(root)).toContain('Pair this device');
   expect(text(root)).toContain('Type this code on the computer:');
   expect(root.querySelector('[data-pair-code]')!.textContent).toBe('482 913');
   expect(root.querySelector('[data-pair-fallback]')!.textContent).toBe('Paste from the computer instead');

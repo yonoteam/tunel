@@ -99,8 +99,7 @@ systemctl enable tunel-updated.service
 # despite successful installation checks.
 systemctl restart tunel-updated.service
 
-# An active unit may still run the old binary. Require its process start
-# time to be at least the installed binary's mtime before reporting success.
+# An active unit may still run the old binary.
 bin_mtime=$(stat -c %Y /usr/local/bin/tunel-updated)
 started_epoch=$(date -d "$(systemctl show tunel-updated.service -p ExecMainStartTimestamp --value)" +%s 2>/dev/null || echo 0)
 if [ "$started_epoch" -lt "$bin_mtime" ]; then

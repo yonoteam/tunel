@@ -284,7 +284,6 @@ runIf('changing the next fake-ASR mode cannot rewrite an accepted request', asyn
       await phone.until('request A Finish is held despite changing request B mode', () =>
         stack.asrJournal().some((entry) => entry.ingress_id === ingress && entry.kind === 'finish'));
       await testWindow(100, 'a dynamic mode would have completed request A');
-      // Keep the composer locked while request A is held in finalization.
       expect(typingBlocked(input)).toBe(true);
       expect(input.value).toBe(PREFIX + ORIGINAL + SUFFIX);
       expect((await stack.asrState()).active).toContainEqual(

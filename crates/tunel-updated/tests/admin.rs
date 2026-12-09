@@ -65,7 +65,6 @@ async fn an_oversized_request_is_refused_promptly_not_read_without_bound() {
         "the server must refuse an oversized request promptly (well under the connection          deadline backstop), not merely eventually"
     );
 
-    // Refusing one connection must leave the listener accepting new ones.
     let second = UnixStream::connect(&socket).await.unwrap();
     let (second_read, mut second_write) = second.into_split();
     let mut second_reader = BufReader::new(second_read);
@@ -84,8 +83,7 @@ async fn an_oversized_request_is_refused_promptly_not_read_without_bound() {
     );
 }
 
-/// Property: a valid `List` request against an empty store succeeds. This is
-/// the passing baseline for the oversized-request test.
+/// This is the passing baseline for the oversized-request test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_well_formed_list_request_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -201,9 +199,6 @@ async fn try_request_accepts_a_peer_running_as_the_same_uid() {
     );
 }
 
-/// Property: `untrust` over `admin.sock` removes a pinned key named by its
-/// full fingerprint, and refuses a prefix of it without removing anything.
-///
 /// Mutation: make the `Untrust` arm of `admin::run_request` answer `ok`
 /// without calling `untrust_signer`. Run: the key was still pinned and the
 /// final assertion failed.

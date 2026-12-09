@@ -194,8 +194,6 @@ impl PortMap {
     }
 }
 
-/// Version 2, or version 1 migrated: each folder `seq: 0`, not reassigned,
-/// and `manifest` if it holds a manifest now.
 fn parse(text: &str) -> Result<(u64, BTreeMap<String, Entry>), String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if value.get("version").is_some() {

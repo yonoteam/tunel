@@ -66,6 +66,22 @@ allowed_tools = "Bash Edit Read Write Glob Grep"
 # Expected heartbeat interval for running residents, in milliseconds.
 heartbeat_ms = 5000
 
+# The most bytes one resident's trace may hold on disk. Past it the store
+# drops the oldest records, which sets how far back the phone can scroll.
+# The resident itself is unaffected. A larger value costs memory in tunel-cp
+# when a history request scans the file. Default: 64 MiB.
+# trace_cap_bytes = 67108864
+
+# Each resident's ceilings, applied to its systemd unit. `memory_max` is a
+# hard wall in systemd's syntax (`8G`, `512M`): past it the kernel stops the
+# resident, and the phone shows "Stopped at its memory limit." `tasks_max`
+# caps its processes and threads. `cpu_weight` is a relative share, not a
+# cap: it divides CPU time with tunel-cp when the machine is busy. The
+# defaults are sized for a release build and a large package install.
+# memory_max = "8G"
+# tasks_max = 4096
+# cpu_weight = 50
+
 # The directory tree a paired phone may browse and launch residents into.
 # Without this key, `CpConfig::from_toml_str` reads `None` and both `browse`
 # and `launch` requests are refused. The installer enables it when

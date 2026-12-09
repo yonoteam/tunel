@@ -39,7 +39,7 @@ pub const MAX_FORGET_MANY: usize = 400;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ActionError {
-    /// No payload string is available to parse or verify. The caller remains
+    /// The caller remains
     /// responsible for signature verification.
     #[error("the signed body carries no payload string")]
     NoPayload,
@@ -77,9 +77,6 @@ impl ActionError {
 }
 
 /// Classify the payload structure before interpreting the parser error.
-///
-/// Check that the bytes form an object and that `action` names a supported
-/// action. Then use the parser message to classify field errors.
 ///
 /// The parser reports both an unknown action and an unknown stop mode as
 /// "unknown variant". Checking the action first prevents an unsupported mode
@@ -267,7 +264,7 @@ pub enum ApprovalTargetKind {
 
 /// Cooperative native cancellation requires a current generation and a
 /// persisted, measured per-agent capability before the handler can route it to
-/// the adapter. The signed fields are parsed as a closed schema.
+/// the adapter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelNative {

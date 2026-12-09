@@ -54,6 +54,11 @@ export interface EditorHandle {
   /// is shown, never written.
   restore(text: string): void;
   setReadOnly(on: boolean): void;
+  /// The text at client point `at` as a text-zoom pinch starts. The
+  /// returned call, made whenever the text looks `k` times larger than then,
+  /// scrolls that text back under the point. The editor draws only the
+  /// lines near the screen and estimates the rest, so the scroll is left to it.
+  holdAt(at: { x: number; y: number }): (k: number) => void;
   destroy(): void;
 }
 
@@ -101,7 +106,7 @@ const style = HighlightStyle.define([
 
 const theme = EditorView.theme({
   // The file reader's own text: 13px mono, line height 1.6, ink-2.
-  '&': { height: '100%', fontSize: '13px', backgroundColor: 'var(--surface)', color: 'var(--ink-2)' },
+  '&': { height: '100%', fontSize: 'calc(13px * var(--text-zoom, 1))', backgroundColor: 'var(--surface)', color: 'var(--ink-2)' },
   '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.6', overflow: 'auto' },
   '.cm-lineNumbers .cm-gutterElement': { minWidth: '3.2em', paddingRight: '8px' },
   '.cm-content': { padding: '10px 0 60px', caretColor: 'var(--accent)' },
@@ -181,8 +186,6 @@ export function mountEditor(
   let notified = false;
   let destroyed = false;
 
-  // Takes one window: re-attaches a held `\r`, holds a new trailing one,
-  // decides the separator at the first line break and notices a mix.
   function ingest(chunk: string, last: boolean): string {
     let s = heldCR ? `\r${chunk}` : chunk;
     heldCR = false;
@@ -211,7 +214,7 @@ export function mountEditor(
     EditorView.editable.of(!userReadOnly),
   ];
 
-  // The opening text is the first window. Everything the readers below need
+  // Everything the readers below need
   // (`separator`, `mixed`) is decided before the state is created.
   const first = asLines(ingest(opts.text, false));
   let baseline = first;
@@ -243,9 +246,8 @@ export function mountEditor(
         // Never pruned, so Undo always reaches the opening text.
         history({ minDepth: Infinity }),
         drawSelection(),
-        // No line wrapping: one line of the file is one row, and a long line
-        // scrolls sideways inside the editor. Pinch zoom is off app-wide
-        // (`maximum-scale=1`), so wrapped code could not be zoomed out to read.
+        // Wrap Markdown for reading on narrow screens. Code keeps its rows.
+        opts.lang === 'markdown' ? EditorView.lineWrapping : [],
         keymap.of([...defaultKeymap, ...historyKeymap]),
         languageExtension(opts.lang),
         syntaxHighlighting(style),
@@ -257,11 +259,10 @@ export function mountEditor(
           if (focusing) view.dom.dataset.touched = '1';
           return null;
         }),
-        // `data-scrolls-x` marks the content as meant to run past the screen's
-        // edge inside its own scroller, so the device layer's overflow check
-        // still measures the editor's box and the page around it.
+        // Only unwrapped content may extend past its scroller's edge.
         EditorView.contentAttributes.of({
-          autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', 'data-scrolls-x': '',
+          autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+          ...(opts.lang === 'markdown' ? {} : { 'data-scrolls-x': '' }),
         }),
         EditorView.updateListener.of((u) => { if (u.docChanged) schedule(); }),
       ],
@@ -329,6 +330,16 @@ export function mountEditor(
     setReadOnly(on) {
       userReadOnly = on;
       view.dispatch({ effects: readOnlyConf.reconfigure(readOnlyExtensions()) });
+    },
+    holdAt(at) {
+      const pos = view.posAtCoords(at, false);
+      const row = view.coordsAtPos(pos);
+      const top = view.scrollDOM.getBoundingClientRect().top;
+      // The point's place within its row grows with the text.
+      const into = row ? at.y - row.top : 0;
+      return (k) => view.dispatch({
+        effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: at.y - top - into * k }),
+      });
     },
     destroy() {
       destroyed = true;

@@ -20,10 +20,9 @@ use std::sync::Mutex;
 use proto::write::EDIT_MAX_BYTES;
 use sha2::{Digest, Sha256};
 
-/// Why a save wrote nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteRefusal {
-    /// The file on disk is not the one the device loaded. Its hash now.
+    /// The file on disk is not the one the device loaded.
     Changed { disk_sha256: String },
     /// The text is larger than [`EDIT_MAX_BYTES`].
     TooLarge,
@@ -61,7 +60,7 @@ pub(crate) fn set_after_check_hook(hook: Option<Hook>) {
 /// Writes `text` over the file `requested` names inside `root`, if the file
 /// on disk hashes to `base_sha256`. Returns the new file's hash.
 ///
-/// `requested` is relative to `root` and is resolved by [`crate::read::resolve`],
+/// `requested` is relative to `root` and is resolved by `read::resolve`,
 /// the one interpreter of a device's path, so a save reaches exactly the files
 /// a read reaches. A link inside the root to a file inside the root is
 /// followed and the file it names is written; the link stays a link.

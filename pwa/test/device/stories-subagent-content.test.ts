@@ -9,18 +9,17 @@ import path from 'node:path';
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
-import type { Stack } from '../walkthrough/server.js';
+import { channelFile, type Stack } from '../walkthrough/server.js';
 import { CHAT_RECEIPT_TIMEOUT_MS } from '../../src/model/chat.js';
 
 afterEach(async () => { await teardownLiveDeviceStory(); });
 const runIf = test.runIf(deviceCanRun(deviceReady(), process.env.TUNEL_REQUIRE_DEVICE === '1'));
 
-// Use the 414×896 Home Screen viewport.
 const DEVICE = 'iPhone XR';
 const PHONE = { width: 414, height: 896 };
 const FINGER = 44;
 const IMAGE_LINE = 'Image (png, 1 KB) not shown.';
-const REFUSAL_LINE = 'A record was too large to show.';
+const REFUSAL_LINE = 'Too large to show.';
 const UNKNOWN_LINE = 'Delivery unknown: "are you there"';
 // Allow time after the app's receipt deadline for its timer and render under load.
 const RECEIPT_WAIT_MS = 15_000;
@@ -63,16 +62,6 @@ function installReceiptHold(): void {
     }
     return value;
   } as typeof JSON.parse;
-}
-
-// Match the injective channel-to-filename mapping used by `file_for` in
-// `crates/tunel-cp/src/store.rs`.
-function channelFile(traceDir: string, channel: string): string {
-  const flat = [...Buffer.from(channel)].map((b) => {
-    const c = String.fromCharCode(b);
-    return /[A-Za-z0-9_-]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
-  }).join('');
-  return path.join(traceDir, `${flat}.jsonl`);
 }
 
 // The `emitRecord` helper fails with the server's reason if sending is refused.
@@ -146,6 +135,14 @@ runIf('a sub-agent that read a screenshot shows one line for it', async () => {
     await page.locator(`[data-spawned-pane] [data-open-spawned-child="${child}"]`).tap();
     await screen.waitForSelector(`[data-session="${child}"] [data-tail]`);
     await screen.waitForText('words beside the child image');
+    // The read-only line's relay action reads as part of the line and is a
+    // full 44px target on the phone.
+    const readOnly = page.locator(`[data-session="${child}"] [data-native-read-only]`);
+    expect(await readOnly.innerText()).toBe('Read-only. Message the parent instead.');
+    const relayBox = await readOnly.locator('[data-ask-parent-relay]').boundingBox();
+    expect(relayBox, 'the relay action has a box').not.toBeNull();
+    expect(relayBox!.height, 'the relay action is a 44px target').toBeGreaterThanOrEqual(44);
+    expectOnPhone('the relay action', relayBox!);
     // A closed tool-result disclosure previews its text, so its summary must
     // show the image placeholder.
     const summary = page.locator(`[data-session="${child}"] details > summary`).filter({ hasText: IMAGE_LINE });
@@ -155,7 +152,7 @@ runIf('a sub-agent that read a screenshot shows one line for it', async () => {
     await expectScreenHolds(screen, IMAGE_LINE, box);
     const shot = await screen.shot('subagent-image-line', { fullPage: false });
     await summary.tap();
-    const opened = page.locator(`[data-session="${child}"] details[open] pre`).filter({ hasText: IMAGE_LINE });
+    const opened = page.locator(`[data-session="${child}"] details[open] [data-unfold-text]`).filter({ hasText: IMAGE_LINE });
     const openBox = await lineBox(screen, IMAGE_LINE, opened);
     await expectScreenHolds(screen, IMAGE_LINE, openBox);
     expect(await screen.text()).not.toContain('iVBORw0KGgo');
@@ -184,7 +181,7 @@ runIf('an old stored refusal reads as one line', async () => {
     await openSession(screen, ownerId);
     await screen.waitForText('before the refusal');
     const box = await lineBox(screen, REFUSAL_LINE);
-    expect(await screen.text()).not.toContain('unrecognised record');
+    expect(await screen.text()).not.toContain('Unknown record');
     await expectScreenHolds(screen, REFUSAL_LINE, box);
     const shot = await screen.shot('refusal-line', { fullPage: false });
     console.log(`WebKit screenshot: ${shot}`);

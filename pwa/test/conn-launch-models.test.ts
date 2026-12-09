@@ -1,6 +1,4 @@
-/** Verify launch-model requests, nonce correlation, refusals and deadlines for Claude
- * Code and Codex using the shared paired fixture in `helpers/conn-fixture.ts`.
- * The operator requested model choice at launch for both harnesses.
+/** The operator requested model choice at launch for both harnesses.
  */
 import { test, expect, vi, describe, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';

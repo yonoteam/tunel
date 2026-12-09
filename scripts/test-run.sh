@@ -95,6 +95,15 @@ else
     t_skip "$current" 'no user manager'
 fi
 
+t_begin 'capped runs the command text as given'
+if have_user_manager; then
+    # systemd 259 expands ${NAME} in a scope's command line unless told not to.
+    bash "$capped" -m 256M -- bash -c 'x=(a b); printf "%s %s\n" "${#x[@]}" "${HOME:+set}"' >"$scratch/expand.out" 2>&1
+    t_equal 'output' '2 set' "$(tail -n 1 "$scratch/expand.out")" || cat "$scratch/expand.out" >&2
+else
+    t_skip "$current" 'no user manager'
+fi
+
 # Use writable homes so fixture runs neither copy read-only host caches nor
 # print substitution notices before the output under test. Read-only-home
 # scenarios override these paths.
@@ -106,7 +115,6 @@ if ! have_user_manager; then
     export TUNEL_RUN_ALLOW_UNCAPPED=1
 fi
 
-# Unset the enclosing holder and manifest for independent fixture runs.
 # Use owned_env directly for background runs so $! names the runner rather
 # than a function's subshell.
 owned_env=(env -u TUNEL_RUN_HOLDER -u TUNEL_RUN_MANIFEST)
@@ -421,7 +429,6 @@ t_equal 'npm_config_cache' "$substitute" "$(cat "$scratch/ronpm.out")"
 t_equal 'announcement' "run.sh: $scratch/ro-npm is not writable; npm_config_cache=$substitute" \
     "$(grep -F 'npm_config_cache=' "$scratch/ronpm.err")"
 [[ -d $substitute ]] || t_fail "$substitute was not made"
-# A missing cache with a writable parent needs no substitution.
 missing="$scratch/npm-missing/cache"
 mkdir -p "$scratch/npm-missing"
 npm_config_cache="$missing" owned "$repo/scripts/run.sh" -- bash -c 'printf "%s\n" "$npm_config_cache"' \
@@ -540,7 +547,6 @@ fi
 t_begin 'an interrupted gate run records what finished'
 repo="$scratch/log-gate"
 make_repo "$repo"
-# A gate that records one finished gate of three, then blocks.
 cat >"$repo/scripts/check.sh" <<'CHECK'
 #!/usr/bin/env bash
 [[ ${1:-} == --list-selected ]] && exit 0
@@ -652,8 +658,6 @@ t_contains 'usage, --load 08' 'Usage:' "$scratch/load-tally.out"
 owned "$repo/scripts/run.sh" --cpu 2 -- true >"$scratch/load-tally.out" 2>&1
 t_equal 'exit, --cpu without --load' 2 "$?"
 
-# Census columns: argv[0], PID, parent PID, then the command line with NULs
-# and newlines replaced by spaces.
 load_census='IFS=: read -r _ _ cg </proc/self/cgroup
 while read -r pid; do
     IFS= read -r -d "" name <"/proc/$pid/cmdline" 2>/dev/null &&
@@ -720,7 +724,7 @@ else
     t_skip "$current" 'no user manager'
 fi
 
-# Fail only the prerequisite named by PREFLIGHT_BREAK. Node also rejects -e
+# Node also rejects -e
 # checks outside pwa/ to verify dependency resolution uses that directory.
 pf_bin="$scratch/preflight-bin"
 mkdir -p "$pf_bin"
@@ -756,7 +760,7 @@ done
 chmod +x "$pf_bin/"*
 
 # Announce readiness after setting the stack process's name. Block in a shell
-# builtin so stopping the fixture leaves no child. The start_stack call sets $stack.
+# builtin so stopping the fixture leaves no child.
 cat >"$scratch/stack.sh" <<'EOF2'
 echo up >"$1"
 read -r _ <>"$1.hold"
@@ -807,7 +811,6 @@ mkdir -p "$pf_repo/.github/workflows"
 cp "$repo_root/.github/workflows/quality.yml" "$pf_repo/.github/workflows/quality.yml"
 PREFLIGHT_BREAK=audit pf "$pf_repo" cargo-audit
 pf_expect cargo-audit 'cargo audit'
-# Repair advice must use CI's pinned version.
 pinned=$(grep -o 'cargo install cargo-audit --version [^ ]* --locked$' "$repo_root/.github/workflows/quality.yml")
 [[ -n $pinned ]] || t_fail 'no pinned cargo-audit install in .github/workflows/quality.yml'
 t_contains 'the pinned install' " — $pinned" "$scratch/pf.err"

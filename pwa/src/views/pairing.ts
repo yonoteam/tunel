@@ -136,7 +136,7 @@ export function renderPairing(root: HTMLElement, deps: PairingDeps, opts: { frag
   const screen = el('div', { className: 'pairing' });
   screen.dataset['pairing'] = 'code';
   screen.append(
-    el('h2', {}, 'Pair this device.'),
+    el('h2', {}, 'Pair this device'),
     el('p', {}, 'Type this code on the computer:'),
     shown,
     other,
@@ -234,7 +234,6 @@ function drawFallback(root: HTMLElement, deps: PairingDeps, fragment?: string): 
     if (!name) { status.textContent = 'Enter a name.'; return; }
     void submit(text.value, name);
   });
-  // Pair links supply desk output but no device name.
   if (fragment !== undefined) void submit(fragment, PAIR_LINK_NAME);
 }
 

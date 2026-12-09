@@ -2,9 +2,10 @@
 import { test, expect, vi, afterEach } from 'vitest';
 import '../helpers/jsdom-ranges.js';
 import {
-  renderEditorScreen, hasRenderedView, lineDiff, linkSpellings, linkTargets, editorIn, editorCaughtUp, clearEditor,
+  renderEditorScreen, lineDiff, linkSpellings, linkTargets, editorIn, editorCaughtUp, clearEditor,
   FAILED_SAVE_LINE, type EditorModule, type EditorScreenHandlers, type EditorScreenView,
 } from '../../src/views/editor-screen.js';
+import { hasRenderedView } from '../../src/model/editor-doc.js';
 import { renderAppFrame, type AppFrameHandlers } from '../../src/views/app-frame.js';
 import { EDGE_REFUSAL_SENTENCE } from '../../src/views/files.js';
 import { mountEditor, langFor } from '../../src/editor/editor.js';
@@ -24,8 +25,8 @@ type Spied<T> = { [K in keyof T]: T[K] & ReturnType<typeof vi.fn> };
 
 function handlers(): Spied<EditorScreenHandlers> {
   return {
-    onEditorBack: vi.fn(), onEditorSwitch: vi.fn(), onEditorDirty: vi.fn(), onEditorPath: vi.fn(),
-    onEditorLink: vi.fn(), onEditorRetry: vi.fn(), onEditorConflict: vi.fn(), onPdfFailed: vi.fn(),
+    onFileBack: vi.fn(), onEditorSwitch: vi.fn(), onEditorDirty: vi.fn(), onEditorPath: vi.fn(),
+    onOpenFile: vi.fn(), onEditorRetry: vi.fn(), onEditorConflict: vi.fn(), onPdfFailed: vi.fn(),
   } as Spied<EditorScreenHandlers>;
 }
 
@@ -71,7 +72,7 @@ test('the App switch is offered for Markdown and LaTeX, and the file types witho
   expect(shown(switchLabel(code))).toBe(false);
 });
 
-test('while the file has changes, Undo takes the switch place and takes back the last change', () => {
+test('while Markdown has changes, Undo sits before App and takes back the last change', () => {
   const { root, h } = mount(view());
   expect(shown(undo(root))).toBe(false);
   const handle = editorIn(root, 'weekly-1', 'notes/ideas.md')!;
@@ -79,7 +80,8 @@ test('while the file has changes, Undo takes the switch place and takes back the
   expect(handle.isDirty()).toBe(true);
   renderEditorScreen(root, view({ doc: doc({ dirty: true }) }), h);
   expect(shown(undo(root))).toBe(true);
-  expect(shown(switchLabel(root))).toBe(false);
+  expect(shown(switchLabel(root))).toBe(true);
+  expect(undo(root)!.nextElementSibling).toBe(switchLabel(root));
   expect(undo(root)!.getAttribute('aria-label')).toBe('Undo');
   undo(root)!.click();
   expect(handle.text()).toBe(TEXT);
@@ -171,6 +173,16 @@ test('a rendered Markdown file draws its heading as h3, and raw script markup as
   expect((window as unknown as { __ran?: number }).__ran).toBeUndefined();
 });
 
+// Mutation: open a rendered link with a chat origin.
+test('a rendered link calls the one open handler with its file origin', () => {
+  const text = '[next](b.md)';
+  const v = view({ modelId: 'm1', rendered: true, doc: doc({ modelId: 'm1', loaded: text, bytes: text.length, total: text.length }),
+    links: new Map([['b.md', 'notes/b.md']]) });
+  const { root, h } = mount(v);
+  (root.querySelector('[data-path-link="notes/b.md"]') as HTMLElement).click();
+  expect(h.onOpenFile).toHaveBeenCalledWith('m1', 'notes/b.md', { kind: 'file', path: 'notes/ideas.md' });
+});
+
 test('a link in the rendered view opens the file it was resolved to, and a later answer upgrades in place', () => {
   const h = handlers();
   const { root } = mount(view({ rendered: true }), h);
@@ -179,7 +191,7 @@ test('a link in the rendered view opens the file it was resolved to, and a later
   renderEditorScreen(root, view({ rendered: true, links: new Map([['src/main.rs', 'notes/src/main.rs']]) }), h);
   expect(root.querySelector('[data-file-rendered]')).toBe(md);
   (root.querySelector('[data-path-link="notes/src/main.rs"]') as HTMLElement).click();
-  expect(h.onEditorLink).toHaveBeenCalledWith('notes/src/main.rs');
+  expect(h.onOpenFile).toHaveBeenCalledWith('weekly-1', 'notes/src/main.rs', { kind: 'file', path: 'notes/ideas.md' });
 });
 
 test('link candidates are asked relative to the file folder first, and that answer wins', () => {
@@ -255,16 +267,23 @@ test('a failed save says so above the editor, and a file that stopped loading sh
   expect(handle.text()).toBe(TEXT);
 });
 
-test('a window that got no answer is asked again from its line', () => {
+// Mutation: draw the retry as a bare line again, with no icon and no text button.
+test('an unanswered read is the red message with a Try again text button that asks again', () => {
   const { root, h } = mount(view({ doc: doc({ complete: false, unanswered: true }) }));
-  (root.querySelector('[data-file-retry]') as HTMLElement).click();
+  const line = root.querySelector<HTMLElement>('[data-file-unanswered]')!;
+  expect(line.classList.contains('is-halt')).toBe(true);
+  expect(line.firstElementChild!.tagName.toLowerCase()).toBe('svg');
+  const retry = line.querySelector<HTMLButtonElement>('[data-file-retry]')!;
+  expect(retry.classList.contains('btn--text')).toBe(true);
+  expect(line.lastElementChild).toBe(retry);
+  retry.click();
   expect(h.onEditorRetry).toHaveBeenCalledOnce();
 });
 
 test('Back, the switch and a typed path are reported, and the switch follows the screen, not the tap', () => {
   const { root, h } = mount(view());
   (root.querySelector('[data-file-back]') as HTMLElement).click();
-  expect(h.onEditorBack).toHaveBeenCalledOnce();
+  expect(h.onFileBack).toHaveBeenCalledOnce();
   expect(root.querySelector('[data-file-back]')!.textContent).toBe('Files');
   const sw = root.querySelector('[data-file-switch]') as HTMLInputElement;
   expect(sw.checked).toBe(false);
@@ -287,12 +306,12 @@ test('the dirty notice reaches the screen from the editor', async () => {
 
 const app = (over: Partial<AppScreenState> = {}): AppScreenState => ({
   modelId: 'weekly-1', path: 'site/index.html', screen: 'ab'.repeat(16), openNonce: 'n1', generation: 0,
-  returnTo: 'files', ...over,
+  from: { kind: 'listing', folder: 'site' }, ...over,
 });
 
 function appHandlers(): Spied<AppFrameHandlers> {
   return {
-    ...handlers(), onCloseApp: vi.fn(), onJumpTo: vi.fn(), onReadWindow: vi.fn(), onReaderIdle: vi.fn(),
+    ...handlers(), onJumpTo: vi.fn(), onReadWindow: vi.fn(), onReaderIdle: vi.fn(),
   } as Spied<AppFrameHandlers>;
 }
 
@@ -318,21 +337,16 @@ test('the app view source is this editor, under the one bar, and its switch repo
   expect((root.querySelector('[data-app-shell]') as HTMLElement).hidden).toBe(true);
   expect(sw.checked).toBe(false);
   expect(pane.querySelectorAll('.edit-bar [data-dictate]').length).toBe(1);
-  // Changes put Undo in the switch's place.
   renderAppFrame(root, app(), h, 'https://10.7.0.1:8443/', { ...src, doc: { ...src.doc, dirty: true } });
   expect(shown(root.querySelector('[data-file-undo]'))).toBe(true);
   expect(shown(sw.closest('label'))).toBe(false);
-  // Back from the source is the app's Back.
   (root.querySelector('[data-app-back]') as HTMLElement).click();
-  expect(h.onCloseApp).toHaveBeenCalledOnce();
-  // On again: the app is back, the same frame shell, no editor left.
+  expect(h.onFileBack).toHaveBeenCalledOnce();
   renderAppFrame(root, app(), h, 'https://10.7.0.1:8443/');
   expect(root.querySelector('[data-app-source-pane]')).toBeNull();
   expect((root.querySelector('[data-app-shell]') as HTMLElement).hidden).toBe(false);
   expect(sw.checked).toBe(true);
 });
-
-/* A `.tex` file's rendered view is its PDF, drawn by the in-app viewer. */
 
 const TEX_SOURCE = '\\section{Introduction}\n';
 const texView = (over: Partial<EditorDoc> = {}, v: Partial<EditorScreenView> = {}): EditorScreenView => view({
@@ -450,7 +464,6 @@ test('Undo does nothing while a recording is going into the editor, and the word
       text: 'big', audioThroughMs: 10 });
     expect(handle.text()).toBe(`typed big${TEXT}`);
 
-    // Undo is tapped during the recording: nothing changes.
     undo(root)?.click();
     expect(handle.text()).toBe(`typed big${TEXT}`);
 
@@ -461,7 +474,6 @@ test('Undo does nothing while a recording is going into the editor, and the word
     await Promise.resolve(); await Promise.resolve();
     expect(controller.state).toBe('idle');
     expect(handle.text()).toBe(`typed big red${TEXT}`);
-    // Once the recording is over, Undo works again: first the words, then the typing.
     undo(root)!.click();
     expect(handle.text()).toBe(`typed ${TEXT}`);
     controller.dispose();

@@ -99,3 +99,27 @@ test('the theme colour and the splash background are the app ground', () => {
   expect(manifest.background_color).toBe('#E7EAE5');
   expect(manifest.theme_color).toBe('#E7EAE5');
 });
+
+// Mutation: use `.file-body .md h1, h2` without :is.
+test('every rule that reads --text-zoom is scoped to a file body or a reader', () => {
+  const css = readFileSync(CSS_PATH, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const bad: string[] = [];
+  for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!match[2]!.includes('--text-zoom')) continue;
+    const selector = match[1]!.trim();
+    const parts = selector.split(/,(?![^()]*\))/);
+    for (const part of parts) {
+      const s = part.trim();
+      if (!s.startsWith('.file-body') && !s.startsWith('.reader') && !s.startsWith(':is([data-file-body], [data-reader-scroll])')) bad.push(s);
+    }
+  }
+  expect(bad).toEqual([]);
+});
+
+// Mutation: set touch-action on the file body alone.
+test('two fingers anywhere inside a file body or a reader are left to text zoom', () => {
+  const css = readFileSync(CSS_PATH, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((m) => /touch-action:\s*pan-x pan-y/.test(m[2]!) && m[1]!.includes('[data-file-body]'));
+  const selectors = rule![1]!.split(/,(?![^()]*\))/).map((s) => s.trim());
+  expect(selectors).toContain(':where([data-file-body], [data-reader-scroll]) *');
+});

@@ -215,7 +215,7 @@ impl Stack {
 
 /// Check both removal effects: deleting only the config block leaves traffic
 /// flowing until restart, while removing only the live peer restores it on
-/// the next `wg-quick up`. Also check the reply identifies the removed key.
+/// the next `wg-quick up`.
 #[test]
 fn a_verified_request_removes_the_peer_from_the_interface_and_the_file() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n{PEER_B}\t10.7.0.3/32\n"));
@@ -237,8 +237,7 @@ fn a_verified_request_removes_the_peer_from_the_interface_and_the_file() {
     assert!(after.contains("ListenPort = 51820"));
 }
 
-/// Check that refusal of a forged signature causes no `wg` removal or config
-/// change. Verification after removal would disconnect the peer before refusing.
+/// Verification after removal would disconnect the peer before refusing.
 #[test]
 fn a_forged_signature_is_refused_before_anything_runs() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -272,7 +271,6 @@ fn one_devices_signature_cannot_revoke_another() {
     assert_eq!(wg_calls(&s.dir), "");
 }
 
-/// A valid signature for another action must not authorize revocation.
 #[test]
 fn a_payload_signed_for_another_action_is_refused() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -359,7 +357,7 @@ fn an_unreadable_config_is_conf_failed() {
 }
 
 /// Malformed input must not expose parser diagnostics to an unauthenticated
-/// sender. It receives only the `bad-signature` refusal.
+/// sender.
 #[test]
 fn an_unparseable_request_is_refused_without_explanation() {
     let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
@@ -600,9 +598,7 @@ fn a_removal_waits_for_the_wg_conf_lock() {
     assert!(!std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
 }
 
-/// The function uses the tmpfs directory named by `XDG_RUNTIME_DIR`, falling
-/// back to `/dev/shm` when the runtime directory is absent or unwritable. A
-/// resident mounts the runtime directory read-only. Check the socket path
+/// A resident mounts the runtime directory read-only. Check the socket path
 /// length because the helper binds within the temporary directory.
 fn tmpfs_tempdir() -> tempfile::TempDir {
     let candidates = std::env::var_os("XDG_RUNTIME_DIR")
@@ -647,4 +643,106 @@ fn blocked_on(path: &Path, pid: u32) -> Result<bool, String> {
             && f.get(5) == Some(&pid.as_str())
             && f.get(6).and_then(|dev_ino| dev_ino.rsplit(':').next()) == Some(ino.as_str())
     }))
+}
+
+/// The identity point (`01` followed by 31 zero bytes) is a small-order key.
+/// Non-strict verification accepts [`FORGED_SIG`] from it over any message,
+/// with no secret.
+const WEAK_KEY_HEX: &str = "0100000000000000000000000000000000000000000000000000000000000000";
+
+/// `01` followed by 63 zero bytes: the identity point as `R` and a zero
+/// scalar, the same constant the updater's weak-key test uses.
+fn forged_sig_b64() -> String {
+    use base64::Engine as _;
+    let mut sig = [0u8; 64];
+    sig[0] = 0x01;
+    base64::engine::general_purpose::STANDARD.encode(sig)
+}
+
+impl Stack {
+    /// Enrol `sign_pub` as another device in the registry the helper reads on
+    /// every request, keeping the devices `boot_in` wrote.
+    fn enrol(&self, device_id: &str, sign_pub: &str) {
+        let path = self.dir.join("registry.json");
+        let mut registry: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        registry["devices"][device_id] = serde_json::json!({
+            "device_id": device_id,
+            "name": "a weak key",
+            "sign_pub": sign_pub,
+        });
+        std::fs::write(&path, registry.to_string()).unwrap();
+    }
+}
+
+/// The weak key is enrolled and the payload is a well-formed revoke for the
+/// envelope's own target, so every check except the signature would pass and
+/// only strict verification decides.
+/// Observed mutation: replacing `verify_strict` with
+/// `ed25519_dalek::Verifier::verify` in `check_signature` answered `ok: true`
+/// and removed the peer. Every other test in this file still passed. This
+/// test failed.
+#[test]
+fn a_weak_key_signature_is_refused() {
+    let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
+    s.enrol("dev-weak", WEAK_KEY_HEX);
+    let payload = serde_json::json!({
+        "action": "revoke_device",
+        "device_id": "dev-weak",
+        "nonce": "n1",
+    })
+    .to_string();
+    let req = serde_json::json!({
+        "action": "revoke_device",
+        "device_id": "dev-weak",
+        "ip": "10.7.0.2",
+        "last_seen_at": 1_000,
+        "payload": payload,
+        "sig": forged_sig_b64(),
+        "sign_pub": WEAK_KEY_HEX,
+    });
+    let reply = s.ask(&req);
+    assert_eq!(
+        reply["reason"],
+        serde_json::json!("bad-signature"),
+        "reply was {reply}"
+    );
+    assert_eq!(wg_calls(&s.dir), "", "root ran something for a weak key");
+    assert!(std::fs::read_to_string(&s.conf).unwrap().contains(PEER_A));
+}
+
+/// Encoding faults are `bad-signature` at the helper, as every signature
+/// fault is; only the updater separates `BadEncoding`. The enrolled key and
+/// the payload are genuine, so only the `sig` field decides.
+/// Observed mutation: answering `not-this-device` from the base64 decode's
+/// error arm in `check_signature` failed this test alone.
+#[test]
+fn a_sig_that_is_not_valid_base64_is_bad_signature() {
+    let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
+    let mut req = s.request("10.7.0.2", 1_000);
+    req["sig"] = serde_json::json!("not valid base64 at all !!");
+    let reply = s.ask(&req);
+    assert_eq!(
+        reply["reason"],
+        serde_json::json!("bad-signature"),
+        "reply was {reply}"
+    );
+    assert_eq!(wg_calls(&s.dir), "");
+}
+
+/// Observed mutation: answering `not-this-device` from the 64-byte length
+/// conversion's error arm in `check_signature` failed this test alone.
+#[test]
+fn a_sig_of_the_wrong_decoded_length_is_bad_signature() {
+    use base64::Engine as _;
+    let s = boot(&format!("{PEER_A}\t10.7.0.2/32\n"));
+    let mut req = s.request("10.7.0.2", 1_000);
+    req["sig"] = serde_json::json!(base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]));
+    let reply = s.ask(&req);
+    assert_eq!(
+        reply["reason"],
+        serde_json::json!("bad-signature"),
+        "reply was {reply}"
+    );
+    assert_eq!(wg_calls(&s.dir), "");
 }

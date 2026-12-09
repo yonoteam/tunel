@@ -39,7 +39,6 @@ runIf('a message whose receipt is lost says delivery unknown, and the receipt ar
 
     const line = phone.$('[data-chat-status="unknown"]')!;
     expect(line.textContent).toBe('Delivery unknown: "are you there"');
-    // Delivery uncertainty must not appear as a duplicate message or red failure.
     expect(line.querySelector('.tbubble, .chat-fail')).toBeNull();
     expect(phone.screen()).not.toContain('Not delivered');
     expect((phone.$('[data-chat]') as HTMLTextAreaElement).value).toBe('');

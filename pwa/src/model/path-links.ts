@@ -52,6 +52,16 @@ export const initialPathLinks: PathLinksState = { pending: new Map() };
  * and the shell applies path effects. */
 export class PathMessageCache {
   readonly messages = new Map<string, Map<number, Message>>();
+
+  retain(modelId: string, sequences: Iterable<number>): void {
+    const messages = this.messages.get(modelId);
+    if (!messages) return;
+    const retained = new Set(sequences);
+    for (const seq of messages.keys()) {
+      if (!retained.has(seq)) messages.delete(seq);
+    }
+    if (!messages.size) this.messages.delete(modelId);
+  }
 }
 
 const bytes = (s: string): number => new TextEncoder().encode(s).length;
@@ -72,7 +82,7 @@ export function noteMessage(c: PathMessageCache, modelId: string, seq: number, c
   message.queued = true;
 }
 
-/** Collect queued, unchecked candidates within the wire bound. Call
+/** Call
  * `pathRequestAllowed` separately to check whether sending is allowed. */
 export function nextCandidates(c: PathMessageCache, modelId: string): {
   candidates: string[]; messages: Map<number, string[]>;
@@ -98,7 +108,6 @@ export function resolvedFor(c: PathMessageCache, modelId: string, seq: number): 
   return c.messages.get(modelId)?.get(seq)?.resolved ?? new Map();
 }
 
-/** The guard allows one request per resident with a unique, wire-bounded nonce. */
 export function pathRequestAllowed(s: PathLinksState, modelId: string, nonce: string): boolean {
   if (nonce === '' || bytes(nonce) > MAX_RESOLVE_NONCE_BYTES || s.pending.has(nonce)) return false;
   for (const p of s.pending.values()) if (p.modelId === modelId) return false;
@@ -106,7 +115,7 @@ export function pathRequestAllowed(s: PathLinksState, modelId: string, nonce: st
 }
 
 /** Copy request arrays so caller mutations cannot change the candidate order
- * used to interpret the answer. Do not record requests rejected by the guard. */
+ * used to interpret the answer. */
 export function pathRequested(
   s: PathLinksState, modelId: string, nonce: string,
   candidates: readonly string[], messages: ReadonlyMap<number, readonly string[]>,
@@ -151,7 +160,6 @@ export function fileResolveWanted(
   return { ...s, fileQueue: [...(s.fileQueue ?? []), ...batches], fileAsked };
 }
 
-/** The resident's oldest queued file batch, or null. */
 export function nextFileBatch(s: PathLinksState, modelId: string): FilePathRequest | null {
   return s.fileQueue?.find((b) => b.modelId === modelId) ?? null;
 }
@@ -165,7 +173,7 @@ export function fileResolveAsked(s: PathLinksState, modelId: string, nonce: stri
   return { ...s, pending, fileQueue: (s.fileQueue ?? []).filter((b) => b !== batch) };
 }
 
-/** The answer to a file batch. A busy answer, or one of the wrong length,
+/** A busy answer, or one of the wrong length,
  * puts the batch back at the head of the queue to be asked again. */
 export function fileResolved(s: PathLinksState, nonce: string, answer: ResolvePathsAnswer): {
   state: PathLinksState;
@@ -191,7 +199,7 @@ export function fileUnsent(s: PathLinksState, nonce: string): PathLinksState {
   return { ...s, pending, fileQueue: [p, ...(s.fileQueue ?? [])] };
 }
 
-/** The transition matches the pending nonce. Busy or mismatched-length answers release the
+/** Busy or mismatched-length answers release the
  * request without marking candidates checked, as a deadline would. */
 export function pathAnswered(s: PathLinksState, nonce: string, answer: ResolvePathsAnswer): Transition<PathLinksState> {
   const p = s.pending.get(nonce);

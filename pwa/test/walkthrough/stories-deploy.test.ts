@@ -15,6 +15,7 @@ import { binariesBuilt, until, type Stack } from './server.js';
 import { story } from './story.js';
 import { testWindow } from '../helpers/test-window.js';
 import { Phone } from './phone.js';
+import { added, demand, keys, openAtNewest } from './history-demand.js';
 import { walkthroughCanRun } from './prerequisites.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
@@ -47,7 +48,6 @@ function leaveSettings(phone: Phone): void {
   if (phone.$('[data-settings-back]')) phone.tap('[data-settings-back]');
 }
 
-/** The helper exercises the real card's slide-then-PIN approval sequence against the updater. */
 function approveDeployCard(phone: Phone, pin: string): void {
   phone.slide('[data-deploy-slide]');
   phone.typeInto('[data-deploy-pin]', pin);
@@ -206,7 +206,7 @@ runIf('a card past its own expiry leaves the screen', async () => {
   });
 }, 30000);
 
-// An interrupted deploy left its Update staged card on screen even after a
+// An interrupted deploy left its Deploy staged card on screen even after a
 // force-close and reopen. Completed approvals must not remain or reappear.
 /** Cancelled and expired cards must disappear without replacement content.
  * Replaying them after reload must not restore a completed approval. */
@@ -280,13 +280,13 @@ runIf('a card past its expiry leaves the phone, and a replayed one leaves again'
  * daemon restarts. Later transitions are commanded explicitly by the story.
  * See the fixture header for those controls. */
 
-/** The build ID matches the vitest `__BUILD_ID__` define in `pwa/vitest.config.ts`. */
-const THIS_BUILD = 'tunel-shell-under-test';
+declare const __BUILD_ID__: string;
+const THIS_BUILD = __BUILD_ID__;
 
-const SENTENCE_CHECKING = 'Checking the new build…';
-const SENTENCE_INSTALLED = 'Update installed.';
-const SENTENCE_NO_DEVICE = 'Update rolled back. The previous build is restored.';
-const SENTENCE_ROLLBACK_FAILED = 'Rollback failed. The previous build could not be restored.';
+const SENTENCE_CHECKING = 'Checking the new version…';
+const SENTENCE_INSTALLED = 'Deploy installed.';
+const SENTENCE_NO_DEVICE = 'Deploy rolled back. The previous version is restored.';
+const SENTENCE_ROLLBACK_FAILED = 'Rollback failed. The previous version could not be restored.';
 const SENTENCE_LAST_FAILED = 'The last rollback failed.';
 
 /** The helper keeps watchdog control commands local to these stories. Ordinary staging
@@ -346,9 +346,11 @@ async function untilHeldAwaiting(phone: Phone, stack: Stack, requestId: string):
   );
 }
 
-/** Exclude the dismiss button label from result-text comparisons. */
+/** Exclude the dismiss button label, the cause line and the explanation
+ *  behind the line's ▸ from result-text comparisons. */
 function resultSentence(phone: Phone, outcome: string): string | undefined {
-  return phone.$(`[data-deploy-result="${outcome}"] .s-main`)?.firstChild?.textContent ?? undefined;
+  const main = phone.$(`[data-deploy-result="${outcome}"] .s-main`);
+  return (main?.querySelector('.unfold-msg') ?? main)?.firstChild?.textContent ?? undefined;
 }
 
 runIf('a device open across the tunnel restart sees the check, commits once, and reads installed', async () => {
@@ -413,7 +415,6 @@ runIf('a device open across the tunnel restart sees the check, commits once, and
     // Require one commit per connection.
     expect(await commitsReceived(stack)).toHaveLength(1);
 
-    // Require automatic dismissal without a tap.
     await phone.until(
       'the installed line has put itself away',
       () => phone.$('[data-deploy-result="installed"]') === null && phone.$('[data-deploy-status]') === null,
@@ -521,6 +522,12 @@ runIf('an app on another build sends no commit and asks to reload onto the new o
     await phone.open();
     await enrolDeployKey(phone, '4242');
     leaveSettings(phone);
+    const modelId = await stack.startResident('deploy-history');
+    await stack.waitForResidentSession(modelId);
+    await stack.emitRecord(modelId, 'say-a-lot');
+    const trace = path.join(stack.dir, 'traces', `trace%2F${modelId}.jsonl`);
+    await until('the complete turn is in the trace store',
+      () => readFileSync(trace, 'utf8').includes('"result":"echo: say-a-lot"'), 60_000);
 
     // Without service workers jsdom uses the reload fallback. Record reload
     // requests instead of navigating, and use a unique build ID because
@@ -534,7 +541,13 @@ runIf('an app on another build sends no commit and asks to reload onto the new o
       const requestId = await stageWatchdogCard(stack, otherBuild, 'a build this app is not');
       await approveWatchdogCard(phone, requestId);
       await untilHeldAwaiting(phone, stack, requestId);
+      await openAtNewest(phone, modelId, 'record-600');
+      const newest = keys(phone);
+      demand(phone);
+      await Promise.resolve();
       await stack.restartTunnel();
+      expect(await added(phone, newest)).toBe(100);
+      phone.tap('[data-back]');
 
       await phone.until(
         'the card reads that the new build is being checked',
@@ -546,11 +559,20 @@ runIf('an app on another build sends no commit and asks to reload onto the new o
       await testWindow(1500, 'room for a commit the old build must not send');
       expect(await commitsReceived(stack)).toEqual([]);
       expect(reloads).toBe(1);
+
+      phone.dispose();
+      const reloaded = new Phone(stack);
+      reloaded.storage = phone.storage;
+      await reloaded.open();
+      await openAtNewest(reloaded, modelId, 'record-600');
+      expect(keys(reloaded)).toEqual(newest);
+      reloaded.deliverRawFrame({ op: 'history', channel: `trace/${modelId}`, rid: 1, frames: [] });
+      expect(keys(reloaded)).toEqual(newest);
     } finally {
       loc.reload = originalReload;
     }
   });
-}, 60000);
+}, 150_000);
 
 runIf('a failed rollback warns with no ×, through a later rollback, and leads the next card', async () => {
   await story('deploy-rollback-failed-warns', async (stack) => {
@@ -583,7 +605,6 @@ runIf('a failed rollback warns with no ×, through a later rollback, and leads t
     const warning = card.querySelector('[data-deploy-rollback-warning]');
     expect(warning?.textContent).toBe(SENTENCE_LAST_FAILED);
     expect(warning?.querySelector('[data-dismiss]')).toBeNull();
-    // Require warning placement before the card's own claims.
     expect(card.querySelector('[data-deploy-claimed]')!.compareDocumentPosition(warning!)
       & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
     expect(card.textContent).toContain('Slide to approve');

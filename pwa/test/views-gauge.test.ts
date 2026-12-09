@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 /** jsdom reports zero geometry, so test content and declared-size arithmetic
- * here. The device layer measures rendered geometry. Distinguish missing
- * readings from zero, explain each missing-reading cause, and present busy
- * as pending rather than failure. */
+ * here. The device layer measures rendered geometry. */
+import { compactSheetLine, COMPACT_SHEET_SENTENCE } from '../src/model/server-words.js';
 import { test, expect, describe } from 'vitest';
 import { contextGauge, folderBoxPx, noNumberReason, ringGlyph, ringOuterPx, FOLDER_STROKE } from '../src/views/gauge.js';
 import { renderCompactSheet, compactStatusText } from '../src/views/compact-sheet.js';
@@ -78,11 +77,9 @@ describe('the gauge', () => {
   });
 });
 
-test('the compact sheet says the files are untouched without naming the machine they are on', () => {
+test('the compact sheet names no machine, in its lines or behind its ?', () => {
   const sheet = renderCompactSheet({ modelId: 'm1', row: row({ context_pct: 40 }) }, handlers);
-  const said = Array.from(sheet.querySelectorAll('p')).map((p) => p.textContent ?? '');
-  expect(said).toContain('Your files are untouched, and this transcript stays exactly as it is.');
-  expect(said.join(' ')).not.toMatch(/server/i);
+  expect(sheet.textContent).not.toMatch(/server/i);
 });
 
 describe('the two reasons there is no number', () => {
@@ -96,19 +93,26 @@ describe('the two reasons there is no number', () => {
     const stale = renderCompactSheet({ modelId: 'm1', row: row() }, handlers);
     const noWindow = renderCompactSheet({ modelId: 'm1', row: row({ context_used: 40_000 }) }, handlers);
     const text = (n: HTMLElement) => n.querySelector('[data-context-unknown-why]')!.textContent ?? '';
-    expect(text(stale)).toBe('Unknown. Restart the session to see it.');
+    expect(text(stale)).toMatch(/restart/i);
     // A reported reading without a window size cannot become a percentage
     // by restarting. Do not offer restart as the remedy for this case.
     expect(text(noWindow)).not.toMatch(/restart/i);
-    expect(text(noWindow)).toBe('No percentage — the harness didn’t say how large its context is.');
+    expect(text(noWindow)).not.toBe(text(stale));
   });
 });
 
 describe('the sheet', () => {
-  test('it says the files are untouched, which is the fear it exists to answer', () => {
+  test('what compacting does is behind the ? beside the heading, closed until tapped', () => {
     const sheet = renderCompactSheet({ modelId: 'm1', row: row({ context_pct: 62 }) }, handlers);
-    expect(sheet.textContent).toContain('Your files are untouched');
-    expect(sheet.textContent).toContain('transcript stays exactly as it is');
+    const q = sheet.querySelector('button[data-help="Context"]') as HTMLButtonElement;
+    const text = sheet.querySelector('[data-help-text="Context"]') as HTMLElement;
+    expect(q.parentElement!.querySelector('h3')).not.toBeNull();
+    expect(q.parentElement!.lastElementChild).toBe(q);
+    expect(text.hidden).toBe(true);
+    const outside = Array.from(sheet.querySelectorAll('p')).filter((p) => !text.contains(p));
+    expect(outside.map((p) => p.textContent).join(' ')).not.toContain(text.textContent!.slice(0, 20));
+    q.click();
+    expect(text.hidden).toBe(false);
   });
 
   test('it names the tokens when it has both numbers', () => {
@@ -135,21 +139,25 @@ describe('the sheet', () => {
 
   test('busy reads as a session that is working, never as a compaction that failed', () => {
     expect(compactStatusText({ state: 'acknowledged', result: 'busy' }))
-      .toBe('Busy mid-turn — try again in a moment.');
+      .toBe(compactSheetLine('busy', '').line);
     expect(compactStatusText({ state: 'acknowledged', result: 'busy' }))
       .not.toContain('failed');
   });
 
-  test('a failure repeats the harness\'s own sentence rather than replacing it', () => {
-    expect(compactStatusText({
-      state: 'acknowledged', result: 'failed', detail: 'Not enough messages to compact.',
-    })).toBe('Not enough messages to compact.');
+  test('a failure draws the line the server-words function gives for its detail', () => {
+    for (const detail of ['Not enough messages to compact.', 'Session not connected. Try again.']) {
+      expect(compactStatusText({ state: 'acknowledged', result: 'failed', detail }))
+        .toBe(compactSheetLine('failed', detail).line);
+    }
+    expect(compactSheetLine('failed', 'Session not connected. Try again.').line)
+      .not.toBe('Session not connected. Try again.');
   });
 
   test('an outcome word this build has never heard of still says something', () => {
     // New server outcomes still need display text. A blank would leave no
     // explanation of the completed request.
-    expect(compactStatusText({ state: 'acknowledged', result: 'quantized' })).toContain('quantized');
+    expect(compactStatusText({ state: 'acknowledged', result: 'quantized' }))
+      .toBe(compactSheetLine('quantized', '').line);
   });
 
   test('Compact is held only while one is actually in flight', () => {
@@ -159,6 +167,29 @@ describe('the sheet', () => {
     );
     expect((idle.querySelector('[data-compact-yes]') as HTMLButtonElement).disabled).toBe(false);
     expect((busy.querySelector('[data-compact-yes]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  // Mutation: draw the pending status line again, or keep the label Compact.
+  test('while compacting, the button itself reads Compacting… and nothing else is drawn', () => {
+    const sheet = renderCompactSheet(
+      { modelId: 'm1', row: row({ context_pct: 5 }), status: { state: 'pending', nonce: 'n1' } }, handlers,
+    );
+    const yes = sheet.querySelector('[data-compact-yes]') as HTMLButtonElement;
+    expect(yes.disabled).toBe(true);
+    expect(yes.textContent).toBe(COMPACT_SHEET_SENTENCE.compacting);
+    expect(yes.classList.contains('btn--accent'), 'the green it has today').toBe(true);
+    expect(sheet.querySelector('[data-compact-status]')).toBeNull();
+  });
+
+  // Mutation: ignore the row's state in `isCompacting`.
+  test('a resident that is not running is not compacting, whatever was asked', () => {
+    const sheet = renderCompactSheet(
+      { modelId: 'm1', row: row({ state: 'stopped' }), status: { state: 'pending', nonce: 'n1' } }, handlers,
+    );
+    const yes = sheet.querySelector('[data-compact-yes]') as HTMLButtonElement;
+    expect(yes.disabled).toBe(false);
+    expect(yes.textContent).toBe('Compact');
+    expect(sheet.querySelector('[data-compact-status]')).toBeNull();
   });
 
   test('tapping Compact asks for the session the sheet is about', () => {
@@ -172,8 +203,7 @@ describe('the sheet', () => {
   });
 });
 
-// Red compact outcomes have a 44px dismissal keyed by request. Busy and
-// compacted outcomes have no dismissal control.
+// Red compact outcomes have a 44px dismissal keyed by request.
 describe('putting a red compact outcome away', () => {
   const sheet = (status: Parameters<typeof compactStatusText>[0], modelId = 'mx1') =>
     renderCompactSheet({ modelId, row: row(), status }, handlers);

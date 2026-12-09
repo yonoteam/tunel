@@ -13,6 +13,7 @@ import { story } from './story.js';
 import { Phone } from './phone.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { testWindow } from '../helpers/test-window.js';
+import { ROOT_SENT_LINE } from '../../src/views/root-card.js';
 
 const walkthroughRequired = process.env.TUNEL_REQUIRE_WALKTHROUGH === '1';
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, walkthroughRequired));
@@ -72,7 +73,8 @@ runIf('a root command is approved with the slide and the deploy PIN, and runs', 
     expect(card.querySelector('[data-root-command]')?.tagName).toBe('CODE');
     expect(card.querySelector('[data-root-cwd]')?.textContent).toBe('in /home/op/projects/x');
     expect(card.querySelector('[data-root-consequence]')?.textContent).toBe('Runs as root on this computer.');
-    expect(card.querySelector('[data-root-decline]')?.textContent).toBe('Decline');
+    // Decline is the red slider below the approve slider, not a button.
+    expect(card.querySelector('[data-root-decline]')?.classList.contains('slider--halt')).toBe(true);
     expect(phone.screen()).toContain('Slide to approve');
 
     // A wrong PIN must fail locally with the deploy card's error text and send nothing to
@@ -96,17 +98,21 @@ runIf('a root command is approved with the slide and the deploy PIN, and runs', 
   });
 }, 60000);
 
-runIf('a root command is declined with one tap and no PIN', async () => {
+runIf('a root command is declined with a slide and no PIN, never with a touch', async () => {
   await story('root-decline', async (stack) => {
     const phone = new Phone(stack);
     await phone.open();
     const { requestId } = await stack.stageRootCard({ argv: ['reboot'], cwd: '/' });
     const card = await untilCard(phone, requestId);
-    expect(card.querySelector('[data-root-title]')?.textContent).toBe('A session asks to run as root');
+    expect(card.querySelector('[data-root-title]')?.textContent).toBe('A resident asks to run as root');
 
-    phone.tap('[data-root-decline]');
-    // Disable immediately to prevent a duplicate response from a second tap.
-    expect((phone.$('[data-root-decline]') as HTMLButtonElement | null)?.disabled ?? true).toBe(true);
+    // A stray touch on the knob declines nothing: a decline would mark the
+    // slider unavailable at once, before anything is sent.
+    phone.brush('[data-root-decline]');
+    expect(phone.$('[data-root-decline]')?.getAttribute('aria-disabled')).toBe('false');
+    phone.slide('[data-root-decline]');
+    // Disable immediately to prevent a duplicate response from a second slide.
+    expect(phone.$('[data-root-decline]')?.getAttribute('aria-disabled') ?? 'true').toBe('true');
     expect(await untilResult(phone, 'declined')).toContain('Declined.');
     const responses = await stack.rootResponses();
     expect(responses).toEqual([expect.objectContaining({ request_id: requestId, decision: 'decline' })]);
@@ -124,7 +130,7 @@ runIf('a root card the session stopped waiting on says nothing ran', async () =>
     const { requestId } = await stack.stageRootCard({ argv: ['true'], cwd: '/' });
     await untilCard(phone, requestId);
     await stack.withdrawRootCard(requestId);
-    expect(await untilResult(phone, 'withdrawn')).toContain('The session stopped waiting. Nothing ran.');
+    expect(await untilResult(phone, 'withdrawn')).toContain('The resident stopped waiting. Nothing ran.');
     expect(phone.$('[data-root-slide]')).toBeNull();
     expect(await stack.rootResponses()).toEqual([]);
   });
@@ -150,7 +156,6 @@ runIf('a root card and a deploy card wait together, and each approves its own re
     expect(await stack.rootResponses()).toEqual([
       expect.objectContaining({ request_id: rootId, decision: 'approve', verified: true }),
     ]);
-    // Approving the root request must leave the deploy request pending.
     expect(phone.$('[data-deploy-approve-section]')).not.toBeNull();
 
     phone.slide('[data-deploy-slide]');
@@ -208,7 +213,7 @@ runIf('a root answer tunneld refuses reads as not sent, on the card and only the
         try { return send(...args); } finally { Date.now = realNow; }
       };
     });
-    phone.tap('[data-root-decline]');
+    phone.slide('[data-root-decline]');
 
     await phone.until('the card says the answer was not sent', () => phone.$('[data-root-not-sent]'), 10000);
     expect(phone.$('[data-root-not-sent]')?.textContent).toBe('The root command was not sent.');
@@ -220,9 +225,8 @@ runIf('a root answer tunneld refuses reads as not sent, on the card and only the
     await testWindow(300, 'the coalesced render that draws a landing refusal has run');
     expect(phone.$('[data-refusals]')).toBeNull();
     expect(phone.screen()).not.toContain('Root command');
-    // A rejected response must leave the card answerable and send nothing to the updater.
     expect(await stack.rootResponses()).toEqual([]);
-    expect((phone.$('[data-root-decline]') as HTMLButtonElement).disabled).toBe(false);
+    expect(phone.$('[data-root-decline]')?.getAttribute('aria-disabled')).toBe('false');
     // Red errors must be dismissible.
     phone.tap('[data-root-not-sent] [data-dismiss]');
     expect(phone.$('[data-root-not-sent]')).toBeNull();
@@ -249,10 +253,9 @@ runIf('a card whose command changes under the same request is cleared, and nothi
     expect(phone.screen()).not.toContain('/usr/bin/id');
     expect(await stack.rootResponses()).toEqual([]);
 
-    // Rejecting a changed command must not prevent answering a fresh request.
     const { requestId: fresh } = await stack.stageRootCard({ argv: ['true'], cwd: '/' });
     await untilCard(phone, fresh);
-    phone.tap('[data-root-decline]');
+    phone.slide('[data-root-decline]');
     await untilResult(phone, 'declined');
     expect(await stack.rootResponses()).toEqual([
       expect.objectContaining({ request_id: fresh, decision: 'decline' }),
@@ -274,7 +277,6 @@ runIf('a root card changes as soon as the PIN is in, before the updater answers'
 
     approveRootCard(phone, '7070');
     await phone.until('the card shows its approval is out', () => phone.$('[data-root-checking]'), 10000);
-    // Confirm the updater received the verified approval while withholding its response.
     await until('the updater holds the verified approval', async () => (await stack.rootResponses()).length > 0);
     expect(await stack.rootResponses()).toEqual([
       expect.objectContaining({ request_id: requestId, decision: 'approve', verified: true }),
@@ -282,7 +284,7 @@ runIf('a root card changes as soon as the PIN is in, before the updater answers'
     expect(phone.$('[data-root-result]')).toBeNull();
     expect(phone.$('[data-root-checking]')).not.toBeNull();
     const line = phone.$('[data-root-checking]')!;
-    expect(line.textContent).toBe('Checking the PIN…');
+    expect(line.textContent).toBe(ROOT_SENT_LINE);
     // Match the deploy card's pending state: grey, with no dismiss or approval controls.
     expect(line.classList.contains('is-pending')).toBe(true);
     expect(phone.$(`[data-root-card="${requestId}"] [data-dismiss]`)).toBeNull();
@@ -321,7 +323,6 @@ runIf('an approved root command says it is running, across a reload, until it en
     expect(phone.$('[data-root-slide]')).toBeNull();
     expect(phone.$('[data-root-decline]')).toBeNull();
     expect(phone.$('[data-root-pin]')).toBeNull();
-    // A running status must remain visible without a dismiss control.
     expect(phone.$('[data-root-result="running"]')?.classList.contains('is-pending')).toBe(true);
     expect(phone.$('[data-root-result] [data-dismiss]')).toBeNull();
 
@@ -460,8 +461,6 @@ runIf('root results are not walked back across reconnects', async () => {
     expect(lines).toBe(1);
     second.dispose();
 
-    // A pending card must still replay, remain answerable and display its approval
-    // result.
     const { requestId: waiting } = await stack.stageRootCard({ argv: ['true'], cwd: '/' });
     phone = await reopen(phone, waiting, 'root_card');
     await untilCard(phone, waiting);

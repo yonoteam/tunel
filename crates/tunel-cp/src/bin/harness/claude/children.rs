@@ -17,14 +17,85 @@
 
 use proto::payload::NativeState;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use tunel_cp::adapter::ShimToCp;
 use tunel_cp::native::{NativeEventEnvelope, NativeEventKind, NativeKey, UNIDENTIFIED_AGENT};
 
-/// The maximum number of ids kept per map. Beyond it new ids are not kept, so
-/// a later record naming one goes to the unidentified channel rather than to a
-/// wrong child.
+/// The maximum number of ids kept per map. At the ceiling the oldest finished
+/// entry makes room. When every entry is still running a new id is not kept,
+/// so a later record naming it goes to the unidentified channel rather than
+/// to a wrong child.
 const MAX_TRACKED: usize = 4096;
+
+/// A map of attributions bounded by `MAX_TRACKED`, remembering the order its
+/// keys arrived in and which entries are finished.
+///
+/// A finished entry is a tool call whose result has been read, or a task in a
+/// final state. Records naming one arrive soon after it finishes (a task's
+/// closing notification), not thousands of entries later, which is when the
+/// oldest finished entry is evicted; that is an assumption, not a measurement.
+/// A backgrounded `Agent` call's result arrives while its child still runs,
+/// and the child's lines are keyed through `agent_of_call`, which finishes only
+/// when the child settles. An entry still running is never evicted.
+struct Tracked<V> {
+    entries: HashMap<String, (V, bool)>,
+    order: VecDeque<String>,
+}
+
+impl<V> Default for Tracked<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<V> Tracked<V> {
+    fn get(&self, key: &str) -> Option<&V> {
+        self.entries.get(key).map(|(value, _)| value)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Keeps `value` for `key` as running. A known key keeps its place in
+    /// the order and is running again, as a restarted child is.
+    fn remember(&mut self, key: &str, value: V) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            *entry = (value, false);
+            return;
+        }
+        if self.entries.len() >= MAX_TRACKED {
+            let finished = self
+                .order
+                .iter()
+                .position(|key| self.entries.get(key).is_some_and(|(_, done)| *done));
+            let Some(oldest) = finished.and_then(|at| self.order.remove(at)) else {
+                return;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.to_owned());
+        self.entries.insert(key.to_owned(), (value, false));
+    }
+
+    /// Marks `key` finished, which makes it a candidate for eviction.
+    fn finish(&mut self, key: &str) {
+        if let Some((_, done)) = self.entries.get_mut(key) {
+            *done = true;
+        }
+    }
+
+    fn finish_where(&mut self, matches: impl Fn(&V) -> bool) {
+        for (value, done) in self.entries.values_mut() {
+            if matches(value) {
+                *done = true;
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Children {
@@ -32,15 +103,15 @@ pub(super) struct Children {
     pub session: String,
     /// Agent tasks whose start this shim has read, with their parent agent
     /// (`None` is the owner).
-    agents: HashMap<String, Option<String>>,
+    agents: Tracked<Option<String>>,
     /// Which agent wrote each tool call (`None` is the owner).
-    tool_owner: HashMap<String, Option<String>>,
+    tool_owner: Tracked<Option<String>>,
     /// The agent each `Agent` call started.
-    agent_of_call: HashMap<String, String>,
+    agent_of_call: Tracked<String>,
     /// Non-agent tasks (a background shell), with the agent that started them.
-    other_tasks: HashMap<String, Option<String>>,
+    other_tasks: Tracked<Option<String>>,
     /// The owner's own `Agent` calls, whose result is a delegation link.
-    owner_calls: HashSet<String>,
+    owner_calls: Tracked<()>,
     cursor: u64,
 }
 
@@ -53,6 +124,7 @@ impl Children {
                 return Some(routed);
             }
         }
+        self.note_results(record);
         // A record written by a child carries `agent_id` or
         // `parent_tool_use_id`, whatever its type: a forwarded message, its
         // tool results, the `result` ending its turn.
@@ -102,11 +174,11 @@ impl Children {
                     let by = call
                         .and_then(|call| self.tool_owner.get(call).cloned())
                         .flatten();
-                    remember(&mut self.other_tasks, task, by.clone());
+                    self.other_tasks.remember(task, by.clone());
                     return by.map(|by| vec![self.record(owner, &by, record)]);
                 }
                 if let Some(call) = call {
-                    remember(&mut self.agent_of_call, call, task.to_owned());
+                    self.agent_of_call.remember(call, task.to_owned());
                 }
                 let parent = match self.agents.get(task) {
                     // A repeated start of a known child keeps the parent it had.
@@ -122,7 +194,7 @@ impl Children {
                         }
                     }
                 };
-                remember(&mut self.agents, task, parent.clone());
+                self.agents.remember(task, parent.clone());
                 let description = record["description"].as_str();
                 let label = description
                     .filter(|d| proto::payload::valid_native_task_label(d))
@@ -138,20 +210,23 @@ impl Children {
                 ])
             }
             (Some("task_updated"), Some(task)) if self.agents.contains_key(task) => {
-                let state = match record["patch"]["status"].as_str() {
-                    Some("completed") => NativeState::Completed,
-                    Some("failed") => NativeState::Failed,
-                    Some("killed" | "stopped" | "cancelled") => NativeState::Cancelled,
-                    // `running`, `pending`, or a status not yet measured: the
-                    // child still exists and has not reached a final state.
-                    _ => return Some(Vec::new()),
+                let Some(state) = final_state(record["patch"]["status"].as_str()) else {
+                    return Some(Vec::new());
                 };
+                self.agents.finish(task);
+                self.agent_of_call.finish_where(|started| started == task);
                 let parent = self.agents.get(task).cloned().flatten();
                 Some(vec![self.child(owner, task, parent, None, None, state)])
             }
             (Some("task_updated" | "task_notification" | "task_progress"), Some(task)) => {
                 if self.agents.contains_key(task) {
                     return Some(vec![self.record(owner, task, record)]);
+                }
+                let status = record["patch"]["status"]
+                    .as_str()
+                    .or(record["status"].as_str());
+                if final_state(status).is_some() {
+                    self.other_tasks.finish(task);
                 }
                 match self.other_tasks.get(task) {
                     Some(Some(by)) => {
@@ -166,7 +241,6 @@ impl Children {
         }
     }
 
-    /// Remembers who made each tool call in `record`.
     fn note_calls(&mut self, record: &Value, by: Option<&str>) {
         let Some(blocks) = record["message"]["content"].as_array() else {
             return;
@@ -174,7 +248,20 @@ impl Children {
         for block in blocks {
             if block["type"] == "tool_use" {
                 if let Some(id) = nonempty(&block["id"]) {
-                    remember(&mut self.tool_owner, id, by.map(str::to_owned));
+                    self.tool_owner.remember(id, by.map(str::to_owned));
+                }
+            }
+        }
+    }
+
+    fn note_results(&mut self, record: &Value) {
+        let Some(blocks) = record["message"]["content"].as_array() else {
+            return;
+        };
+        for block in blocks {
+            if block["type"] == "tool_result" {
+                if let Some(id) = nonempty(&block["tool_use_id"]) {
+                    self.tool_owner.finish(id);
                 }
             }
         }
@@ -193,19 +280,21 @@ impl Children {
             let call = block["type"] == "tool_use" && block["name"] == "Agent";
             if call {
                 if let Some(id) = nonempty(&block["id"]) {
-                    if self.owner_calls.len() < MAX_TRACKED {
-                        self.owner_calls.insert(id.to_owned());
-                    }
+                    self.owner_calls.remember(id, ());
                 }
             }
             let result = block["type"] == "tool_result"
-                && nonempty(&block["tool_use_id"]).is_some_and(|id| self.owner_calls.contains(id));
+                && nonempty(&block["tool_use_id"])
+                    .is_some_and(|id| self.owner_calls.contains_key(id));
             if !call && !result {
                 retained.push(block);
                 continue;
             }
             let id =
                 nonempty(&block[if call { "id" } else { "tool_use_id" }]).unwrap_or("unattributed");
+            if result {
+                self.owner_calls.finish(id);
+            }
             let agent = nonempty(&record["tool_use_result"]["agentId"])
                 .map(str::to_owned)
                 .or_else(|| self.agent_of_call.get(id).cloned());
@@ -278,14 +367,19 @@ impl Children {
     }
 }
 
-fn nonempty(value: &Value) -> Option<&str> {
-    value.as_str().filter(|s| !s.is_empty())
+/// The final state a task status names. `None` for `running`, `pending`, or a
+/// status not yet measured: the task still exists and has not ended.
+fn final_state(status: Option<&str>) -> Option<NativeState> {
+    match status? {
+        "completed" => Some(NativeState::Completed),
+        "failed" => Some(NativeState::Failed),
+        "killed" | "stopped" | "cancelled" => Some(NativeState::Cancelled),
+        _ => None,
+    }
 }
 
-fn remember<V>(map: &mut HashMap<String, V>, key: &str, value: V) {
-    if map.len() < MAX_TRACKED || map.contains_key(key) {
-        map.insert(key.to_owned(), value);
-    }
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]
@@ -489,6 +583,145 @@ mod tests {
                 .is_none(),
             "the owner's own shell stays the owner's"
         );
+    }
+
+    fn owner_result(call: &str) -> Value {
+        json!({"type":"user","parent_tool_use_id":null,"session_id":"S",
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":call}]}})
+    }
+    fn heartbeat(call: &str) -> Value {
+        json!({"type":"tool_progress","tool_use_id":format!("{call}-hb"),"tool_name":"Bash",
+            "parent_tool_use_id":call,"heartbeat":true,"session_id":"S"})
+    }
+    fn finished_owner_calls(c: &mut Children, n: usize) {
+        for i in 0..n {
+            let call = format!("done-{i}");
+            c.route(
+                "o",
+                &root(json!([{"type":"tool_use","id":call,"name":"Bash"}])),
+            );
+            c.route("o", &owner_result(&call));
+        }
+    }
+
+    #[test]
+    fn a_long_lived_shim_keeps_attributing_calls_past_the_ceiling() {
+        let mut c = children();
+        finished_owner_calls(&mut c, MAX_TRACKED + 10);
+        c.route(
+            "o",
+            &root(json!([{"type":"tool_use","id":"tu-new","name":"Bash"}])),
+        );
+        assert!(
+            c.route("o", &heartbeat("tu-new")).is_none(),
+            "a heartbeat for the owner's newest call left the owner's conversation"
+        );
+    }
+
+    #[test]
+    fn a_call_still_running_is_not_evicted_by_finished_ones() {
+        let mut c = children();
+        c.route(
+            "o",
+            &root(json!([{"type":"tool_use","id":"tu-long","name":"Bash"}])),
+        );
+        finished_owner_calls(&mut c, MAX_TRACKED + 10);
+        assert!(
+            c.route("o", &heartbeat("tu-long")).is_none(),
+            "the running call's attribution was evicted"
+        );
+    }
+
+    #[test]
+    fn a_new_child_is_attributed_after_many_finished_ones() {
+        let mut c = children();
+        c.route("o", &started("long", "tu-long", 1, "local_agent"));
+        for i in 0..MAX_TRACKED + 10 {
+            let (task, call) = (format!("a{i}"), format!("tu{i}"));
+            c.route("o", &started(&task, &call, 1, "local_agent"));
+            let done = json!({"type":"system","subtype":"task_updated","task_id":task,
+                "patch":{"status":"completed"}});
+            c.route("o", &done);
+        }
+        c.route("o", &started("a-new", "tu-new", 1, "local_agent"));
+        for (agent, call) in [("a-new", "tu-new"), ("long", "tu-long")] {
+            let line = c
+                .route(
+                    "o",
+                    &forwarded(None, call, json!([{"type":"text","text":"hi"}])),
+                )
+                .unwrap();
+            assert_eq!(events(&line), [(agent.into(), "record assistant".into())]);
+        }
+    }
+
+    #[test]
+    fn a_childs_shell_task_is_attributed_after_many_finished_ones() {
+        let mut c = children();
+        c.route("o", &started("a1", "tu1", 1, "local_agent"));
+        for i in 0..MAX_TRACKED + 10 {
+            let call = if i == MAX_TRACKED + 9 {
+                "tub-new".to_string()
+            } else {
+                format!("tub{i}")
+            };
+            c.route(
+                "o",
+                &forwarded(
+                    Some("a1"),
+                    "tu1",
+                    json!([{"type":"tool_use","id":call,"name":"Bash"}]),
+                ),
+            );
+            let task = if call == "tub-new" {
+                "b-new".to_string()
+            } else {
+                format!("b{i}")
+            };
+            c.route("o", &started(&task, &call, 1, "local_bash"));
+            let mut result = forwarded(
+                Some("a1"),
+                "tu1",
+                json!([{"type":"tool_result","tool_use_id":call}]),
+            );
+            result["type"] = json!("user");
+            c.route("o", &result);
+            if call != "tub-new" {
+                let killed = json!({"type":"system","subtype":"task_updated","task_id":task,
+                    "patch":{"status":"killed"}});
+                c.route("o", &killed);
+            }
+        }
+        let progress = json!({"type":"system","subtype":"task_progress","task_id":"b-new"});
+        assert_eq!(
+            events(&c.route("o", &progress).unwrap()),
+            [("a1".into(), "record task_progress".into())]
+        );
+    }
+
+    #[test]
+    fn the_owners_agent_results_stay_links_past_the_ceiling() {
+        let mut c = children();
+        for i in 0..MAX_TRACKED + 10 {
+            let call = format!("tu{i}");
+            c.delegation(
+                "o",
+                &mut root(json!([{"type":"tool_use","id":call,"name":"Agent"}])),
+            );
+            c.delegation(
+                "o",
+                &mut json!({"type":"user","message":{"content":[
+                    {"type":"tool_result","tool_use_id":call}]}}),
+            );
+        }
+        c.delegation(
+            "o",
+            &mut root(json!([{"type":"tool_use","id":"tu-new","name":"Agent"}])),
+        );
+        let mut result = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"tu-new"}]}});
+        assert_eq!(c.delegation("o", &mut result).len(), 1);
+        assert_eq!(result["message"]["content"], json!([]));
     }
 
     #[test]

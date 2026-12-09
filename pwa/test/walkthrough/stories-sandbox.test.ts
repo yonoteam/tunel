@@ -10,14 +10,19 @@ import { binariesBuilt, type Stack } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
 import { walkthroughCanRun } from './prerequisites.js';
+import { GRANT_PHASE_PREVIEW } from '../../src/model/trace-words.js';
 
 // Keep stack directory names short enough that socket paths fit the host's AF_UNIX limit,
 // independently of descriptive test names.
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, process.env.TUNEL_REQUIRE_WALKTHROUGH === '1'));
 
-/** Repeat the approved server sentence instead of importing it, so changes to the app's
- * copy fail this check. */
+/** The server's sandbox sentence, which no line on screen shows verbatim. */
 const SANDBOX = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
+/** Repeat the app's launch line instead of importing it, so a change to the app's words
+ * fails this check. */
+const LAUNCH_SANDBOX = 'reporter not started: the sandbox is missing or out of date. Run the installer again on the computer.';
+/** The app's own words for a pick-up the sandbox refused. */
+const PICK_UP_SANDBOX = 'Couldn’t pick it up. The sandbox is missing or out of date. Run the installer again on the computer.';
 
 const APP_FIXTURES = path.join(__dirname, 'fixtures', 'apps');
 
@@ -39,11 +44,17 @@ runIf('launch-refused-sandbox-out-of-date: a launch on a server without its sand
     stack.refuseSandbox(true);
     phone.tap('[data-new-resident]');
     await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'), 10000);
-    fillAndLaunch(phone, 'reporter');
-    await phone.until('the launch is answered', () => launchLine(phone)?.includes('sandbox'), 30000);
-    // Preserve the complete refusal sentence instead of extracting a clause after "not
-    // started:".
-    expect(launchLine(phone)).toBe(SANDBOX);
+    // A disk publication in progress would refuse the launch before the sandbox
+    // is checked. Hold the admission lease from the tap to the answer.
+    const release = await stack.holdDiskAdmissionLease();
+    try {
+      fillAndLaunch(phone, 'reporter');
+      await phone.until('the launch is answered', () => launchLine(phone)?.includes('sandbox'), 30000);
+    } finally {
+      await release();
+    }
+    expect(launchLine(phone)).toBe(LAUNCH_SANDBOX);
+    expect(phone.screen()).not.toContain(SANDBOX);
     expect(phone.$('[data-chat]')).toBeNull();
     // A refused launch must leave no registry row reserving the name.
     const registry = path.join(stack.dir, 'residents.json');
@@ -70,11 +81,16 @@ runIf('pick-up-refused-sandbox-out-of-date: picking a stopped session up without
     await phone.until('the session offers to be picked up', () => phone.$('[data-pick-up]'), 10000);
 
     stack.refuseSandbox(true);
-    phone.tap('[data-pick-up]');
-    await phone.until('the pick-up is answered for the sandbox',
-      () => phone.$('[data-resume-result="sandbox-unavailable"]'), 30000);
+    const release = await stack.holdDiskAdmissionLease();
+    try {
+      phone.tap('[data-pick-up]');
+      await phone.until('the pick-up is answered for the sandbox',
+        () => phone.$('[data-resume-result="sandbox-unavailable"]'), 30000);
+    } finally {
+      await release();
+    }
     const line = phone.$('[data-resume-result="sandbox-unavailable"]')!;
-    expect(line.textContent).toBe(SANDBOX);
+    expect(line.textContent).toBe(PICK_UP_SANDBOX);
     // Use the red refusal style for an error that requires operator action.
     expect(line.classList.contains('is-halt')).toBe(true);
     expect(stack.registryState(modelId)).toBe('stopped');
@@ -117,7 +133,7 @@ runIf('app-refused-sandbox-out-of-date: an app opened on a server without its sa
     }, 45000);
     const line = phone.$('[data-app-status]')!;
     expect(line.getAttribute('data-app-state')).toBe('refused');
-    expect(line.textContent).toBe(`The app's command could not be started. ${SANDBOX}`);
+    expect(line.textContent).toBe('The app’s command could not be started. The sandbox is missing or out of date. Run the installer again on the computer.');
     expect(phone.$('iframe[data-app-frame]')).toBeNull();
     expect(stack.appProcesses().filter((p) => p.cwd === path.join(work, 'static-app'))).toHaveLength(0);
   }, { appPorts: 4 });
@@ -165,15 +181,14 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     stack.refuseSandbox(true);
     phone.tap(`[data-approval="${requestId}"] [data-approve]`);
     const row = `[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"]`;
+    // The app's own words for the server's sandbox sentence on a write access row.
+    const GRANT_SANDBOX = 'The sandbox is missing or out of date. Run the installer again on the computer.';
+    const preview = (r: Element) => r.querySelector('[data-record-preview]')?.textContent ?? '';
     await phone.until('the grant row says why the restart did not happen',
-      () => phone.all(`${row} [data-grant-reason]`).some((r) => r.textContent === SANDBOX), 30000);
+      () => phone.all(`${row}[data-grant-reason]`).some((r) => preview(r).endsWith(GRANT_SANDBOX)), 30000);
     // The initial restart row has no reason. The refusal appends the row carrying the
-    // sandbox sentence.
-    const reasons = phone.all(row).map((r) => r.querySelector('[data-grant-reason]')?.textContent ?? null);
-    expect(reasons).toEqual([null, SANDBOX]);
-    // Render the reason as status copy alongside the phase, without evidence styling.
-    const sentence = phone.all(`${row} [data-grant-reason]`).at(-1)!;
-    expect(sentence.classList.contains('grant-status-copy')).toBe(true);
-    expect(sentence.classList.contains('grant-status-reason')).toBe(false);
+    // sandbox sentence after the phase's own words, beside the title.
+    const reasons = phone.all(row).map((r) => (r.hasAttribute('data-grant-reason') ? preview(r) : null));
+    expect(reasons).toEqual([null, `${GRANT_PHASE_PREVIEW['awaiting-registration']} ${GRANT_SANDBOX}`]);
   }, { syntheticMcp: true });
 }, 120000);

@@ -14,12 +14,12 @@ test('a whole record passes straight through', () => {
 test('pieces are held until the last one arrives, then rejoined in part order', () => {
   let p: Pieces = new Map();
   let out = rejoin(p, piece(7, 1, 2, '"there"}'));
-  expect(out.frame).toBeNull();          // held, not emitted
+  expect(out.frame).toBeNull();
   p = out.pieces;
   out = rejoin(p, piece(7, 0, 2, '{"text":'));
   expect(out.frame?.body).toEqual({ text: 'there' });
   expect(out.frame).not.toHaveProperty('part');
-  expect(out.pieces.size).toBe(0);       // buffer released
+  expect(out.pieces.size).toBe(0);
 });
 
 test('a duplicate piece does not count toward completeness', () => {
@@ -33,7 +33,6 @@ test('pieces that cannot be parsed become a note, not a silent drop', () => {
   let p: Pieces = new Map();
   p = rejoin(p, piece(7, 0, 2, 'not')).pieces;
   const out = rejoin(p, piece(7, 1, 2, 'json'));
-  expect((out.frame?.body as { text: string }).text)
-    .toBe('Part of this message went missing on the way, so it can’t be shown. It is kept in full.');
-  expect((out.frame?.body as { omitted_bytes: number }).omitted_bytes).toBe(7);
+  expect(out.frame?.body).toEqual({ unjoined: true, omitted_bytes: 7 });
+  expect(out.pieces.size).toBe(0);
 });

@@ -230,6 +230,446 @@
           "outcome": "accept"
         }
       }
+    },
+    {
+      "id": "deploy_result.refused_no_updater",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "no_updater",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_expired",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "expired",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_already_used",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "already_used",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_not_waiting",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "not_waiting",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_key_not_trusted",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "key_not_trusted",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_invalid",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "invalid",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_mismatch",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "mismatch",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_internal",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "internal",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_root_running",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "root_running",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_previous_pending",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "previous_pending",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_not_copied",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "not_copied",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_record_unsaved",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "record_unsaved",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.refused_not_unpacked",
+      "shape": "deploy_result",
+      "note": "a refusal that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "no such request",
+          "outcome": "refused",
+          "reason": "not_unpacked",
+          "request_id": "dr-d4e5f6",
+          "serial": 1
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_no_device_reached",
+      "shape": "deploy_result",
+      "note": "a rollback that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "no_device_reached",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_install_failed",
+      "shape": "deploy_result",
+      "note": "a rollback that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "install_failed",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_files_not_written",
+      "shape": "deploy_result",
+      "note": "a rollback that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "files_not_written",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_restart_failed",
+      "shape": "deploy_result",
+      "note": "a rollback that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "restart_failed",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_install_interrupted",
+      "shape": "deploy_result",
+      "note": "a rollback that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "install_interrupted",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_record_unsaved",
+      "shape": "deploy_result",
+      "note": "a rollback that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "record_unsaved",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "deploy_result.rolled_back_record_unreadable",
+      "shape": "deploy_result",
+      "note": "a rollback that names its cause in a closed word",
+      "input": {
+        "json": {
+          "message": "the new tunneld failed its own health check",
+          "outcome": "rolled_back",
+          "reason": "record_unreadable",
+          "request_id": "dr-a1b2c3",
+          "serial": 42
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
     }
   ]
 }

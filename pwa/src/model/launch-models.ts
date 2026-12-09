@@ -3,7 +3,7 @@
 
 import type { LaunchModelsAnswer } from '../wire.js';
 import type { LaunchModelsView, LaunchRow } from '../views/types.js';
-import { refusalReason } from './refusals.js';
+import { refusalSentence } from './refusals.js';
 
 /** Only Ollama models supply `place`. */
 export interface WheelEntry {
@@ -40,8 +40,6 @@ function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** The opening selection prefers the newest offered recent, then the offered harness default,
- * then the first row. */
 export function openingId(
   rows: readonly WheelEntry[],
   recent: readonly string[],
@@ -62,7 +60,7 @@ export interface LaunchModelsAsk {
 }
 
 /** A new row supersedes the previous request so its answer cannot
- * update the current wheel. An unsent request displays `unreachable`. */
+ * update the current wheel. */
 export function launchModelsAsked(row: LaunchRow, nonce: string | null): LaunchModelsAsk {
   return { nonce, view: nonce === null ? { row, state: 'unreachable' } : { row, state: 'asking' } };
 }
@@ -80,8 +78,11 @@ export function launchModelsSettled(
   return { nonce: null, view: launchModelsView(ask.view.row, settled) };
 }
 
-/** The view state uses the landing’s refusal sentence when available. An unknown
- * refusal reason displays `unreachable`, like an unanswered request. */
+/** A refused ask says only that the models could not be loaded: the reason
+ * word changes nothing the operator can do about it. An unknown refusal reason
+ * displays `unreachable`, like an unanswered request. */
+const MODELS_REFUSED_SENTENCE = 'Couldn’t load the models. Try again.';
+
 export function launchModelsView(
   row: LaunchRow,
   settled:
@@ -98,8 +99,9 @@ export function launchModelsView(
     };
   }
   if (settled.kind === 'launch-models-refused') {
-    const sentence = refusalReason(settled.because);
-    if (sentence !== undefined) return { row, state: 'refused', sentence };
+    if (refusalSentence(settled.because) !== undefined) {
+      return { row, state: 'refused', sentence: MODELS_REFUSED_SENTENCE };
+    }
   }
   return { row, state: 'unreachable' };
 }

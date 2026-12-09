@@ -194,6 +194,7 @@ pub(crate) fn found_row(owner: &ModelRow, p: &FoundProcess) -> ModelRow {
         context_threshold_pct: None,
         harness_model: None,
         harness_models: None,
+        harness_model_entries: None,
         provider: None,
         stopping: false,
         stopping_note: None,

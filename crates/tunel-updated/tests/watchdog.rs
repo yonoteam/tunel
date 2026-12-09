@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use proto::testing::{wait, window};
-use proto::update::{DeployOutcome, DeployResult, DeployTarget, UpdaterToTun};
+use proto::update::{deploy_reason, DeployOutcome, DeployResult, DeployTarget, UpdaterToTun};
 use sha2::{Digest, Sha256};
 use tunel_updated::bundle::{PREFIX_PWA, PREFIX_TUNEL_CP, PREFIX_TUNNELD};
 use tunel_updated::card::current_publishable_state;
@@ -21,15 +21,14 @@ use tunel_updated::store::{
 };
 use tunel_updated::verify::VerifiedDeploy;
 use tunel_updated::watchdog::{
-    Clock, CommitOutcome, Restarter, Watchdog, BOOT_POLL, BOOT_WAIT, COMMIT_WINDOW, INSTALL_FAILED,
-    NO_DEVICE_REACHED,
+    decode_detail, encode_detail, Clock, CommitOutcome, Restarter, Watchdog, BOOT_POLL, BOOT_WAIT,
+    COMMIT_WINDOW, INSTALL_FAILED, NO_DEVICE_REACHED,
 };
 
 const T0: u64 = 1_000_000;
 const LIVE_BUILD: &str = "tunel-shell-111111111111";
 const CANDIDATE_BUILD: &str = "tunel-shell-222222222222";
 
-/// The injected clock advances immediately when `pause` is called.
 struct FakeClock(AtomicU64);
 
 impl FakeClock {
@@ -51,11 +50,6 @@ impl Clock for FakeClock {
 /// receiver that releases it.
 type Blocker = (String, mpsc::Sender<()>, mpsc::Receiver<()>);
 
-// The fake restarter records restart labels, argv, and user-manager probes
-// (`"manager?"`) in order. Each configured failure applies once. The manager
-// starts answering on the configured probe, or never when it is `None`. For
-// the label in `block_on`, the restart sends on `entered` and then waits to
-// receive on `release`.
 #[derive(Default)]
 struct FakeRestarter {
     calls: Mutex<Vec<String>>,
@@ -173,8 +167,6 @@ impl Machine {
         )
     }
 
-    /// Reopen the same directories with no in-memory store or restarter state
-    /// retained.
     fn restart_updater(&mut self) {
         // Drop the old handle before reopening to avoid waiting on its store
         // lock within the same process.
@@ -369,7 +361,10 @@ fn the_copy_is_the_live_build_from_before_the_first_write() {
 
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].outcome, DeployOutcome::RolledBack);
-    assert_eq!(published[0].reason.as_deref(), Some(INSTALL_FAILED));
+    assert_eq!(
+        published[0].reason.as_deref(),
+        Some(deploy_reason::FILES_NOT_WRITTEN)
+    );
     assert_eq!(
         m.read(&m.bin.join("tunneld")),
         "tunneld-live",
@@ -442,7 +437,10 @@ fn an_updater_killed_mid_install_rolls_back_at_startup() {
     assert!(m.store.watchdog_state().unwrap().is_none());
     let r = m.published();
     assert_eq!(r.outcome, DeployOutcome::RolledBack);
-    assert_eq!(r.reason.as_deref(), Some(INSTALL_FAILED));
+    assert_eq!(
+        r.reason.as_deref(),
+        Some(deploy_reason::INSTALL_INTERRUPTED)
+    );
 }
 
 /// Only after both restarts should the watchdog publish
@@ -778,7 +776,10 @@ fn a_restart_that_overruns_leads_to_a_rollback() {
     );
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].outcome, DeployOutcome::RolledBack);
-    assert_eq!(published[0].reason.as_deref(), Some(INSTALL_FAILED));
+    assert_eq!(
+        published[0].reason.as_deref(),
+        Some(deploy_reason::RESTART_FAILED)
+    );
     assert!(
         published[0]
             .message
@@ -854,8 +855,7 @@ fn a_restore_that_cannot_put_files_back_fails_without_restarting() {
 }
 
 /// Construct crash state after each failed-rollback write: first the flag,
-/// then the log entry, then state removal. Start from a real install in
-/// `WatchdogPhase::Awaiting`.
+/// then the log entry, then state removal.
 fn interrupted_failure(m: &Machine, step: u8) -> (String, WatchdogState) {
     let request_id = install_to_awaiting(m, "interrupted");
     let state = m.store.watchdog_state().unwrap().unwrap();
@@ -1208,6 +1208,10 @@ fn the_state_file_is_written_before_the_first_managed_write() {
         published[0].message,
         "The updater could not save its install record."
     );
+    assert_eq!(
+        published[0].reason.as_deref(),
+        Some(deploy_reason::RECORD_UNSAVED)
+    );
     assert_eq!(m.read(&m.bin.join("tunneld")), "tunneld-live");
     assert_eq!(m.read(&m.pwa.join("app.js")), "live app");
     assert!(!m.pwa.join("added.js").exists());
@@ -1287,7 +1291,10 @@ fn a_tick_rolls_back_an_install_whose_installer_is_gone() {
     assert!(m.store.watchdog_state().unwrap().is_none());
     let r = m.published();
     assert_eq!(r.outcome, DeployOutcome::RolledBack);
-    assert_eq!(r.reason.as_deref(), Some(INSTALL_FAILED));
+    assert_eq!(
+        r.reason.as_deref(),
+        Some(deploy_reason::INSTALL_INTERRUPTED)
+    );
     assert_eq!(m.read(&m.bin.join("tunneld")), "tunneld-live");
     assert_eq!(
         m.restarter.calls(),
@@ -1310,6 +1317,10 @@ fn a_bundle_that_cannot_be_extracted_is_refused_without_a_rollback() {
         published.iter().map(|r| r.outcome).collect::<Vec<_>>(),
         vec![DeployOutcome::Refused],
         "{published:?}"
+    );
+    assert_eq!(
+        published[0].reason.as_deref(),
+        Some(deploy_reason::NOT_UNPACKED)
     );
     assert!(m.restarter.calls().is_empty());
     assert_eq!(m.read(&m.bin.join("tunneld")), "tunneld-live");
@@ -1347,4 +1358,116 @@ fn install_rollback_and_recovery_name_the_configured_operator() {
     m.watchdog().recover_at_startup();
     assert_eq!(m.published().outcome, DeployOutcome::RolledBack);
     assert_names_alice(&tunel_cp_commands(&m.restarter), "startup recovery");
+}
+
+/// Mutation: pass `INSTALL_FAILED` for the file step in
+/// `install_holding_gate`. Run: both assertions read `install_failed`.
+#[test]
+fn rollback_reason_files_not_written() {
+    let m = Machine::new();
+    let c = candidate(&m.store, "files", true);
+    fs::remove_file(m.bin.join("tunel-cp")).unwrap();
+    fs::create_dir(m.bin.join("tunel-cp")).unwrap();
+    let (_id, published) = install(&m, c);
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(
+        published[0].reason.as_deref(),
+        Some(deploy_reason::FILES_NOT_WRITTEN)
+    );
+    assert_eq!(
+        m.published().reason.as_deref(),
+        Some(deploy_reason::FILES_NOT_WRITTEN)
+    );
+}
+
+/// Mutation: pass `INSTALL_FAILED` for the restart in
+/// `install_holding_gate`. Run: both assertions read `install_failed`.
+#[test]
+fn rollback_reason_restart_overran_is_restart_failed() {
+    let m = Machine::new();
+    m.restarter.fail_next(&["tunneld"]);
+    let (_id, published) = install(&m, candidate(&m.store, "overran", true));
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0].outcome, DeployOutcome::RolledBack);
+    assert_eq!(
+        published[0].reason.as_deref(),
+        Some(deploy_reason::RESTART_FAILED)
+    );
+    assert_eq!(
+        m.published().reason.as_deref(),
+        Some(deploy_reason::RESTART_FAILED)
+    );
+}
+
+/// Mutation: pass `INSTALL_FAILED` in `recover_at_startup`'s `Installing`
+/// arm. Run: the startup assertion reads `install_failed`.
+#[test]
+fn rollback_reason_interrupted_install_is_install_interrupted() {
+    let m = Machine::new();
+    install_to_awaiting(&m, "ticked");
+    let mut state = m.store.watchdog_state().unwrap().unwrap();
+    state.phase = WatchdogPhase::Installing;
+    state.deadline_ms = None;
+    m.store.write_watchdog_state(&state).unwrap();
+    m.watchdog().tick();
+    assert_eq!(
+        m.published().reason.as_deref(),
+        Some(deploy_reason::INSTALL_INTERRUPTED),
+        "found by a tick"
+    );
+
+    let mut m = Machine::new();
+    install_to_awaiting(&m, "booted");
+    let mut state = m.store.watchdog_state().unwrap().unwrap();
+    state.phase = WatchdogPhase::Installing;
+    state.deadline_ms = None;
+    m.store.write_watchdog_state(&state).unwrap();
+    m.restart_updater();
+    *m.restarter.manager_answers_on.lock().unwrap() = Some(1);
+    m.watchdog().recover_at_startup();
+    assert_eq!(
+        m.published().reason.as_deref(),
+        Some(deploy_reason::INSTALL_INTERRUPTED),
+        "found at startup"
+    );
+}
+
+/// Mutation: pass `INSTALL_FAILED` in `set_aside_unreadable_state`. Run:
+/// the reason reads `install_failed`.
+#[test]
+fn rollback_reason_set_aside_record_is_record_unreadable() {
+    let mut m = Machine::new();
+    install_to_awaiting(&m, "garbled");
+    fs::write(m.store_dir.join("watchdog.json"), b"{not json").unwrap();
+    m.restart_updater();
+    m.watchdog().recover_at_startup();
+    let r = m.published();
+    assert_eq!(r.outcome, DeployOutcome::RollbackFailed);
+    assert_eq!(r.reason.as_deref(), Some(deploy_reason::RECORD_UNREADABLE));
+}
+
+/// Every rollback word survives the log line it is stored in, so a replayed
+/// result names the same cause as the live one. The catch-all an older
+/// updater wrote is read too.
+///
+/// Mutation: drop `restart_failed` from what `decode_detail` recognises.
+/// Run: its case decodes with no reason.
+#[test]
+fn rollback_reason_decode_detail_reads_every_word() {
+    for word in deploy_reason::ROLLBACK {
+        let detail = encode_detail(word, "Some text: with a colon.");
+        assert_eq!(
+            decode_detail(&detail),
+            (
+                Some(word.to_string()),
+                "Some text: with a colon.".to_string()
+            ),
+            "{word}"
+        );
+    }
+    assert!(deploy_reason::ROLLBACK.contains(&INSTALL_FAILED));
+    assert_eq!(
+        decode_detail("not_a_word: text"),
+        (None, "not_a_word: text".to_string())
+    );
 }

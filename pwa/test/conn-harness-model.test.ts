@@ -1,6 +1,3 @@
-/** Verify model-switch signing, reply correlation and unanswered outcomes with the
- * paired fixture in `helpers/conn-fixture.ts`.
- */
 import { test, expect, vi, describe } from 'vitest';
 import { parseActivity, parseHarnessModelAck, parserFor } from '../src/frame-body.js';
 import { PROTO_V, type Frame } from '../src/wire.js';

@@ -46,7 +46,9 @@ pub enum CommandKind {
     RenameDevice,
     Notify,
     DeployCommit,
+    DeployDecline,
     WriteFile,
+    Diagnostics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +112,6 @@ pub enum Route {
     Updater,
     /// Send only to the WireGuard helper, bypassing the control plane.
     WgHelper,
-    /// Hand to the dictation service.
     Dictation,
 }
 
@@ -143,7 +144,7 @@ const fn required(action: &'static str) -> Auth {
 impl CommandKind {
     /// An exhaustive match in `all_lists_every_kind_once` (`tests/command.rs`)
     /// checks that this list contains each kind once.
-    pub const ALL: [CommandKind; 30] = [
+    pub const ALL: [CommandKind; 32] = [
         CommandKind::DictateBegin,
         CommandKind::Stop,
         CommandKind::ApprovalResponse,
@@ -173,7 +174,9 @@ impl CommandKind {
         CommandKind::RenameDevice,
         CommandKind::Notify,
         CommandKind::DeployCommit,
+        CommandKind::DeployDecline,
         CommandKind::WriteFile,
+        CommandKind::Diagnostics,
     ];
 
     /// Non-command words such as `subscribe`, and unknown words, return `None`.
@@ -212,7 +215,9 @@ impl CommandKind {
             CommandKind::RenameDevice => crate::payload::RENAME_DEVICE,
             CommandKind::Notify => "notify",
             CommandKind::DeployCommit => crate::update::DEPLOY_COMMIT,
+            CommandKind::DeployDecline => "deploy_decline",
             CommandKind::WriteFile => crate::payload::WRITE_FILE,
+            CommandKind::Diagnostics => "diagnostics",
         }
     }
 
@@ -317,6 +322,8 @@ impl CommandKind {
             K::RenameDevice => (Auth::Session, Tunneld, None, None),
             K::Notify => (Auth::Session, Tunneld, None, Some(R::Notify)),
             K::DeployCommit => (Auth::Session, Updater, None, None),
+            K::DeployDecline => (Auth::Session, Updater, None, None),
+            K::Diagnostics => (Auth::Session, ControlPlane, None, None),
             K::WriteFile => (
                 required("write_file"),
                 ControlPlane,
@@ -332,9 +339,8 @@ impl CommandKind {
         }
     }
 
-    /// The method rejects payloads signed for another command. Signed action words
-    /// are distinct, so a payload matches exactly one kind. Session kinds accept no
-    /// signed payload.
+    /// Signed action words
+    /// are distinct, so a payload matches exactly one kind.
     pub fn accepts(self, action: &SignedAction) -> bool {
         match self.spec().auth {
             Auth::Signed { action: word, .. } => action.name() == word,

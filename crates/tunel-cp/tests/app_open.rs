@@ -103,9 +103,7 @@ impl FakeApp {
 #[derive(Clone)]
 enum Behaviour {
     Serve(Responder),
-    /// Runs, and never listens.
     NeverListen,
-    /// Exits as soon as it starts.
     ExitAtOnce,
     /// Runs, and listens only once the test calls `release_listening`.
     ListenWhenReleased(Responder),
@@ -458,6 +456,17 @@ impl Harness {
             .collect()
     }
 
+    fn manifest_of_ready(&self) -> Vec<Option<bool>> {
+        self.cp
+            .sent()
+            .into_iter()
+            .filter_map(|m| match m {
+                CpToTun::AppReady { manifest, .. } => Some(manifest),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn stopped_ports(&self) -> Vec<u16> {
         self.cp
             .sent()
@@ -469,7 +478,6 @@ impl Harness {
             .collect()
     }
 
-    /// Waits for the `n`th answer and returns it.
     fn answer(&self, n: usize) -> Answer {
         wait(&format!("answer number {n} to an open"), || {
             let answers = self.answers();
@@ -477,7 +485,6 @@ impl Harness {
         })
     }
 
-    /// Opens, and returns the answer it got.
     fn open_and_answer(&self, conn: u64, path: &str, screen: &str) -> Answer {
         let n = self.answers().len() + 1;
         self.open(conn, path, screen);
@@ -524,6 +531,36 @@ fn ready(port: u16, started: bool, conn: u64) -> Answer {
 }
 
 // ------------------------------------------------------------------ opening
+
+#[test]
+fn a_manifest_folder_answers_manifest_true() {
+    let h = harness(39);
+    h.open_and_answer(1, "app-a", "s1");
+    assert_eq!(h.manifest_of_ready(), vec![Some(true)]);
+}
+
+#[test]
+fn a_page_beside_a_manifest_answers_manifest_true() {
+    let h = harness(40);
+    h.open_and_answer(1, "app-a/index.html", "s1");
+    assert_eq!(h.manifest_of_ready(), vec![Some(true)]);
+}
+
+#[test]
+fn a_lone_page_answers_manifest_false() {
+    let h = harness(41);
+    seed_pages(&h, &["lone"], false);
+    h.open_and_answer(1, "lone/lone.html", "s1");
+    assert_eq!(h.manifest_of_ready(), vec![Some(false)]);
+}
+
+#[test]
+fn reopening_the_running_app_still_answers_its_manifest() {
+    let h = harness(42);
+    h.open_and_answer(1, "app-a", "s1");
+    assert_eq!(h.open_and_answer(1, "app-a", "s2"), ready(h.base, false, 1));
+    assert_eq!(h.manifest_of_ready(), vec![Some(true), Some(true)]);
+}
 
 #[test]
 fn opening_a_static_app_answers_ready_with_its_port() {

@@ -81,7 +81,6 @@ pub fn wrong_type(value: &Value) -> Value {
     }
 }
 
-/// A pointer as an id fragment: `/entries/0/name` becomes `entries.0.name`.
 pub fn label(pointer: &str) -> String {
     pointer.trim_start_matches('/').replace('/', ".")
 }

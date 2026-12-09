@@ -43,7 +43,7 @@
 //! after the first could be discarded as a duplicate sequence-zero frame.
 
 use crate::app::App;
-use proto::frame::{now_ms, Frame, PROTO_V};
+use proto::frame::Frame;
 use proto::update::{
     DeployFingerprint, DeployOutcome, DeployResult, TunToUpdater, UpdaterToTun, DEPLOY_CARD,
     DEPLOY_FINGERPRINT, DEPLOY_RESULT, ROOT_CARD, ROOT_RESULT, UPDATE,
@@ -145,22 +145,15 @@ fn no_updater_refusal_frame(payload: &serde_json::Value) -> Frame {
         outcome: DeployOutcome::Refused,
         message: "no updater is configured on this server; nothing was installed".to_string(),
         candidate_build: None,
-        reason: None,
+        reason: Some(proto::update::deploy_reason::NO_UPDATER.to_string()),
         outstanding_rollback_failure: false,
     };
-    Frame {
-        v: PROTO_V,
-        channel: UPDATE.to_string(),
-        model_id: None,
-        seq: 0,
-        ts: now_ms(),
-        kind: DEPLOY_RESULT.to_string(),
-        content_type: "application/json".to_string(),
-        body: serde_json::to_value(&result).ok(),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    }
+    Frame::unsequenced(
+        UPDATE,
+        DEPLOY_RESULT,
+        None,
+        serde_json::to_value(&result).ok(),
+    )
 }
 
 /// Answer an approval or decline when no updater is configured so the
@@ -178,19 +171,8 @@ fn no_updater_root_refusal_frame(payload: &serde_json::Value) -> Frame {
         exit_code: None,
         message: "no updater is set up on this computer".to_string(),
     };
-    Frame {
-        v: PROTO_V,
-        channel: UPDATE.to_string(),
-        model_id: None,
-        seq: 0,
-        ts: now_ms(),
-        kind: proto::update::ROOT_RESULT.to_string(),
-        content_type: "application/json".to_string(),
-        body: serde_json::to_value(&result).ok(),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    }
+    let body = serde_json::to_value(&result).ok();
+    Frame::unsequenced(UPDATE, proto::update::ROOT_RESULT, None, body)
 }
 
 async fn dial_loop(app: Arc<App>, path: PathBuf, mut rx: mpsc::Receiver<TunToUpdater>) {
@@ -361,6 +343,9 @@ async fn handle_updater_msg(
                 return;
             }
             let wake = is_new_card(last_published.as_ref(), &msg);
+            if let UpdaterToTun::Card(card) = &msg {
+                app.deploy_decisions.note_card(&card.request_id);
+            }
             let Some(frame) = publishable_frame(&msg) else {
                 return;
             };
@@ -453,7 +438,6 @@ impl RootSlots {
     }
 }
 
-/// Wake only for a different root request id. Results do not notify.
 fn is_new_root_card(roots: &RootSlots, msg: &UpdaterToTun) -> bool {
     let UpdaterToTun::RootCard(card) = msg else {
         return false;
@@ -469,6 +453,7 @@ pub async fn notify_root_card(app: Arc<App>) {
         &app,
         crate::push::NotifyScope::default(),
         &crate::push::PushKind::RootRequested.into(),
+        None,
     )
     .await;
 }
@@ -492,13 +477,13 @@ pub async fn notify_deploy_card(app: Arc<App>) {
         &app,
         crate::push::NotifyScope::default(),
         &crate::push::PushKind::DeployRequested.into(),
+        None,
     )
     .await;
 }
 
 /// The hub assigns sequences to deploy and root card/result frames.
-/// Fingerprints use direct delivery instead. Log serialization failures
-/// and skip frames that cannot be built.
+/// Fingerprints use direct delivery instead.
 fn publishable_frame(msg: &UpdaterToTun) -> Option<Frame> {
     let (kind, body) = match msg {
         UpdaterToTun::Card(card) => (DEPLOY_CARD, serde_json::to_value(card)),
@@ -519,19 +504,7 @@ fn publishable_frame(msg: &UpdaterToTun) -> Option<Frame> {
             return None;
         }
     };
-    Some(Frame {
-        v: PROTO_V,
-        channel: UPDATE.to_string(),
-        model_id: None,
-        seq: 0,
-        ts: now_ms(),
-        kind: kind.to_string(),
-        content_type: "application/json".to_string(),
-        body: Some(body),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    })
+    Some(Frame::unsequenced(UPDATE, kind, None, Some(body)))
 }
 
 /// The unstored direct answer uses sequence zero, avoiding false gaps. The
@@ -545,19 +518,8 @@ fn fingerprint_frame(fingerprint: &str, nonce: &str) -> Frame {
         fingerprint: fingerprint.to_string(),
         nonce: nonce.to_string(),
     };
-    Frame {
-        v: PROTO_V,
-        channel: UPDATE.to_string(),
-        model_id: None,
-        seq: 0,
-        ts: now_ms(),
-        kind: DEPLOY_FINGERPRINT.to_string(),
-        content_type: "application/json".to_string(),
-        body: Some(serde_json::to_value(&body).expect("DeployFingerprint serializes")),
-        blob_ref: None,
-        part: None,
-        parts: None,
-    }
+    let body = serde_json::to_value(&body).expect("DeployFingerprint serializes");
+    Frame::unsequenced(UPDATE, DEPLOY_FINGERPRINT, None, Some(body))
 }
 
 /// The filter keeps non-root frames and the newest root request in backlog
@@ -581,59 +543,30 @@ pub(crate) fn newest_root_request_only(frames: Vec<Frame>) -> Vec<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{App, RecentRefusals};
-    use crate::hub::Hub;
-    use proto::update::DeployCard;
-    use std::collections::HashMap;
-    use tokio::sync::Mutex as TokioMutex;
 
-    /// The helper uses a fresh per-app nonce log so tests cannot spend each
-    /// other's nonces.
-    fn nonce_log(dir: &std::path::Path) -> std::sync::Arc<proto::freshness::NonceLog> {
-        std::sync::Arc::new(
-            proto::freshness::NonceLog::open(
-                &dir.join("registry.json.nonces"),
-                proto::freshness::FRESHNESS_WINDOW_MS,
-            )
-            .expect("a nonce log opens"),
-        )
+    /// The refusal `tunneld` writes when no updater is configured names its
+    /// cause in a closed word, so a device draws its own sentence for it.
+    ///
+    /// Mutation: leave `reason` as `None` in `no_updater_refusal_frame`. Run:
+    /// the reason assertion fails.
+    #[test]
+    fn deploy_reason_no_updater() {
+        let frame =
+            no_updater_refusal_frame(&serde_json::json!({ "request_id": "req-1", "serial": 2 }));
+        let result: DeployResult = serde_json::from_value(frame.body.unwrap()).unwrap();
+        assert_eq!(result.outcome, DeployOutcome::Refused);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some(proto::update::deploy_reason::NO_UPDATER)
+        );
+        assert_eq!(result.request_id, "req-1");
     }
+    use crate::app::App;
+    use proto::update::DeployCard;
 
     fn app_for_test() -> App {
         let dir = tempfile::tempdir().unwrap();
-        let (cp_tx, _cp_rx) = mpsc::channel(1024);
-        let (updater_tx, _updater_rx) = mpsc::channel(1024);
-        App {
-            hub: TokioMutex::new(Hub::new(64)),
-            keys: proto::identity::Keys::generate(),
-            registry_path: dir.path().join("registry.json"),
-            cp_tx,
-            updater_tx,
-            direct: TokioMutex::new(HashMap::new()),
-            dictation_direct: TokioMutex::new(HashMap::new()),
-            answers: Default::default(),
-            wg: crate::config::WgParams {
-                server_pub: String::new(),
-                endpoint: String::new(),
-                subnet_base: "10.7.0".to_string(),
-                dns: None,
-            },
-            vapid_pem: b"test-vapid-key-placeholder".to_vec(),
-            registry_lock: TokioMutex::new(()),
-            handshake_timeout: Duration::from_secs(10),
-            refusals: RecentRefusals::default(),
-            cp_link_refusals: std::sync::atomic::AtomicU64::new(0),
-            previews: crate::preview::TokenStore::default(),
-            dictation: crate::dictation::DictationIngressStore::default(),
-            nonces: nonce_log(dir.path()),
-            wg_helper_socket: dir.path().join("wg-helper.sock"),
-            admin_socket: dir.path().join("admin.sock"),
-            tunel_origin: "https://10.7.0.1:8443".to_string(),
-            relays: crate::app_relay::AppRelays::for_test(21640..=21649),
-            revoked: tokio::sync::broadcast::channel(8).0,
-            test_tunnel_address_base: None,
-            pairing: Default::default(),
-        }
+        crate::cplink::tests::app_value(dir.path())
     }
 
     fn oversized_card() -> UpdaterToTun {
@@ -1080,7 +1013,7 @@ mod tests {
 
     fn frame_on_update(body: serde_json::Value) -> Frame {
         Frame {
-            v: PROTO_V,
+            v: proto::frame::PROTO_V,
             channel: UPDATE.to_string(),
             model_id: None,
             seq: 0,

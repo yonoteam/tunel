@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 // Reopening a stopped session replays each trace frame as a separate WebSocket message.
 // Rendering each message measured 2.75s for 512 frames in Chromium, compared with 13ms
-// batched. Drive the real `run()` dispatcher with a burst and count workspace renders
-// with no session open. Mock the connection to exclude transport and crypto timing.
+// batched. Mock the connection to exclude transport and crypto timing.
 import { test, expect, vi, beforeEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -33,7 +32,7 @@ vi.mock('../src/conn.js', () => ({
     sendResume(): string { return ''; }
     sendBrowse(): void {}
     sendLaunch(): string { return ''; }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));
@@ -111,8 +110,6 @@ test('a launch this device did not ask for still redraws the list', async () => 
   opened(await run(state, keys, new TraceCache(512), document.createElement('div')));
   mocks.renderWorkspaces.mockClear();
 
-  // An unrelated launch nonce changes no state, but still requires the ordinary
-  // non-frame redraw.
   mocks.onCb!({ kind: 'launch', nonce: 'not-this-device', state: 'pending' });
 
   expect(mocks.renderWorkspaces).toHaveBeenCalledTimes(1);

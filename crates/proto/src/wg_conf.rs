@@ -46,8 +46,6 @@ fn is_comment(line: &str) -> bool {
     line.trim_start().starts_with('#')
 }
 
-/// The index at which the section headed at `header` begins, including the
-/// comment lines directly above the header.
 fn block_start(lines: &[&str], header: usize) -> usize {
     let mut start = header;
     while start > 0 && is_comment(lines[start - 1]) {
@@ -56,8 +54,6 @@ fn block_start(lines: &[&str], header: usize) -> usize {
     start
 }
 
-/// `(start, end)` line indices of every section in the file, in order, each
-/// including its own leading comment run.
 fn sections(lines: &[&str]) -> Vec<(usize, usize)> {
     let headers: Vec<usize> = (0..lines.len())
         .filter(|&i| is_section_header(lines[i]))
@@ -71,9 +67,6 @@ fn sections(lines: &[&str]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Whether the section spanning `range` is a `[Peer]` whose `PublicKey` is
-/// exactly `peer_pub`.
-///
 /// Whole-value equality, never a prefix or a substring: two base64 keys can
 /// share a long prefix, and a loose match would disconnect a device the
 /// operator did not choose to remove.
@@ -99,9 +92,6 @@ fn is_peer_with_key(lines: &[&str], range: (usize, usize), peer_pub: &str) -> bo
     false
 }
 
-/// `text` with the one `[Peer]` block naming `peer_pub` removed, or `None` if
-/// no block names it.
-///
 /// **`None` does not mean that nothing needed doing.** A caller that treated
 /// an absent key as success would write back an unchanged file and tell the
 /// phone that a peer had been removed while that peer could still connect.
@@ -120,9 +110,6 @@ pub fn remove_peer_block(text: &str, peer_pub: &str) -> Option<String> {
     Some(out)
 }
 
-/// The enrolment timestamp written in the comment above `peer_pub`'s block,
-/// if that block carries one.
-///
 /// `None` covers two cases the caller must treat the same way: the peer is
 /// not in the file, or its block was written before blocks carried an
 /// enrolment date. Undated peers are normal, so `None` is not suspicious. The

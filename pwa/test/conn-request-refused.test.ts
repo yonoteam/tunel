@@ -58,7 +58,7 @@ const families: Family[] = [
     outcome: (nonce) => ({ kind: 'launch', nonce, state: 'unacknowledged' }),
   },
   {
-    name: 'resume', deadline: 'launchAckTimeoutMs', start: async (c) => c.sendResume('m1'),
+    name: 'resume', deadline: 'launchAckTimeoutMs', start: async (c) => c.sendResume('m1')!,
     outcome: (nonce) => ({ kind: 'resume', modelId: 'm1', nonce, state: 'unacknowledged' }),
   },
   {

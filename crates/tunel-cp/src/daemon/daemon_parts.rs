@@ -11,6 +11,7 @@
 //! exposes only the store operations the daemon performs, so no code outside
 //! the component can reach the store itself.
 
+use super::diagnostics::{Diagnostics, WRITER_QUEUE};
 use super::grants::Grants;
 use super::messaging::Messaging;
 use super::natives::Natives;
@@ -20,10 +21,27 @@ use std::path::Path;
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
 
 /// The coordinator limits a test opens the journal and exchange with.
-pub(super) type CoordinatorLimits = (
+pub(crate) type CoordinatorLimits = (
     crate::message_journal::MessageJournalLimits,
     crate::exchange::ExchangeRegistryLimits,
 );
+
+/// What a test may change about the stores a daemon opens. The default is the
+/// production configuration.
+#[derive(Clone, Copy)]
+pub(crate) struct DaemonTuning {
+    pub(crate) coordinator_limits: Option<CoordinatorLimits>,
+    pub(crate) diagnostics_queue: usize,
+}
+
+impl Default for DaemonTuning {
+    fn default() -> Self {
+        Self {
+            coordinator_limits: None,
+            diagnostics_queue: WRITER_QUEUE,
+        }
+    }
+}
 
 pub(super) struct DaemonParts {
     natives: Natives,
@@ -31,14 +49,16 @@ pub(super) struct DaemonParts {
     retirement: Retirement,
     spawns: Spawns,
     grants: Grants,
+    diagnostics: Diagnostics,
 }
 
 impl DaemonParts {
     /// Opens every daemon-owned store under `store_dir`, in a fixed order.
-    pub(super) fn open(
-        store_dir: &Path,
-        coordinator_limits: Option<CoordinatorLimits>,
-    ) -> anyhow::Result<Self> {
+    pub(super) fn open(store_dir: &Path, tuning: DaemonTuning) -> anyhow::Result<Self> {
+        let DaemonTuning {
+            coordinator_limits,
+            diagnostics_queue,
+        } = tuning;
         let spawn_store = crate::spawn::SpawnStore::open(store_dir)?;
         let grant_store = crate::grant::GrantStore::open(store_dir)?;
         let native_store = crate::native::NativeStore::open(store_dir)?;
@@ -59,6 +79,11 @@ impl DaemonParts {
             retirement: Retirement::new(retirement_store),
             spawns: Spawns::new(spawn_store),
             grants: Grants::new(grant_store),
+            diagnostics: Diagnostics::start(
+                store_dir,
+                crate::diagnostics::Caps::SHIPPED,
+                diagnostics_queue,
+            ),
         })
     }
 
@@ -81,6 +106,10 @@ impl DaemonParts {
     pub(super) fn grants(&self) -> &Grants {
         &self.grants
     }
+
+    pub(super) fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
+    }
 }
 
 /// The error returned when a one-shot command, which holds none of the
@@ -98,7 +127,6 @@ impl NotInOneShot {
         }
     }
 
-    /// Replaces the refusal text with the calling site's wording.
     pub(super) fn saying(self, what: &'static str) -> Self {
         Self { what }
     }
@@ -112,7 +140,7 @@ impl std::fmt::Display for NotInOneShot {
 
 impl std::error::Error for NotInOneShot {}
 
-/// Locks `store` and wraps the guard. The result keeps the standard library's
+/// The result keeps the standard library's
 /// poison type, so callers use `expect`, `ok` or `map_err` on it unchanged.
 pub(super) fn lock_as<'a, S, G>(
     store: &'a Mutex<S>,

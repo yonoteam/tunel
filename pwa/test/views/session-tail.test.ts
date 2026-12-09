@@ -1,23 +1,25 @@
 // @vitest-environment jsdom
 import { test, expect, vi } from 'vitest';
-import { renderSession, type SessionState } from '../../src/views/session.js';
-import { refreshTail, drawnItems, type TailRebuildReason } from '../../src/views/session-tail.js';
+import { type SessionState } from '../../src/views/session.js';
+import { renderSessionFixture as renderSession } from '../helpers/session-fixture.js';
+import { ResidentHistoryWindow, drawnEntries, drawnItems, projectTailRows } from '../../src/views/session-tail.js';
 import { UNKNOWN_QUOTE_CHARS } from '../../src/views/session-parts.js';
+import { positionHistoryRows } from '../helpers/history-geometry.js';
 import { measured } from '../helpers/measured.js';
 import type { Handlers } from '../../src/views/types.js';
+import type { HistoryPage } from '../../src/conn.js';
 import type { Frame } from '../../src/wire.js';
 import {
   PathMessageCache, initialPathLinks, nextCandidates, pathRequestAllowed, pathRequested, pathAnswered,
   performPathEffect, type PathLinksState,
 } from '../../src/model/path-links.js';
 import type { ResolvePathsAnswer } from '../../src/frame-body.js';
-import * as traceReader from '../../src/trace.js';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 const noop = {
   onOpenModel: vi.fn(), onBack: vi.fn(), onSend: vi.fn(), onStop: vi.fn(),
-  onExpandGap: vi.fn(), onSetNotify: vi.fn(),
+  onSetNotify: vi.fn(),
   onOpenBrowser: vi.fn(), onBrowse: vi.fn(), onLaunch: vi.fn(), onCloseBrowser: vi.fn(), onResume: vi.fn(),
   onToggleEdit: vi.fn(), onConfirmForget: vi.fn(), onForget: vi.fn(), onApproval: vi.fn(),
   onDraftChanged: vi.fn(),
@@ -51,9 +53,10 @@ function pathLoop(modelId: string) {
 }
 
 const session = (over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'running', stateWord: 'running', frames: [], gap: null, stop: null, resume: null, chat: null, ...over,
+  mode: 'running', stateWord: 'running', frames: [], stop: null, resume: null, chat: null, ...over,
 });
 
+// Mutation: omit the chat origin from a reply link open.
 test('resolved_messages_upgrade_in_place_with_all_text_blocks_and_real_trace_sequences', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
@@ -63,13 +66,14 @@ test('resolved_messages_upgrade_in_place_with_all_text_blocks_and_real_trace_seq
   const paths = pathLoop('m1');
   const pathMessages = paths.cache;
   const state = session({ frames: [frame], pathMessages });
-  const h = { ...noop, onOpenPathLink: vi.fn() };
+  const h = { ...noop, onOpenFile: vi.fn() };
   renderSession(root, 'm1', state, h);
   expect(root.querySelector('[data-path-link]')).toBeNull();
   const tail = root.querySelector('.trace-tail') as HTMLElement;
   const rows = [...tail.children];
   const bubbles = [...tail.querySelectorAll('.tbubble')];
   const composer = root.querySelector('[data-chat]');
+  Object.defineProperties(tail, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
   tail.scrollTop = 123;
   expect(paths.next('request')).toEqual({
     nonce: 'request', candidates: ['README', 'ledger.md'], seqs: [17],
@@ -83,7 +87,34 @@ test('resolved_messages_upgrade_in_place_with_all_text_blocks_and_real_trace_seq
   expect(tail.scrollTop).toBe(123);
   expect([...root.querySelectorAll('[data-path-link]')].map((b) => b.textContent)).toEqual(['README', 'ledger']);
   (root.querySelector('[data-path-link="docs/README"]') as HTMLElement).click();
-  expect(h.onOpenPathLink).toHaveBeenCalledWith('m1', 'docs/README');
+  expect(h.onOpenFile).toHaveBeenCalledWith('m1', 'docs/README', { kind: 'chat' });
+});
+
+test('path links follow retained frames as history moves both ways', () => {
+  const root = document.createElement('div');
+  const paths = pathLoop('m1');
+  const frames = Array.from({ length: 5 }, (_, seq): Frame => ({
+    ...trace(seq + 1, ''),
+    body: { type: 'assistant', message: { content: [{ type: 'text', text: `\`file-${seq + 1}.md\`` }] } },
+  }));
+  const h = { ...noop, onOpenFile: vi.fn() };
+  const show = (start: number) => renderSession(root, 'm1',
+    session({ frames: frames.slice(start, start + 3), pathMessages: paths.cache }), h);
+
+  show(2);
+  expect(paths.next('newest')?.seqs).toEqual([3, 4, 5]);
+  paths.answered('newest', { nonce: 'newest', results: [
+    { path: 'file-3.md' }, { path: 'file-4.md' }, { path: 'file-5.md' },
+  ] });
+  show(0);
+  expect([...paths.cache.messages.get('m1')!.keys()].sort()).toEqual([1, 2, 3]);
+  expect(root.querySelector('[data-path-link="file-3.md"]')).not.toBeNull();
+  expect(paths.next('earlier')?.seqs).toEqual([1, 2]);
+
+  show(2);
+  paths.answered('earlier', { nonce: 'earlier', results: [{ path: 'file-1.md' }, { path: 'file-2.md' }] });
+  expect([...paths.cache.messages.get('m1')!.keys()].sort()).toEqual([3, 4, 5]);
+  expect(paths.next('return')?.seqs).toEqual([4, 5]);
 });
 
 test('later_path_batches_keep_markdown_scrollers_and_existing_buttons', () => {
@@ -98,7 +129,7 @@ test('later_path_batches_keep_markdown_scrollers_and_existing_buttons', () => {
   const paths = pathLoop('m1');
   const pathMessages = paths.cache;
   const state = session({ frames: [frame], pathMessages });
-  const h = { ...noop, onOpenPathLink: vi.fn() };
+  const h = { ...noop, onOpenFile: vi.fn() };
   renderSession(root, 'm1', state, h);
   const table = root.querySelector('.md-table') as HTMLElement;
   const pre = root.querySelector('.md pre') as HTMLElement;
@@ -129,10 +160,10 @@ test('later_path_batches_keep_markdown_scrollers_and_existing_buttons', () => {
   const ledger = root.querySelector('[data-path-link="ledger.md"]')!;
   expect(ledger.querySelector('strong')).toBe(emphasis);
   (ledger as HTMLElement).click();
-  expect(h.onOpenPathLink).toHaveBeenCalledWith('m1', 'ledger.md');
+  expect(h.onOpenFile).toHaveBeenCalledWith('m1', 'ledger.md', { kind: 'chat' });
 });
 
-test('known_path_message_sequences_skip_trace_parsing_on_refresh', () => {
+test('known path messages keep their rows and resolve only the new path', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
   const frame: Frame = { ...trace(17, ''), body: { type: 'assistant', message: { content: [{ type: 'text', text: '`README`' }] } } };
@@ -140,23 +171,19 @@ test('known_path_message_sequences_skip_trace_parsing_on_refresh', () => {
   const pathMessages = paths.cache;
   const retained = trace(16, 'retained raw record');
   const state = session({ frames: [retained, frame], pathMessages });
-  const h = { ...noop, onOpenPathLink: vi.fn() };
+  const h = { ...noop, onOpenFile: vi.fn() };
   renderSession(root, 'm1', state, h);
-  const parse = vi.spyOn(traceReader, 'toTraceItems');
-  try {
-    refreshTail(root.firstElementChild as HTMLElement, 'm1', state, h, false, 1);
-    expect(parse).not.toHaveBeenCalled();
-    const request = paths.next('answer')!;
-    paths.answered('answer', { nonce: 'answer', results: [{ path: 'README' }] });
-    refreshTail(root.firstElementChild as HTMLElement, 'm1', state, h, false, 1);
-    expect(parse).not.toHaveBeenCalled();
-    expect(root.querySelector('[data-path-link="README"]')).not.toBeNull();
-    const added: Frame = { ...trace(18, ''), body: { type: 'assistant', message: { content: [{ type: 'text', text: '`new.md`' }] } } };
-    refreshTail(root.firstElementChild as HTMLElement, 'm1', { ...state, frames: [retained, frame, added] }, h, false, 1);
-    expect(parse.mock.calls.length).toBeGreaterThan(0);
-    expect(parse.mock.calls.every(([body]) => body === added.body)).toBe(true);
-    expect(paths.next('new')?.candidates).toEqual(['new.md']);
-  } finally { parse.mockRestore(); }
+  const held = root.querySelector('[data-history-row="17:0"]');
+  renderSession(root, 'm1', state, h);
+  const request = paths.next('answer')!;
+  expect(request.candidates).toEqual(['README']);
+  paths.answered('answer', { nonce: 'answer', results: [{ path: 'README' }] });
+  renderSession(root, 'm1', state, h);
+  expect(root.querySelector('[data-path-link="README"]')).not.toBeNull();
+  const added: Frame = { ...trace(18, ''), body: { type: 'assistant', message: { content: [{ type: 'text', text: '`new.md`' }] } } };
+  renderSession(root, 'm1', { ...state, frames: [retained, frame, added] }, h);
+  expect(root.querySelector('[data-history-row="17:0"]')).toBe(held);
+  expect(paths.next('new')?.candidates).toEqual(['new.md']);
 });
 
 // Every stored delivery stage for a coordinator message shares its
@@ -201,10 +228,10 @@ test('frames that are not the same objects are drawn in full', () => {
   document.body.appendChild(root);
   renderSession(root, 'm1', session({ frames: [trace(1, 'first')] }), noop);
   const tail = root.querySelector('.trace-tail') as HTMLElement;
-  const before = Array.from(tail.children);
+  const before = Array.from(tail.querySelectorAll('[data-history-row]'));
 
   renderSession(root, 'm1', session({ frames: [trace(1, 'first'), trace(2, 'second')] }), noop);
-  const after = Array.from(tail.children);
+  const after = Array.from(tail.querySelectorAll('[data-history-row]'));
 
   expect(root.textContent).toContain('second');
   // Both append and rebuild increase row count. Only identity
@@ -241,7 +268,7 @@ test('an eviction from the front is drawn in full, not appended to', () => {
   const held = [trace(1, 'first'), trace(2, 'second')];
   renderSession(root, 'm1', session({ frames: held }), noop);
   const tail = root.querySelector('.trace-tail') as HTMLElement;
-  const before = Array.from(tail.children);
+  const before = Array.from(tail.querySelectorAll('[data-history-row]'));
 
   // Simulate a full ring evicting its oldest frame while two records arrive.
   renderSession(root, 'm1', session({ frames: [held[1]!, trace(3, 'third'), trace(4, 'fourth')] }), noop);
@@ -249,27 +276,7 @@ test('an eviction from the front is drawn in full, not appended to', () => {
   expect(root.textContent).not.toContain('first');
   expect(root.textContent).toContain('second');
   expect(root.textContent).toContain('fourth');
-  expect(tail.children[0]).not.toBe(before[0]);
-});
-
-// A reconnect can reveal a sequence gap while delivering a new frame.
-// Draw both the record and its missing-history marker. Appending the
-// record alone would conceal the gap.
-test('a gap opening under a new frame still draws its marker', () => {
-  const root = document.createElement('div');
-  document.body.appendChild(root);
-  const held = [trace(1, 'first'), trace(2, 'second')];
-  renderSession(root, 'm1', session({ frames: held }), noop);
-  const tail = root.querySelector('.trace-tail') as HTMLElement;
-
-  renderSession(root, 'm1', session({ frames: [...held, trace(40, 'after the hole')], gap: { count: 37 } }), noop);
-
-  // The leading marker shifts row positions. Preserve disclosure state
-  // by sequence rather than positional index across the full rebuild.
-  expect(tail.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('37');
-  expect(tail.querySelector('.gapmark button')!.textContent).toBe('Show 37 earlier');
-  expect(tail.children[0]!.className).toContain('gapmark');
-  expect(root.textContent).toContain('after the hole');
+  expect(tail.querySelector('[data-history-row]')).not.toBe(before[0]);
 });
 
 // The failed-delivery row is the last row of the tail. Insert new trace
@@ -308,7 +315,7 @@ test('dismissing delivery unknown does not hide a later not delivered line', () 
     chat: { nonce: 'late-1', text: 'are you there', reason: 'no shim' } }), noop);
   const row = root.querySelector('.trace-tail [data-chat-status="undelivered"]');
   expect(row, 'the not delivered line is drawn').not.toBeNull();
-  expect(row!.textContent).toContain('Not delivered — no shim');
+  expect(row!.querySelector('.unfold-msg')?.textContent).toBe('Not delivered. Try again.');
 });
 
 // A refusal with an empty reason still differs from unknown delivery.
@@ -327,7 +334,6 @@ test('a late refusal with an empty reason replaces delivery unknown', () => {
 });
 
 const APP_CSS = readFileSync(path.join(__dirname, '../../public/app.css'), 'utf8');
-// Read the first rule matching exactly `selector`.
 function cssRule(selector: string): string {
   const at = APP_CSS.search(new RegExp(`(^|\\n|\\})${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{`));
   expect(at, `app.css has a rule for ${selector}`).toBeGreaterThanOrEqual(0);
@@ -380,7 +386,7 @@ test('delivery unknown quotes the words on one line, cut when long', () => {
     .toBe('Delivery unknown: "please read the whole of the design docu…"');
 });
 
-test('a failed send keeps its red look: the dashed bubble, the cross and the reason', () => {
+test('an undelivered message reads "Not delivered. …" and keeps an unknown reason behind the ▸, with the × after it', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
   renderSession(root, 'm1', session({ frames: [trace(1, 'first')],
@@ -390,9 +396,15 @@ test('a failed send keeps its red look: the dashed bubble, the cross and the rea
   expect(row.getAttribute('data-role')).toBe('user');
   expect(row.querySelector('.tbubble')?.textContent).toBe('are you there');
   const mark = row.querySelector('.chat-fail') as HTMLElement;
-  expect(mark.textContent).toBe('Not delivered — no shim');
-  expect(mark.querySelector(':scope > svg'), 'the red cross').not.toBeNull();
-  expect(mark.querySelector('[data-dismiss]')).not.toBeNull();
+  const parts = Array.from(mark.children);
+  expect(parts.map((p) => p.tagName.toLowerCase())).toEqual(['svg', 'details', 'button']);
+  expect(parts[2]!.hasAttribute('data-dismiss')).toBe(true);
+  const unfolded = parts[1] as HTMLDetailsElement;
+  expect(unfolded.open).toBe(false);
+  expect(unfolded.querySelector('summary')?.textContent).toBe('Not delivered. Try again.');
+  expect(unfolded.querySelector('[data-unfold-text]')?.textContent)
+    .toBe('A message was not delivered to the resident.\n\nno shim');
+  expect(cssRule('.chat-fail')).toContain('color:var(--halt)');
   expect(cssRule('.chat-fail')).toContain('color:var(--halt)');
   expect(cssRule('.tline.is-undelivered .tbubble')).toContain('dashedvar(--halt)');
 });
@@ -471,7 +483,7 @@ test('a question the resident withdrew does not read as answered', () => {
 // treating a decline as absence can cause a retry of a refused action.
 test('a request that expired says so, and says the model was told nobody was there', () => {
   expect(closedSentence(renderResolved('expired'), 'r1')).toBe(
-    'Expired — the model was told you were away.',
+    'Expired. The model was told you were away.',
   );
 });
 
@@ -541,13 +553,7 @@ function typeInto(field: HTMLInputElement, text: string): void {
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-// Use a resolution for another request to force a full rebuild.
-// Heartbeats are filtered by `frameAffectsView`, and ordinary records
-// append without replacing cards. The `spliceRows` path rejects
-// resolutions because they close earlier cards it does not revisit.
-// Two simultaneous cards with one answered exercise restoration
-// of the other card's typed answer.
-test('a pasted answer survives a record that draws the tail in full', () => {
+test('a pasted answer survives a display change that redraws the row', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
   noop.onApproval.mockClear();
@@ -556,14 +562,13 @@ test('a pasted answer survives a record that draws the tail in full', () => {
   const field = answerField(root, 'r-ask', 0);
   typeInto(field, 'sk-live-8f3c2a');
 
-  renderSession(root, 'm1', session({ frames: [...held, approvalResolved(3, 'r-perm', 'allowed')] }), noop);
+  renderSession(root, 'm1', session({ frames: held, display: { formatMessages: false, thinkingAnimation: true } }), noop);
 
   // Require a replacement input to prove the test reached restoration
   // rather than preserving an untouched node.
   const after = answerField(root, 'r-ask', 0);
   expect(after).not.toBe(field);
   expect(after.value).toBe('sk-live-8f3c2a');
-  // Check Send availability and submitted content too, not only retained text.
   const send = root.querySelector('[data-approval="r-ask"] [data-answer]') as HTMLButtonElement;
   expect(send.disabled).toBe(false);
   send.click();
@@ -628,11 +633,7 @@ function threeQuestionRequest(seq: number, requestId: string): Frame {
 const noteField = (root: HTMLElement, requestId: string): HTMLInputElement =>
   root.querySelector(`[data-approval="${requestId}"] input[data-answer-note]`) as HTMLInputElement;
 
-// A resolution for another request forces rebuilding of the note field.
-// Heartbeats never reach rendering and ordinary records only append,
-// so neither can test restoration. Card unit tests with supplied context
-// also cannot exercise this session-tail rebuild path.
-test('a note written on a multi-question card survives a record that draws the tail in full', () => {
+test('a note written on a multi-question card survives a display change that redraws the row', () => {
   const root = document.createElement('div');
   document.body.appendChild(root);
   noop.onApproval.mockClear();
@@ -642,13 +643,12 @@ test('a note written on a multi-question card survives a record that draws the t
   const box = noteField(root, 'r-three');
   typeInto(box, 'after the freeze, not before');
 
-  renderSession(root, 'm1', session({ frames: [...held, approvalResolved(3, 'r-perm', 'allowed')] }), noop);
+  renderSession(root, 'm1', session({ frames: held, display: { formatMessages: false, thinkingAnimation: true } }), noop);
 
   // Require a replacement note input to prove restoration was exercised.
   const after = noteField(root, 'r-three');
   expect(after).not.toBe(box);
   expect(after.value).toBe('after the freeze, not before');
-  // Submit the retained note separately from the retained selected reply.
   (root.querySelector('[data-approval="r-three"] [data-answer]') as HTMLButtonElement).click();
   expect(noop.onApproval).toHaveBeenCalledWith('m1', 'r-three', {
     decision: 'answer', reply: 'Postgres', note: 'after the freeze, not before',
@@ -706,237 +706,37 @@ test('a tap and typed words both survive one rebuild, on one card', () => {
 // assertions detect replacement of the tail itself.
 interface Drawn { root: HTMLElement; tail: HTMLElement }
 
-function opened(state: SessionState, h: Handlers = noop, now?: number): Drawn {
+function opened(state: SessionState, h: Handlers = noop): Drawn {
   const root = document.createElement('div');
   document.body.appendChild(root);
-  renderSession(root, 'm1', state, h, now);
+  renderSession(root, 'm1', state, h);
   return { root, tail: root.querySelector('.trace-tail') as HTMLElement };
 }
 
 // Pass a new state object as the app does on each render instead
 // of mutating the previously compared state.
-function again(s: Drawn, state: SessionState, h: Handlers = noop, now?: number): HTMLElement {
-  renderSession(s.root, 'm1', state, h, now);
+function again(s: Drawn, state: SessionState, h: Handlers = noop): HTMLElement {
+  renderSession(s.root, 'm1', state, h);
   return s.tail;
 }
 
-const stoppedAtT0 = 1_700_000_000_000;
+// A full rebuild replaces every row node. An opened disclosure is kept by
+// the row's identity in the tail, so the two failures here, carried by
+// frames with the same timestamp, must not share it.
+test('an opened ▸ in a failure row survives a full rebuild of the tail', () => {
+  const failed = (seq: number, error: string): Frame => ({ ...trace(seq, ''), ts: 5,
+    body: { type: 'tunel', subtype: 'harness_request_failed', error } });
+  const frames = [failed(1, 'first refusal'), failed(2, 'second refusal')];
+  const s = opened(session({ frames }));
+  const before = Array.from(s.tail.querySelectorAll<HTMLDetailsElement>('details[data-failure]'));
+  expect(before).toHaveLength(2);
+  before[0]!.open = true;
+  before[0]!.dispatchEvent(new Event('toggle'));
 
-// Use `Record<TailRebuildReason, ...>` so adding a reason without
-// a fixture fails compilation. Each reason must have a driven case.
-const REBUILD_CASES: Record<TailRebuildReason, () => HTMLElement> = {
-  // A new tail has no previously drawn rows to replace.
-  'first-draw': () => opened(session({ frames: [trace(1, 'first')] })).tail,
-  'first-record': () => {
-    const s = opened(session({ frames: [] }));
-    return again(s, session({ frames: [trace(1, 'first')] }));
-  },
-  'no-records': () => {
-    const s = opened(session({ frames: [trace(1, 'first')] }));
-    return again(s, session({ frames: [] }));
-  },
-  // A different object at a stored sequence invalidates retained-frame
-  // identity, as does replacing the trace entirely.
-  'records-replaced': () => {
-    const s = opened(session({ frames: [trace(1, 'first')] }));
-    return again(s, session({ frames: [trace(1, 'first'), trace(2, 'second')] }));
-  },
-  // Removing trailing records cannot use the splice path, which removes
-  // only from the front.
-  'records-shrank': () => {
-    const held = [trace(1, 'first'), trace(2, 'second'), trace(3, 'third')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: [held[0]!, held[1]!] }));
-  },
-  // A changed middle record invalidates the drawn order and needs rebuilding.
-  'records-diverged': () => {
-    const held = [trace(1, 'first'), trace(2, 'second'), trace(3, 'third')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({
-      frames: [held[0]!, trace(2, 'second again'), held[2]!, trace(4, 'fourth')],
-    }));
-  },
-  // Adding or removing the leading gap marker changes every row position.
-  gap: () => {
-    const held = [trace(1, 'first')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: held, gap: { count: 12 } }));
-  },
-  // Every approval card depends on the state word for whether it
-  // can accept an answer and why it cannot.
-  'state-word': () => {
-    const held = [trace(1, 'first')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: held, stateWord: 'handed-off' }));
-  },
-  // An acknowledgement changes the corresponding earlier approval card.
-  approvals: () => {
-    const held = [approvalRequest(1, 'r1')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({
-      frames: held,
-      approvals: new Map([['r1', { requestId: 'r1', state: 'acknowledged' as const, result: 'resolved' }]]),
-    }));
-  },
-  // Chat failure status belongs after every trace record.
-  chat: () => {
-    const held = [trace(1, 'first')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({
-      frames: held, chat: { nonce: 'n1', text: 'never arrived', reason: 'no shim' },
-    }));
-  },
-  // The stopped divider's relative time changes without new trace records.
-  divider: () => {
-    const held = [{ ...trace(1, 'first'), ts: stoppedAtT0 }];
-    const settled = (): SessionState => session({ mode: 'stopped', stateWord: 'stopped', frames: held });
-    const s = opened(settled(), noop, stoppedAtT0 + 1_000);
-    return again(s, settled(), noop, stoppedAtT0 + 90_000);
-  },
-  // Native receipt rendering depends on child classification from the
-  // activity row. Frames can arrive before that row, so classification
-  // must trigger a redraw of the already-held receipts.
-  'native-child': () => {
-    const held = [{ ...trace(1, 'first'), body: {
-      event_id: 'r-1', folds_fallback: false, diagnostic: null,
-      raw: { method: 'item/completed', params: { threadId: 'child', item: { id: 'i', type: 'agentMessage', text: 'child words' } } },
-    } }];
-    const s = opened(session({ frames: held, harness: 'codex' }));
-    return again(s, session({ frames: held, harness: 'codex', native: {
-      nativeGeneration: 1, executionScope: 'owner-unit', cooperativeCancelMeasured: false,
-      controls: { directInput: false, cancellation: 'disabled', retire: false,
-        contextUsage: false, modelSelection: false, compaction: false, fileRoot: false },
-      owner: null,
-    } }));
-  },
-  harness: () => {
-    const held = [trace(1, 'first')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: held, harness: 'codex' }));
-  },
-  // Both Conversation preferences change previously drawn rows.
-  'format-messages': () => {
-    const held = [trace(1, 'first')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: held, display: { formatMessages: false, thinkingAnimation: true } }));
-  },
-  'thinking-animation': () => {
-    const held = [trace(1, 'first')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: held, display: { formatMessages: true, thinkingAnimation: false } }));
-  },
-  // Child-link names can arrive in an activity row after the link's
-  // trace record. Refresh the label when its child's name becomes available.
-  'child-names': () => {
-    const delegation = {
-      ...trace(1, 'delegated'),
-      body: { type: 'tunel', subtype: 'native_delegation', item_id: 'd-1', thread_ids: [], child_ids: ['child-1'], raw: {} },
-    };
-    const s = opened(session({ frames: [delegation] }));
-    return again(s, session({ frames: [delegation], allModels: [{
-      id: 'child-1', name: 'Counter', state: 'running', last_activity: 1, harness: 'codex',
-      workspace_id: 'ws', workspace_label: 'repo', parent_id: 'm1', origin: 'tunel-spawned',
-      capabilities: { coordinator: false }, execution_kind: 'independent',
-      execution_owner_id: 'child-1', authority_owner_id: 'child-1', execution_scope: 'owner-unit',
-      native_capabilities: {
-        direct_input: false, cooperative_cancel: false, context_usage: false,
-        model_selection: false, compaction: false, file_root: false,
-      },
-    }] }));
-  },
-  // Projection stages update delivery state without replacing a stored frame.
-  'coordinator-projection': () => {
-    const message = {
-      ...trace(1, 'Review the change.'),
-      body: {
-        type: 'tunel', subtype: 'coordinator_message', message_id: 'message-1',
-        projection_id: 'projection-1', participant_id: 'resident-1', exchange_id: 'exchange-1',
-        sender_id: 'coordinator-1', sender_name: 'Ada', recipient_id: 'resident-1', recipient_name: 'Reviewer',
-        direction: 'coordinator-to-resident', timestamp_ms: stoppedAtT0,
-        text: 'Review the change.', stage: 'transport-accepted',
-        coordinator_origin: { version: 1, coordinator_id: 'coordinator-1', coordinator_name: 'Ada' },
-      },
-    };
-    const s = opened(session({ frames: [message] }));
-    return again(s, session({ frames: [message], coordinatorMessages: new Map([['message-1', {
-      messageId: 'message-1', projectionId: 'projection-1', participantId: 'resident-1',
-      exchangeId: 'exchange-1', senderId: 'coordinator-1', senderName: 'Ada',
-      recipientId: 'resident-1', recipientName: 'Reviewer', direction: 'coordinator-to-resident',
-      timestampMs: stoppedAtT0, text: 'Review the change.', stage: 'harness-accepted',
-      coordinatorOrigin: { coordinatorId: 'coordinator-1', coordinatorName: 'Ada' },
-    }]]) as never }));
-  },
-  // A new model normally gets a fresh shell in `renderSession`.
-  // Call `refreshTail` directly to exercise its model-id comparison.
-  'model-id': () => {
-    const root = document.createElement('div');
-    document.body.appendChild(root);
-    const state = session({ frames: [trace(1, 'first')] });
-    renderSession(root, 'm1', state, noop);
-    refreshTail(root.firstElementChild as HTMLElement, 'm2', state, noop, false, Date.now());
-    return root.querySelector('.trace-tail') as HTMLElement;
-  },
-  // Rows capture handlers during construction, so changed handlers
-  // require rebuilding.
-  handlers: () => {
-    const held = [trace(1, 'first')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: held }), { ...noop });
-  },
-  // Evicting a message's earliest held stage moves its coalesced row
-  // to the position of its next retained stage.
-  'message-row-moved': () => {
-    const held = [coordinatorFrame(1, 'message-1', 'pending'), trace(2, 'between'),
-      coordinatorFrame(3, 'message-1', 'transport-accepted')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: [held[1]!, held[2]!, trace(4, 'after')] }));
-  },
-  // An approval outcome changes an earlier card. The splice path
-  // rejects it without modifying rows so a full rebuild can apply it.
-  'approval-outcome': () => {
-    const held = [approvalRequest(1, 'r1')];
-    const s = opened(session({ frames: held }));
-    return again(s, session({ frames: [...held, approvalResolved(2, 'r1', 'allowed')] }));
-  },
-};
-
-for (const [reason, drive] of Object.entries(REBUILD_CASES)) {
-  test(`a tail drawn in full because ${reason} records that reason`, () => {
-    const tail = drive();
-    // Rebuilding replaces children, not the tail node that records
-    // the reason, so instrumentation remains readable after replacement.
-    expect(tail.getAttribute('data-tail-rebuild')).toBe(reason);
-    // The initial draw destroys no rows and counts as zero rebuilds.
-    expect(tail.getAttribute('data-tail-rebuilds')).toBe(reason === 'first-draw' ? '0' : '1');
-  });
-}
-
-// Compare rebuild counts before and after an event to determine
-// whether the stored reason belongs to that event. Count replacements
-// only, excluding the first draw, so zero means nothing was rebuilt
-// and the first replacement is unambiguously one.
-// Including the first draw made the count ambiguous in a live capture.
-test('a spliced record and an unchanged render leave the rebuild count alone', () => {
-  const held = [trace(1, 'first')];
-  const s = opened(session({ frames: held }));
-  const { tail } = s;
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
-  expect(tail.getAttribute('data-tail-rebuild')).toBe('first-draw');
-
-  again(s, session({ frames: held }));
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
-
-  again(s, session({ frames: [...held, trace(2, 'second')] }));
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('0');
-  expect(tail.getAttribute('data-tail-rebuild')).toBe('first-draw');
-
-  again(s, session({ frames: [...held, trace(2, 'second')], stateWord: 'handed-off' }));
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('1');
-  expect(tail.getAttribute('data-tail-rebuild')).toBe('state-word');
-
-  // Check a second rebuild so a boolean flag cannot pass as a counter.
-  again(s, session({ frames: [...held, trace(2, 'second')], stateWord: 'stopped' }));
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe('2');
+  again(s, session({ frames, stateWord: 'stopped' }));
+  const after = Array.from(s.tail.querySelectorAll<HTMLDetailsElement>('details[data-failure]'));
+  expect(after[0]).not.toBe(before[0]);
+  expect(after.map((d) => d.open)).toEqual([true, false]);
 });
 
 // Only the native child's pane draws its peer-turn receipt. Parent views
@@ -1025,11 +825,15 @@ test('a result arriving live after its message is hidden on the splice path too'
 test('a history page that starts at the result draws it, then hides it once the earlier page lands', () => {
   const root = document.createElement('div');
   const result = finished(5, 'Here is the summary.');
-  drawTail([result], root);
+  const later = said(6, 'The next reply.');
+  const before = projectTailRows('m1', session({ frames: [result, later] })).rows.at(-1)!;
+  drawTail([result, later], root);
   // Without an earlier held message, there is no evidence of repetition.
   expect(root.querySelector('[data-result]')?.textContent).toContain('Here is the summary.');
-  drawTail([typed(3, 'summarise'), said(4, 'Here is the summary.'), result], root);
+  const complete = [typed(3, 'summarise'), said(4, 'Here is the summary.'), result, later];
+  drawTail(complete, root);
   expect(root.querySelector('[data-result]')).toBeNull();
+  expect(projectTailRows('m1', session({ frames: complete })).rows.at(-1)).toEqual(before);
 });
 
 // Delivery stages share one coordinator message id. Coalesce them
@@ -1074,16 +878,14 @@ test('a later stage arriving live adds no row and moves the label of the row on 
   const sent = [...held, coordinatorFrame(3, 'message-1', 'transport-accepted')];
   again(s, session({ frames: sent }));
   // Check every node's identity to distinguish splicing from a full redraw.
-  expect(s.tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(Array.from(s.tail.children)).toEqual(before);
   before.forEach((n, i) => expect(s.tail.children[i]).toBe(n));
   expect(messageRows(s.tail, 'message-1')).toHaveLength(1);
   expect(deliveryLine(messageRows(s.tail, 'message-1')[0])).toBe('Sent');
 
   again(s, session({ frames: [...sent, coordinatorFrame(4, 'message-1', 'delivered'), trace(5, 'after')] }));
-  expect(s.tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(messageRows(s.tail, 'message-1')).toHaveLength(1);
-  expect(messageRows(s.tail, 'message-1')[0]).toBe(before[0]);
+  expect(messageRows(s.tail, 'message-1')[0]).toBe(before.find((node) => node.hasAttribute('data-history-row')));
   expect(deliveryLine(messageRows(s.tail, 'message-1')[0])).toBe('Delivered');
   expect(s.tail.lastElementChild?.textContent).toContain('after');
 });
@@ -1094,7 +896,6 @@ test('several stages of a new message arriving together draw one row', () => {
   again(s, session({ frames: [...held, coordinatorFrame(2, 'message-1', 'pending', 'resident-to-coordinator'),
     coordinatorFrame(3, 'message-1', 'transport-accepted', 'resident-to-coordinator'),
     coordinatorFrame(4, 'message-1', 'harness-accepted', 'resident-to-coordinator')] }));
-  expect(s.tail.getAttribute('data-tail-rebuilds')).toBe('0');
   expect(messageRows(s.tail, 'message-1')).toHaveLength(1);
   expect(deliveryLine(messageRows(s.tail, 'message-1')[0])).toBe('Received');
 });
@@ -1105,9 +906,11 @@ test('a spliced message and a full draw of the same records agree', () => {
   const s = opened(session({ frames: frames.slice(0, 2) }));
   again(s, session({ frames: frames.slice(0, 3) }));
   again(s, session({ frames }));
-  expect(s.tail.getAttribute('data-tail-rebuilds')).toBe('0');
   const fresh = opened(session({ frames })).tail;
   expect(s.tail.innerHTML).toBe(fresh.innerHTML);
+  const projected = projectTailRows('m1', session({ frames })).rows;
+  expect(projected.find((r) => r.logicalId === 'message:message-1')?.sources)
+    .toEqual([frames[0], frames[2], frames[3]].map((f) => `${f!.channel}:${f!.seq}:0`));
 });
 
 test('an earlier history page landing moves the one row up to the earliest record', () => {
@@ -1117,15 +920,20 @@ test('an earlier history page landing moves the one row up to the earliest recor
   again(s, session({ frames: [coordinatorFrame(3, 'message-1', 'pending'), trace(4, 'between'), ...later] }));
   const rows = messageRows(s.tail, 'message-1');
   expect(rows).toHaveLength(1);
-  expect(rows[0]!.getAttribute('data-key')).toBe('3:0');
+  expect(rows[0]!.getAttribute('data-history-row')).toBe('5:0');
+  expect(rows[0]!.nextElementSibling?.textContent).toContain('between');
   expect(deliveryLine(rows[0])).toBe('Delivered');
 });
 
 test('an eviction that takes a message\'s first record redraws it at the next one', () => {
-  const tail = REBUILD_CASES['message-row-moved']();
+  const frames = [coordinatorFrame(1, 'message-1', 'pending'), trace(2, 'between'),
+    coordinatorFrame(3, 'message-1', 'transport-accepted')];
+  const s = opened(session({ frames }));
+  const tail = again(s, session({ frames: [...frames.slice(1), trace(4, 'after')] }));
   const rows = messageRows(tail, 'message-1');
   expect(rows).toHaveLength(1);
-  expect(rows[0]!.getAttribute('data-key')).toBe('3:0');
+  expect(rows[0]!.getAttribute('data-history-row')).toBe('1:0');
+  expect(rows[0]!.previousElementSibling?.textContent).toContain('between');
   expect(deliveryLine(rows[0])).toBe('Sent');
 });
 
@@ -1141,7 +949,7 @@ test('a message row carries no envelope', () => {
 // with two rotating gears just above the composer's right side, while keeping
 // readable thinking content visible as text.
 // Replace content-free thinking signals with the gears when animation
-// is enabled. Keep readable reasoning text visible in the conversation.
+// is enabled.
 
 const at = (seq: number, body: unknown, channel = 'trace/m1'): Frame =>
   ({ v: 1, channel, seq, ts: seq, type: 'trace', content_type: 'application/json', body });
@@ -1159,7 +967,8 @@ test('animation off: a Codex reasoning item started then completed draws one unr
   const frames = [at(1, measured('codex reasoning item/started')), at(2, measured('codex reasoning item/completed'))];
   const tail = drawn(session({ harness: 'codex', frames, display: OFF }));
   expect(tail.querySelectorAll('[data-raw]')).toHaveLength(1);
-  expect(tail.querySelector('[data-raw] pre')?.textContent).toBe(JSON.stringify(measured('codex reasoning item/completed')));
+  expect(tail.querySelector('[data-raw] [data-unfold-text]')?.textContent)
+    .toContain(JSON.stringify(measured('codex reasoning item/completed'), null, 2));
 });
 
 test('animation on: a Codex reasoning item draws no row', () => {
@@ -1178,8 +987,13 @@ test('an empty thinking block beside text leaves only the text', () => {
   const body = measured('claude assistant empty thinking');
   const message = body.message as Record<string, unknown>;
   const content = [...(message.content as unknown[]), { type: 'text', text: 'done' }];
-  const tail = drawn(session({ frames: [at(1, { ...body, message: { ...message, content } })], display: OFF }));
-  expect(Array.from(tail.querySelectorAll('[data-line]')).map((r) => r.textContent)).toEqual([expect.stringContaining('done')]);
+  const frame = at(1, { ...body, message: { ...message, content } });
+  for (const display of [ON, OFF]) {
+    const view = session({ frames: [frame], display });
+    const tail = drawn(view);
+    expect(Array.from(tail.querySelectorAll('[data-line]')).map((r) => r.textContent)).toEqual([expect.stringContaining('done')]);
+    expect(projectTailRows('m1', view).rows).toMatchObject([{ key: '1:1', sources: [`${frame.channel}:1:1`] }]);
+  }
 });
 
 test('an imported record holding only empty thinking draws no row', () => {
@@ -1204,6 +1018,9 @@ test('drawnItems: a Codex signal with no phase is drawn raw when off, as every s
   const signal = { kind: 'thinkingSignal', source: 'codex-reasoning', raw: { item: { type: 'reasoning' } } } as const;
   expect(drawnItems([signal], false)).toEqual([{ kind: 'raw', text: JSON.stringify(signal.raw) }]);
   expect(drawnItems([signal], true)).toEqual([]);
+  const text = { kind: 'text', role: 'assistant', text: 'still here' } as const;
+  expect(drawnEntries([signal, text], false).at(-1)).toEqual({ index: 1, item: text });
+  expect(drawnEntries([signal, text], true)).toEqual([{ index: 1, item: text }]);
 });
 
 test('flipping only Format messages redraws every row', () => {
@@ -1237,70 +1054,185 @@ test('drawnItems: an imported record\'s "never answered" mark survives its last 
     .toEqual([{ kind: 'imported', item: said, unanswered: true }]);
 });
 
-// Front eviction increments the gap count through `Conn.noteEvicted`.
-// Patch the marker and splice rows so every new record does not
-// rebuild the whole conversation.
-test('a record sliding a full tail with the marker counting one more touches only the marker and the ends', () => {
-  const root = document.createElement('div');
-  document.body.appendChild(root);
-  const held = [trace(10, 'ten'), trace(11, 'eleven'), trace(12, 'twelve')];
-  renderSession(root, 'm1', session({ frames: held, gap: { count: 9 } }), noop);
-  const tail = root.querySelector('.trace-tail') as HTMLElement;
-  const kept = tail.querySelector('[data-key="11:0"]');
-  const rebuilds = tail.getAttribute('data-tail-rebuilds');
-
-  renderSession(root, 'm1', session({ frames: [...held.slice(1), trace(13, 'thirteen')], gap: { count: 10 } }), noop);
-
-  expect(tail.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('10');
-  expect(tail.querySelector('.gapmark button')!.textContent).toBe('Show 10 earlier');
-  expect(tail.children[0]!.className).toContain('gapmark');
-  expect(tail.querySelector('[data-key="11:0"]'), 'a row still wanted is the same node').toBe(kept);
-  expect(tail.querySelector('[data-key="10:0"]')).toBeNull();
-  expect(root.textContent).toContain('thirteen');
-  expect(tail.getAttribute('data-tail-rebuilds')).toBe(rebuilds);
+// A stop is said once, by the stopped record's own bubble with its time.
+// Mutation: draw the old closing "stopped here" divider after the rows in
+// the history window. The last-element assertion fails.
+test('a stopped conversation draws one stopped record and no divider after it', () => {
+  const stoppedAt = new Date(2026, 10, 27, 9, 7).getTime();
+  const frames: Frame[] = [trace(1, 'first'), { ...trace(2, ''), ts: stoppedAt,
+    body: { type: 'tunel', subtype: 'stopped', state_since: stoppedAt } }];
+  const s = opened(session({ mode: 'stopped', stateWord: 'stopped', frames }));
+  const marks = s.tail.querySelectorAll('[data-lifecycle="stopped"]');
+  expect(marks).toHaveLength(1);
+  expect(marks[0]!.classList.contains('record-bubble')).toBe(true);
+  expect(s.tail.lastElementChild).toBe(marks[0]);
 });
 
-// Replacing a gap button between pointerdown and click loses the
-// load request. Reuse controls while only the count changes, rebuilding
-// only when crossing the page-size boundary changes the available actions.
-test('the marker\'s controls are the same nodes when only the count moves', () => {
-  const root = document.createElement('div');
-  document.body.appendChild(root);
-  // Reuse frame objects as the cache does. A replacement object for
-  // the same sequence would test record replacement instead.
-  const c = trace(302, 'c');
-  const held = [trace(300, 'a'), trace(301, 'b')];
-  renderSession(root, 'm1', session({ frames: held, gap: { count: 299 } }), noop);
-  const tail = root.querySelector('.trace-tail') as HTMLElement;
-  const some = tail.querySelector('[data-expand-some]');
-  const all = tail.querySelector('[data-expand-all]');
-  expect(some?.textContent).toBe('Load 100 more');
-  expect(all?.textContent).toBe('Load all 299');
-
-  renderSession(root, 'm1', session({ frames: [held[1]!, c], gap: { count: 300 } }), noop);
-
-  expect(tail.querySelector('[data-expand-some]'), 'Load 100 more is the same node').toBe(some);
-  expect(tail.querySelector('[data-expand-all]'), 'Load all is the same node').toBe(all);
-  expect(all?.textContent).toBe('Load all 300');
-  expect(tail.querySelector('.gapmark')!.getAttribute('data-missing')).toBe('300');
-
-  // Keep the single below-page control's node too.
-  renderSession(root, 'm1', session({ frames: [c], gap: { count: 40 } }), noop);
-  const one = tail.querySelector('[data-expand-all]');
-  expect(one?.textContent).toBe('Show 40 earlier');
-  renderSession(root, 'm1', session({ frames: [c, trace(303, 'd')], gap: { count: 41 } }), noop);
-  expect(tail.querySelector('[data-expand-all]')).toBe(one);
-  expect(one?.textContent).toBe('Show 41 earlier');
+// The card's closed line already names the outcome, so the footnote under
+// it is drawn only where it adds something.
+// Mutation: skip the `resolvedRepeatsCard` filter in `projectTailRows`. The bare
+// outcome's footnote is drawn and the first expectation fails. Mutation:
+// make `resolvedRepeatsCard` return true always. The typed reply and the
+// unsaved rule lose their footnotes. Mutation: ignore `cardShown` in
+// `approvalResolvedRow`. The kept footnotes repeat the outcome and fail.
+test('an outcome footnote is drawn only where the card does not already say it', () => {
+  const draw = (frames: Frame[]): HTMLElement => opened(session({ frames })).tail;
+  for (const outcome of ['allowed', 'declined', 'expired', 'withdrawn', 'answered']) {
+    const tail = draw([approvalRequest(1, 'r1'), approvalResolved(2, 'r1', outcome)]);
+    expect(tail.querySelector('[data-approval="r1"] [data-approval-closed]'), outcome).not.toBeNull();
+    expect(tail.querySelector('[data-approval-resolved]'), outcome).toBeNull();
+  }
+  const replied: Frame = { ...approvalResolved(2, 'r1', 'answered'),
+    body: { type: 'tunel', subtype: 'approval_resolved', request_id: 'r1', outcome: 'answered', reply: 'Spaces' } };
+  const reply = draw([approvalRequest(1, 'r1'), replied]).querySelector('[data-approval-resolved="r1"] .tbubble');
+  expect(reply?.textContent).toBe('Spaces');
+  const offering: Frame = { ...approvalRequest(1, 'r1'), body: {
+    ...(approvalRequest(1, 'r1').body as Record<string, unknown>),
+    suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'echo:*' }] }] } };
+  const unsaved: Frame = { ...approvalResolved(2, 'r1', 'allowed'), body: {
+    type: 'tunel', subtype: 'approval_resolved', request_id: 'r1', outcome: 'allowed', suggestion_applied: false } };
+  const ruleRow = draw([offering, unsaved]).querySelector('[data-approval-resolved="r1"]');
+  expect(ruleRow?.querySelector('[data-suggestion-applied]')).not.toBeNull();
+  expect(ruleRow?.querySelector('.tbubble')).toBeNull();
+  // A card not loaded (still behind the gap) leaves the footnote as the only record.
+  expect(draw([approvalResolved(2, 'r1', 'declined')]).querySelector('[data-approval-resolved="r1"]')).not.toBeNull();
 });
 
-test('the marker crossing a page gets the controls for its new side', () => {
-  const root = document.createElement('div');
-  document.body.appendChild(root);
-  const held = [trace(200, 'a'), trace(201, 'b')];
-  renderSession(root, 'm1', session({ frames: held, gap: { count: 100 } }), noop);
-  const tail = root.querySelector('.trace-tail') as HTMLElement;
-  expect(tail.querySelector('[data-expand-some]')).toBeNull();
-  renderSession(root, 'm1', session({ frames: [held[1]!, trace(202, 'c')], gap: { count: 101 } }), noop);
-  expect(tail.querySelector('[data-expand-some]')?.textContent).toBe('Load 100 more');
-  expect(tail.querySelector('[data-expand-all]')?.textContent).toBe('Load all 101');
+function historyMessage(seq: number): Frame {
+  return { ...trace(seq, ''),
+    body: { type: 'assistant', message: { content: [{ type: 'text', text: `record-${seq}` }] } } };
+}
+
+// The cache can hold a hole when it is opened: records produced while the
+// phone was away longer than the relay's ring, or across a daemon restart.
+// Only the newest contiguous run is drawn at open, so scrolling up reads the
+// hole from the store instead of drawing its two sides as neighbours.
+test('a hole already cached at open is not drawn as adjacent and is read when scrolling up', async () => {
+  const readHistoryPage = vi.fn(async () => ({ kind: 'unavailable' as const }));
+  const win = new ResidentHistoryWindow({ historyBounds: () => ({ floor: 1, newest: 11 }), readHistoryPage },
+    'trace/m1', 'm1', () => {});
+  const tail = document.createElement('div');
+  document.body.appendChild(tail);
+  const state = session({ frames: [1, 2, 3, 10, 11].map(historyMessage), approvals: new Map() });
+  win.render(tail, state, noop as unknown as Handlers);
+  const drawn = (tail.textContent ?? '').match(/record-\d+/g);
+  expect(drawn).toEqual(['record-10', 'record-11']);
+
+  Object.defineProperties(tail, {
+    clientHeight: { value: 200, configurable: true }, scrollHeight: { value: 2_000, configurable: true },
+  });
+  positionHistoryRows(tail);
+  for (const top of [300, 0]) {
+    tail.scrollTop = top;
+    tail.dispatchEvent(new Event('scroll'));
+  }
+  await vi.waitFor(() => expect(readHistoryPage).toHaveBeenCalled());
+  const [channel, from, to] = readHistoryPage.mock.calls[0] as unknown as [string, number, number];
+  expect(channel).toBe('trace/m1');
+  expect(from).toBeLessThanOrEqual(4);
+  expect(to).toBe(10);
+  win.close();
+});
+
+test.each(['link drop', 'jump to newest'])('a resident reply held at the edge handles %s', async (event) => {
+  let answer!: (page: HistoryPage) => void;
+  const readHistoryPage = vi.fn(() => new Promise<HistoryPage>((resolve) => { answer = resolve; }));
+  let link = true;
+  const tail = document.createElement('div');
+  document.body.append(tail);
+  const state = session({ frames: [101, 102].map(historyMessage), approvals: new Map() });
+  const draw = () => win.render(tail, state, noop as unknown as Handlers);
+  const win = new ResidentHistoryWindow({
+    historyBounds: () => link ? { floor: 1, newest: 102 } : undefined,
+    readHistoryPage,
+  }, 'trace/m1', 'm1', draw);
+  const scroll = (top: number) => {
+    tail.scrollTop = top;
+    tail.dispatchEvent(new Event('scroll'));
+  };
+  try {
+    draw();
+    Object.defineProperties(tail, {
+      clientHeight: { value: 100 }, scrollHeight: { value: 300 },
+    });
+    positionHistoryRows(tail);
+    scroll(100);
+    scroll(0);
+    await vi.waitFor(() => expect(readHistoryPage).toHaveBeenCalledTimes(1));
+    const earliest = tail.querySelector('[data-history-row="101:0"]')!;
+    earliest.getBoundingClientRect = () => {
+      const prepended = tail.querySelector('[data-history-row="1:0"]') !== null;
+      return DOMRect.fromRect({ y: (prepended ? 60_000 : 10) - tail.scrollTop, height: 40 });
+    };
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    scroll(-10);
+    const frames = Array.from({ length: 100 }, (_, i) => historyMessage(i + 1));
+    answer({ kind: 'page', correlated: true, frames, last: frames.at(-1)! });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(tail.querySelector('[data-history-row="1:0"]')).toBeNull();
+    expect(readHistoryPage).toHaveBeenCalledTimes(1);
+    if (event === 'jump to newest') win.jumpToNewest();
+    else link = false;
+    scroll(0);
+    tail.dispatchEvent(new Event('scrollend'));
+    vi.advanceTimersByTime(150);
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(!!tail.querySelector('[data-history-row="1:0"]')).toBe(event === 'link drop');
+    expect(readHistoryPage).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+    win.close();
+    tail.remove();
+  }
+});
+
+test('a late resident reply cannot evict readable rows or advance the older cursor', async () => {
+  let answer!: (page: HistoryPage) => void;
+  const readHistoryPage = vi.fn((_channel: string, _from: number, _to: number) =>
+    new Promise<HistoryPage>((resolve) => { answer = resolve; }));
+  const tail = document.createElement('div');
+  document.body.append(tail);
+  const state = session({ frames: Array.from({ length: 300 }, (_, i) => historyMessage(i + 201)), approvals: new Map() });
+  const draw = () => win.render(tail, state, noop as unknown as Handlers);
+  const win = new ResidentHistoryWindow({
+    historyBounds: () => ({ floor: 1, newest: 500 }), readHistoryPage,
+  }, 'trace/m1', 'm1', draw);
+  const keys = () => Array.from(tail.querySelectorAll('[data-history-row]'),
+    (row) => row.getAttribute('data-history-row'));
+  const scroll = (top: number) => {
+    tail.scrollTop = top;
+    tail.dispatchEvent(new Event('scroll'));
+  };
+  try {
+    draw();
+    Object.defineProperties(tail, {
+      clientHeight: { value: 100 }, scrollHeight: { value: 12_000 },
+    });
+    const opening = keys();
+    expect(opening).toHaveLength(300);
+    expect(opening.at(-1)).toBe('500:0');
+    positionHistoryRows(tail);
+    scroll(11_900);
+    scroll(0);
+    await vi.waitFor(() => expect(readHistoryPage).toHaveBeenCalledTimes(1));
+    expect(readHistoryPage.mock.calls[0]?.slice(0, 3)).toEqual(['trace/m1', 101, 201]);
+
+    tail.scrollTop = 11_900;
+    const frames = Array.from({ length: 100 }, (_, i) => historyMessage(i + 101));
+    answer({ kind: 'page', correlated: true, frames, last: frames.at(-1)! });
+    await vi.waitFor(() => expect(tail.querySelector('[data-history-status]')).toBeNull());
+    expect(keys()).toEqual(opening);
+
+    tail.scrollTop = 0;
+    draw();
+    await Promise.resolve();
+    expect(readHistoryPage).toHaveBeenCalledTimes(1);
+    scroll(1);
+    scroll(0);
+    await vi.waitFor(() => expect(readHistoryPage).toHaveBeenCalledTimes(2));
+    expect(readHistoryPage.mock.calls[1]?.slice(0, 3)).toEqual(['trace/m1', 101, 201]);
+  } finally {
+    win.close();
+    tail.remove();
+  }
 });

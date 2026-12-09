@@ -97,10 +97,11 @@ export function generateDeployKey(): DeployKeyPair {
  * `saveDeployKey` uses IndexedDB structured cloning, which rejects functions. */
 export async function wrapDeployKey(
   signPriv: Uint8Array, pin: string, onProgress?: (fraction: number) => void,
+  cost: ArgonOpts = DEPLOY_ARGON2_OPTS,
 ): Promise<WrappedKey> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const argon2 = { ...DEPLOY_ARGON2_OPTS };
+  const argon2 = { ...cost };
   const derived = await argon2idAsync(pin, salt, onProgress ? { ...argon2, onProgress } : argon2);
   const ciphertext = chacha20poly1305(derived, nonce).encrypt(signPriv);
   return { salt: hex(salt), nonce: hex(nonce), ciphertext: b64(ciphertext), argon2 };

@@ -3,6 +3,418 @@
     "hi": 8799,
     "lo": 8600
   },
+  "diagnostics": {
+    "exemplars": {
+      "callback-gap": {
+        "activity": "scrolling",
+        "gap_ms": 220,
+        "kind": "callback-gap",
+        "t": 3000
+      },
+      "card": {
+        "card": "approval",
+        "change": "shown",
+        "kind": "card",
+        "request_id": "r1",
+        "t": 3600
+      },
+      "error": {
+        "bundle": "app.js",
+        "category": "type-error",
+        "column": 4,
+        "kind": "error",
+        "line": 10,
+        "t": 3800
+      },
+      "error-pdf": {
+        "category": "pdf",
+        "kind": "error",
+        "pdf_stage": "fatal",
+        "t": 3900
+      },
+      "focus": {
+        "cause": "rebuild",
+        "change": "lost",
+        "field": "data-chat",
+        "kind": "focus",
+        "t": 3200,
+        "text": "hello"
+      },
+      "history": {
+        "at": "m1",
+        "batch": 3,
+        "correction": -4,
+        "direction": "older",
+        "floor": false,
+        "kind": "history",
+        "newest": true,
+        "pane_no": 1,
+        "part": 2,
+        "phase": "committed",
+        "rows_added": 20,
+        "rows_removed": 0,
+        "seq": 812,
+        "since_ask_ms": 140,
+        "t": 2500
+      },
+      "lifecycle": {
+        "change": "pageshow-restored",
+        "kind": "lifecycle",
+        "t": 3400
+      },
+      "link": {
+        "change": "closed",
+        "code": 1006,
+        "kind": "link",
+        "t": 3500
+      },
+      "link-ack": {
+        "change": "ack",
+        "kind": "link",
+        "rtt_ms": 38,
+        "t": 3550
+      },
+      "piece": {
+        "dropped": {
+          "events": 0,
+          "pieces": 0
+        },
+        "events": [
+          {
+            "browser": "safari",
+            "browser_major": 18,
+            "build": "tunel-shell-under-test",
+            "display": "home-screen",
+            "dpr_pct": 300,
+            "format_messages": true,
+            "kind": "start",
+            "screen_h": 896,
+            "screen_w": 414,
+            "t": 0,
+            "thinking_animation": false,
+            "viewport_h": 780,
+            "viewport_w": 414
+          },
+          {
+            "at": "m1",
+            "height": 4800,
+            "kind": "scroll",
+            "pane": "resident",
+            "pane_no": 1,
+            "t": 1200,
+            "top": -12,
+            "viewport": 700
+          },
+          {
+            "at": "m1",
+            "batch": 3,
+            "correction": -4,
+            "direction": "older",
+            "floor": false,
+            "kind": "history",
+            "newest": true,
+            "pane_no": 1,
+            "part": 2,
+            "phase": "committed",
+            "rows_added": 20,
+            "rows_removed": 0,
+            "seq": 812,
+            "since_ask_ms": 140,
+            "t": 2500
+          },
+          {
+            "activity": "scrolling",
+            "gap_ms": 220,
+            "kind": "callback-gap",
+            "t": 3000
+          },
+          {
+            "acted": true,
+            "at": "m1",
+            "control": "data-send",
+            "gesture": 7,
+            "kind": "touch",
+            "phase": "end",
+            "t": 3100
+          },
+          {
+            "at": "notes.md",
+            "kind": "pinch",
+            "moves": 1,
+            "phase": "cancel",
+            "ratio_pct": 104,
+            "t": 3150
+          },
+          {
+            "cause": "rebuild",
+            "change": "lost",
+            "field": "data-chat",
+            "kind": "focus",
+            "t": 3200,
+            "text": "hello"
+          },
+          {
+            "height": 520,
+            "kind": "viewport",
+            "offset_top": 0,
+            "scale_pct": 100,
+            "t": 3300,
+            "trigger": "resize"
+          },
+          {
+            "change": "pageshow-restored",
+            "kind": "lifecycle",
+            "t": 3400
+          },
+          {
+            "change": "closed",
+            "code": 1006,
+            "kind": "link",
+            "t": 3500
+          },
+          {
+            "card": "approval",
+            "change": "shown",
+            "kind": "card",
+            "request_id": "r1",
+            "t": 3600
+          },
+          {
+            "change": "ack",
+            "kind": "link",
+            "rtt_ms": 38,
+            "t": 3550
+          },
+          {
+            "height": 900,
+            "kind": "scroll",
+            "pane": "file",
+            "pane_no": 2,
+            "t": 1300,
+            "top": 0,
+            "viewport": 700
+          },
+          {
+            "at": "m1",
+            "correction": 0,
+            "kind": "render",
+            "pane_no": 1,
+            "reason": "history",
+            "rows": 40,
+            "t": 3700
+          },
+          {
+            "bundle": "app.js",
+            "category": "type-error",
+            "column": 4,
+            "kind": "error",
+            "line": 10,
+            "t": 3800
+          },
+          {
+            "category": "pdf",
+            "kind": "error",
+            "pdf_stage": "fatal",
+            "t": 3900
+          }
+        ],
+        "last": true,
+        "piece": 0,
+        "recording": "0123456789abcdef0123456789abcdef",
+        "schema": 1,
+        "segment": 0
+      },
+      "pinch": {
+        "at": "notes.md",
+        "kind": "pinch",
+        "moves": 1,
+        "phase": "cancel",
+        "ratio_pct": 104,
+        "t": 3150
+      },
+      "render": {
+        "at": "m1",
+        "correction": 0,
+        "kind": "render",
+        "pane_no": 1,
+        "reason": "history",
+        "rows": 40,
+        "t": 3700
+      },
+      "scroll": {
+        "at": "m1",
+        "height": 4800,
+        "kind": "scroll",
+        "pane": "resident",
+        "pane_no": 1,
+        "t": 1200,
+        "top": -12,
+        "viewport": 700
+      },
+      "scroll-minimal": {
+        "height": 900,
+        "kind": "scroll",
+        "pane": "file",
+        "pane_no": 2,
+        "t": 1300,
+        "top": 0,
+        "viewport": 700
+      },
+      "start": {
+        "browser": "safari",
+        "browser_major": 18,
+        "build": "tunel-shell-under-test",
+        "display": "home-screen",
+        "dpr_pct": 300,
+        "format_messages": true,
+        "kind": "start",
+        "screen_h": 896,
+        "screen_w": 414,
+        "t": 0,
+        "thinking_animation": false,
+        "viewport_h": 780,
+        "viewport_w": 414
+      },
+      "touch": {
+        "acted": true,
+        "at": "m1",
+        "control": "data-send",
+        "gesture": 7,
+        "kind": "touch",
+        "phase": "end",
+        "t": 3100
+      },
+      "viewport": {
+        "height": 520,
+        "kind": "viewport",
+        "offset_top": 0,
+        "scale_pct": 100,
+        "t": 3300,
+        "trigger": "resize"
+      }
+    },
+    "gap_ms": 50,
+    "max_px": 10000000,
+    "max_string_bytes": 16384,
+    "max_t_ms": 86400000,
+    "older_server_refusal": "clients may not send 'diagnostics' frames",
+    "piece_frame_bytes": 49152,
+    "schema": 1,
+    "words": {
+      "activity": [
+        "scrolling",
+        "drawing"
+      ],
+      "browser": [
+        "safari",
+        "chrome",
+        "firefox",
+        "edge",
+        "other"
+      ],
+      "bundle": [
+        "app.js",
+        "editor.js"
+      ],
+      "card_change": [
+        "shown",
+        "answered",
+        "withdrawn",
+        "redrawn",
+        "removed"
+      ],
+      "card_kind": [
+        "approval",
+        "question",
+        "deploy",
+        "root",
+        "enroll",
+        "other"
+      ],
+      "direction": [
+        "older",
+        "newer"
+      ],
+      "display": [
+        "home-screen",
+        "browser"
+      ],
+      "error_category": [
+        "type-error",
+        "range-error",
+        "reference-error",
+        "syntax-error",
+        "rejection",
+        "pdf",
+        "unknown"
+      ],
+      "focus_cause": [
+        "rebuild",
+        "navigation"
+      ],
+      "focus_change": [
+        "gained",
+        "lost"
+      ],
+      "history_phase": [
+        "asked",
+        "read-sent",
+        "read-answered",
+        "committed",
+        "cancelled",
+        "edge",
+        "failed"
+      ],
+      "lifecycle_change": [
+        "visible",
+        "hidden",
+        "pageshow-new",
+        "pageshow-restored",
+        "pagehide",
+        "pagehide-persisted",
+        "controller-changed",
+        "reload"
+      ],
+      "link_change": [
+        "opened",
+        "closed",
+        "resumed",
+        "ack"
+      ],
+      "pane": [
+        "resident",
+        "subagent",
+        "found",
+        "file"
+      ],
+      "pdf_stage": [
+        "ready",
+        "rendered",
+        "fatal"
+      ],
+      "render_reason": [
+        "frame",
+        "history",
+        "navigation",
+        "preference",
+        "resize",
+        "other"
+      ],
+      "touch_phase": [
+        "start",
+        "end",
+        "cancel"
+      ],
+      "viewport_trigger": [
+        "resize",
+        "scroll",
+        "focus",
+        "visibility",
+        "pageshow",
+        "media-settled"
+      ]
+    }
+  },
   "edit_max_bytes": 4194304,
   "generator": "crates/proto/tests/constants.rs",
   "preview_max_bytes": 33554432,

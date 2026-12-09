@@ -7,6 +7,8 @@ import {
   deployFingerprint, DEPLOY_ARGON2_OPTS, type WrappedKey,
 } from '../src/deploy-identity.js';
 import { hex, b64 } from '../src/identity.js';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 
 // Several tests derive Argon2id twice. The 20s bound allows those derivations
 // to exceed Vitest’s 5s default while still bounding hangs.
@@ -39,8 +41,7 @@ test('a corrupted wrapped blob does not unwrap, even with the right PIN', async 
   expect(await unwrapDeployKey(corrupted, '4242')).toBeNull();
 }, SLOW);
 
-/** Truncation must return `null` at the unwrap boundary.
- * Mutation: remove the `try`/`catch` around the AEAD decrypt in
+/** Mutation: remove the `try`/`catch` around the AEAD decrypt in
  * `unwrapDeployKey`. Run: `chacha20poly1305(...).decrypt()` threw on a
  * ciphertext shorter than the tag length, and this test's `await` rejected
  * instead of resolving to `null`. The null assertion was never reached. */
@@ -149,6 +150,28 @@ test('deploySign produces a signature ed25519 verifies over the raw message byte
 test('deployInnerString matches proto::update::deploy_inner_string byte for byte', () => {
   expect(deployInnerString('req1', 'abc123', 5))
     .toBe('{"action":"tunel.deploy.inner/1","bundle_sha256":"abc123","request_id":"req1","serial":5}');
+});
+
+/** The phone side of the shared fixture the real updater verifies in
+ * `crates/tunel-updated/tests/verify.rs`. The fixture was produced once with
+ * this production code from a fixed test seed. Ed25519 is deterministic, so
+ * the code must still reproduce the recorded message, signature and
+ * fingerprint exactly; the Rust test verifies the same bytes through
+ * `verify_deploy` with the recorded key pinned.
+ * Mutations: `deploySign` signing `message + ' '`, and `deployInnerString`
+ * writing `"serial": ` with a space. Run: each failed this test, the first at
+ * the signature assertion and the second at the message assertion. Each also
+ * failed the one existing test for the same function. */
+test('deploySign reproduces the deploy signature the real updater verifies', () => {
+  const fixturePath = path.resolve(__dirname, '../../crates/tunel-updated/tests/fixtures/phone-deploy-signature.json');
+  const fixture = JSON.parse(readFileSync(fixturePath, 'utf8'));
+  const seed = Uint8Array.from(Buffer.from(fixture.seed_hex, 'hex'));
+  const signPub = ed25519.getPublicKey(seed);
+  expect(hex(signPub)).toBe(fixture.public_hex);
+  const inner = deployInnerString(fixture.request_id, fixture.bundle_sha256, fixture.serial);
+  expect(inner).toBe(fixture.inner);
+  expect(deploySign(seed, inner)).toBe(fixture.deploy_sig);
+  expect(deployFingerprint(signPub)).toBe(fixture.fingerprint);
 });
 
 /** The signed JSON must match serde_json’s compact alphabetical key order and

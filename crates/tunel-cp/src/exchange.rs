@@ -12,7 +12,6 @@ use std::sync::Mutex;
 
 const FILE_NAME: &str = "coordinator-exchanges.json";
 const FILE_VERSION: u16 = 1;
-pub const VERIFIED_TOOL_ORIGIN_VERSION: u16 = 1;
 pub const MAX_COORDINATOR_EXCHANGE_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_COORDINATOR_EXCHANGE_BINDINGS: usize = 4_096;
 pub const MAX_COORDINATOR_PARTICIPANT_TOMBSTONES: usize = 4_096;
@@ -85,36 +84,17 @@ impl CoordinatorPrincipal {
     }
 }
 
-/// The principal that may reply to an exchange. Native reply authority is bound
-/// to one native run and a versioned, verified per-agent tool origin.
+/// The principal that may reply to an exchange.
 ///
-/// An external caller cannot grant itself independent reply authority from an
-/// arbitrary model id:
-///
-/// ```compile_fail
-/// let _ = tunel_cp::exchange::ReplyPrincipal::independent("caller-chosen");
-/// ```
-///
-/// Nor can it assemble native authority from public identity fields:
+/// An external caller cannot grant itself reply authority from an arbitrary
+/// model id:
 ///
 /// ```compile_fail
-/// let _ = tunel_cp::exchange::ReplyPrincipal::native(
-///     tunel_cp::exchange::NativeReplyPrincipal {
-///         model_id: "native".into(), owner_id: "owner".into(),
-///         owner_epoch: "epoch".into(), native_agent_id: "agent".into(),
-///         run_generation: "run".into(), tool_origin: None,
-///     }
-/// );
+/// let _ = tunel_cp::exchange::ReplyPrincipal::from_authenticated_independent_shim("caller-chosen");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyPrincipal {
-    authority: ReplyAuthority,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReplyAuthority {
-    Independent { model_id: String },
-    Native(Box<NativeReplyPrincipal>),
+    model_id: String,
 }
 
 impl ReplyPrincipal {
@@ -127,149 +107,11 @@ impl ReplyPrincipal {
         if model_id.is_empty() {
             bail!("authenticated shim identity must not be empty");
         }
-        Ok(Self {
-            authority: ReplyAuthority::Independent { model_id },
-        })
+        Ok(Self { model_id })
     }
 
-    /// The adapter may call this only after validating the native tool origin
-    /// and the per-agent reply path correlated with it.
-    pub(crate) fn from_verified_native_origin(origin: VerifiedToolOrigin) -> anyhow::Result<Self> {
-        if !origin.is_well_formed() {
-            bail!("native reply requires a verified, versioned tool origin");
-        }
-        Ok(Self {
-            authority: ReplyAuthority::Native(Box::new(NativeReplyPrincipal {
-                model_id: origin.model_id.clone(),
-                owner_id: origin.owner_id.clone(),
-                owner_epoch: origin.owner_epoch.clone(),
-                native_agent_id: origin.native_agent_id.clone(),
-                run_generation: origin.run_generation.clone(),
-                tool_origin: origin,
-            })),
-        })
-    }
-
-    fn validates_recipient(&self, recipient_id: &str) -> bool {
-        match &self.authority {
-            ReplyAuthority::Independent { model_id } => model_id == recipient_id,
-            ReplyAuthority::Native(principal) => principal.validates_recipient(recipient_id),
-        }
-    }
-}
-
-/// The authenticated native actor, separate from its execution owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NativeReplyPrincipal {
-    model_id: String,
-    owner_id: String,
-    owner_epoch: String,
-    native_agent_id: String,
-    run_generation: String,
-    tool_origin: VerifiedToolOrigin,
-}
-
-impl NativeReplyPrincipal {
     fn validates_recipient(&self, recipient_id: &str) -> bool {
         self.model_id == recipient_id
-            && !self.owner_id.is_empty()
-            && !self.owner_epoch.is_empty()
-            && !self.native_agent_id.is_empty()
-            && !self.run_generation.is_empty()
-            && self.tool_origin.matches_principal(self)
-    }
-}
-
-/// Evidence that the request arrived through the native agent's own tool
-/// origin rather than an owner-wide relay.
-///
-/// The token deliberately does not implement `Deserialize`. The exchange
-/// registry stores it through a separate private type.
-///
-/// ```compile_fail
-/// let _: tunel_cp::exchange::VerifiedToolOrigin =
-///     serde_json::from_str(r#"{"version":1}"#).unwrap();
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedToolOrigin {
-    version: u16,
-    model_id: String,
-    owner_id: String,
-    owner_epoch: String,
-    native_agent_id: String,
-    run_generation: String,
-}
-
-impl VerifiedToolOrigin {
-    /// Only the in-process adapter calls this constructor, after it has
-    /// verified the native tool's per-agent origin and response path. A native
-    /// id supplied by a caller is not such a verification.
-    pub(crate) fn from_native_tool_adapter_origin(
-        version: u16,
-        model_id: impl Into<String>,
-        owner_id: impl Into<String>,
-        owner_epoch: impl Into<String>,
-        native_agent_id: impl Into<String>,
-        run_generation: impl Into<String>,
-    ) -> anyhow::Result<Self> {
-        let origin = Self {
-            version,
-            model_id: model_id.into(),
-            owner_id: owner_id.into(),
-            owner_epoch: owner_epoch.into(),
-            native_agent_id: native_agent_id.into(),
-            run_generation: run_generation.into(),
-        };
-        if !origin.is_well_formed() {
-            bail!("unsupported or incomplete verified native tool origin");
-        }
-        Ok(origin)
-    }
-
-    fn is_well_formed(&self) -> bool {
-        self.version == VERIFIED_TOOL_ORIGIN_VERSION
-            && !self.model_id.is_empty()
-            && !self.owner_id.is_empty()
-            && !self.owner_epoch.is_empty()
-            && !self.native_agent_id.is_empty()
-            && !self.run_generation.is_empty()
-    }
-
-    fn matches_principal(&self, principal: &NativeReplyPrincipal) -> bool {
-        let Ok(verified) = Self::from_native_tool_adapter_origin(
-            self.version,
-            self.model_id.clone(),
-            self.owner_id.clone(),
-            self.owner_epoch.clone(),
-            self.native_agent_id.clone(),
-            self.run_generation.clone(),
-        ) else {
-            return false;
-        };
-        verified.model_id == principal.model_id
-            && verified.owner_id == principal.owner_id
-            && verified.owner_epoch == principal.owner_epoch
-            && verified.native_agent_id == principal.native_agent_id
-            && verified.run_generation == principal.run_generation
-    }
-
-    #[cfg(feature = "testing")]
-    pub(crate) fn for_test(
-        version: u16,
-        model_id: impl Into<String>,
-        owner_id: impl Into<String>,
-        owner_epoch: impl Into<String>,
-        native_agent_id: impl Into<String>,
-        run_generation: impl Into<String>,
-    ) -> Self {
-        Self {
-            version,
-            model_id: model_id.into(),
-            owner_id: owner_id.into(),
-            owner_epoch: owner_epoch.into(),
-            native_agent_id: native_agent_id.into(),
-            run_generation: run_generation.into(),
-        }
     }
 }
 
@@ -348,6 +190,7 @@ impl PersistedExchangeBinding {
     }
 }
 
+/// Files on disk carry both the `kind` tag and the `native` content key, so both stay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -357,124 +200,26 @@ impl PersistedExchangeBinding {
 )]
 enum PersistedReplyPrincipal {
     Independent { model_id: String },
-    Native(Box<PersistedNativeReplyPrincipal>),
 }
 
 impl From<&ReplyPrincipal> for PersistedReplyPrincipal {
     fn from(principal: &ReplyPrincipal) -> Self {
-        match &principal.authority {
-            ReplyAuthority::Independent { model_id } => Self::Independent {
-                model_id: model_id.clone(),
-            },
-            ReplyAuthority::Native(principal) => Self::Native(Box::new(
-                PersistedNativeReplyPrincipal::from(principal.as_ref()),
-            )),
+        Self::Independent {
+            model_id: principal.model_id.clone(),
         }
     }
 }
 
 impl PersistedReplyPrincipal {
     fn to_principal(&self) -> anyhow::Result<ReplyPrincipal> {
-        match self {
-            Self::Independent { model_id } => {
-                ReplyPrincipal::from_authenticated_independent_shim(model_id.clone())
-            }
-            Self::Native(principal) => principal.to_principal(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PersistedNativeReplyPrincipal {
-    model_id: String,
-    owner_id: String,
-    owner_epoch: String,
-    native_agent_id: String,
-    run_generation: String,
-    tool_origin: Option<PersistedVerifiedToolOrigin>,
-}
-
-impl From<&NativeReplyPrincipal> for PersistedNativeReplyPrincipal {
-    fn from(principal: &NativeReplyPrincipal) -> Self {
-        Self {
-            model_id: principal.model_id.clone(),
-            owner_id: principal.owner_id.clone(),
-            owner_epoch: principal.owner_epoch.clone(),
-            native_agent_id: principal.native_agent_id.clone(),
-            run_generation: principal.run_generation.clone(),
-            tool_origin: Some(PersistedVerifiedToolOrigin::from(&principal.tool_origin)),
-        }
-    }
-}
-
-impl PersistedNativeReplyPrincipal {
-    fn to_principal(&self) -> anyhow::Result<ReplyPrincipal> {
-        let origin = self
-            .tool_origin
-            .as_ref()
-            .context("native exchange principal has no verified origin")?
-            .to_origin()?;
-        if self.model_id != origin.model_id
-            || self.owner_id != origin.owner_id
-            || self.owner_epoch != origin.owner_epoch
-            || self.native_agent_id != origin.native_agent_id
-            || self.run_generation != origin.run_generation
-        {
-            bail!("native exchange principal differs from its verified origin");
-        }
-        ReplyPrincipal::from_verified_native_origin(origin)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PersistedVerifiedToolOrigin {
-    version: u16,
-    model_id: String,
-    owner_id: String,
-    owner_epoch: String,
-    native_agent_id: String,
-    run_generation: String,
-}
-
-impl From<&VerifiedToolOrigin> for PersistedVerifiedToolOrigin {
-    fn from(origin: &VerifiedToolOrigin) -> Self {
-        Self {
-            version: origin.version,
-            model_id: origin.model_id.clone(),
-            owner_id: origin.owner_id.clone(),
-            owner_epoch: origin.owner_epoch.clone(),
-            native_agent_id: origin.native_agent_id.clone(),
-            run_generation: origin.run_generation.clone(),
-        }
-    }
-}
-
-impl PersistedVerifiedToolOrigin {
-    fn to_origin(&self) -> anyhow::Result<VerifiedToolOrigin> {
-        VerifiedToolOrigin::from_native_tool_adapter_origin(
-            self.version,
-            self.model_id.clone(),
-            self.owner_id.clone(),
-            self.owner_epoch.clone(),
-            self.native_agent_id.clone(),
-            self.run_generation.clone(),
-        )
+        let Self::Independent { model_id } = self;
+        ReplyPrincipal::from_authenticated_independent_shim(model_id.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ExchangeRegistry, ExchangeRegistryLimits, PersistedReplyPrincipal, ReplyPrincipal,
-    };
-
-    #[test]
-    fn native_principals_do_not_make_either_enum_large() {
-        assert!(std::mem::size_of::<ReplyPrincipal>() < 128);
-        assert!(std::mem::size_of::<PersistedReplyPrincipal>() < 128);
-    }
+    use super::{ExchangeRegistry, ExchangeRegistryLimits};
 
     #[test]
     fn batch_forget_capacity_is_checked_as_one_snapshot() {
@@ -692,9 +437,6 @@ impl ExchangeRegistry {
         Ok(binding.to_metadata())
     }
 
-    /// Removes every exchange that involves a forgotten resident, and records
-    /// the resident as forgotten. Repeating the call changes nothing and does
-    /// not rewrite an unchanged file.
     pub fn forget_participant(&mut self, model_id: &str) -> anyhow::Result<usize> {
         if model_id.is_empty() {
             bail!("participant id must not be empty");

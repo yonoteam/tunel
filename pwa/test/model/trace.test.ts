@@ -1,62 +1,8 @@
 import { test, expect } from 'vitest';
 import {
-  initialTrace, gapSeen, gapClosed, clearGap, expandGap, noteHarnessModel, gapFor,
+  initialTrace, noteHarnessModel,
   coordinatorOrigin, foldProjection,
 } from '../../src/model/trace.js';
-
-// Four captured traces showed a control heartbeat sequence jump hiding the
-// marker for 504 missing session records while `Conn` still tracked the gap.
-// Preserve gaps per channel on insertion as well as closure.
-test('a gap on another channel does not displace the one being read', () => {
-  const reading = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 504, count: 504 }).state;
-  const heartbeatJumped = gapSeen(reading, { channel: 'control', from: 11, to: 13, count: 3 }).state;
-  expect(gapFor(heartbeatJumped, 'trace/m1'))
-    .toEqual({ channel: 'trace/m1', from: 1, to: 504, count: 504 });
-});
-
-test('both channels keep their own gap', () => {
-  const reading = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 504, count: 504 }).state;
-  const both = gapSeen(reading, { channel: 'control', from: 11, to: 13, count: 3 }).state;
-  expect(gapFor(both, 'control')).toEqual({ channel: 'control', from: 11, to: 13, count: 3 });
-  expect(gapFor(both, 'trace/other')).toBeNull();
-});
-
-test('expanding reserves room before asking, and only for the page asked for', () => {
-  const seeded = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 900, count: 900 }).state;
-  const r = expandGap(seeded, 'trace/m1', 100);
-  expect(r.effects).toEqual([
-    { kind: 'reserve-cache', channel: 'trace/m1', count: 100 },
-    { kind: 'expand-gap', channel: 'trace/m1', limit: 100 },
-  ]);
-});
-
-test('a limit larger than the gap reserves only the gap', () => {
-  const seeded = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 10, count: 10 }).state;
-  expect(expandGap(seeded, 'trace/m1', 500).effects[0])
-    .toEqual({ kind: 'reserve-cache', channel: 'trace/m1', count: 10 });
-});
-
-test('a channel with no tracked gap asks anyway and reserves nothing', () => {
-  const r = expandGap(initialTrace, 'trace/other', 100);
-  expect(r.effects).toEqual([{ kind: 'expand-gap', channel: 'trace/other', limit: 100 }]);
-});
-
-test('gapClosed clears a matching gap', () => {
-  const seeded = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 10, count: 10 }).state;
-  const closed = gapClosed(seeded, 'trace/m1');
-  expect(gapFor(closed, 'trace/m1')).toBeNull();
-});
-
-test('gapClosed leaves a gap for a different channel alone', () => {
-  const seeded = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 10, count: 10 }).state;
-  const closed = gapClosed(seeded, 'trace/other');
-  expect(gapFor(closed, 'trace/m1')).toEqual({ channel: 'trace/m1', from: 1, to: 10, count: 10 });
-});
-
-test('clearGap clears unconditionally, regardless of channel', () => {
-  const seeded = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 10, count: 10 }).state;
-  expect(gapFor(clearGap(seeded), 'trace/m1')).toBeNull();
-});
 
 test('noteHarnessModel captures the model from a system/init record on a trace channel', () => {
   const s = noteHarnessModel(initialTrace, 'trace/m1', { type: 'system', subtype: 'init', model: 'claude-sonnet' });
@@ -81,12 +27,6 @@ test('noteHarnessModel ignores a non-string model field', () => {
 test('noteHarnessModel ignores non-object bodies', () => {
   const s = noteHarnessModel(initialTrace, 'trace/m1', null);
   expect(s.harnessModels.size).toBe(0);
-});
-
-test('a transition does not mutate its argument', () => {
-  const before = gapSeen(initialTrace, { channel: 'trace/m1', from: 1, to: 10, count: 10 }).state;
-  expandGap(before, 'trace/m1', 5);
-  expect(gapFor(before, 'trace/m1')).toEqual({ channel: 'trace/m1', from: 1, to: 10, count: 10 });
 });
 
 const coordinatorProjection = (

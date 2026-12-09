@@ -11,8 +11,8 @@ repository = "https://github.com/yonoteam/tunel"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-snow = "0.9"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+snow = "0.10"
+ed25519-dalek = "3"
 rand = "0.8"
 libc = "0.2"
 hex = "0.4"

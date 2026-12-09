@@ -65,7 +65,7 @@ runIf('path-links-codex', async () => {
     await phone.until('the folder picker is listing', () => phone.$('[data-launch-here]'));
     phone.tap('[data-dir="codex-path-links"] .rowhit');
     await phone.until('the existing folder is open', () => phone.$('[data-launch-here]')
-      && phone.$('[data-browse-path]')?.textContent?.includes('codex-path-links'));
+      && phone.$('[data-crumb][aria-current="page"]')?.textContent === 'codex-path-links');
     phone.typeInto('[data-resident-name]', 'codex-path-links');
     phone.tap('[data-harness="codex"]');
     phone.tap('[data-launch-here]');

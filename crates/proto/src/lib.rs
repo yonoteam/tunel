@@ -1,6 +1,8 @@
 pub mod action;
 pub mod app;
+pub mod cgroup;
 pub mod command;
+pub mod diagnostics;
 pub mod dictation;
 pub mod frame;
 pub mod freshness;

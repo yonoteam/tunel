@@ -16,12 +16,13 @@ one reader reads here, so read it before adding either.
 crates/proto/tests/vectors/
   README.md                     this file
   proto/                        written by crates/proto/tests/vectors.rs
-    envelope.json
-    signed-action.json
-    server-payload.json
+  proto-update/                 written by crates/proto/tests/update_vectors.rs
+  tunel-cp/                     written by crates/tunel-cp/tests/vectors.rs
 ```
 
 **One subdirectory per generator, named after the crate that writes it.** A
+second generator in the same crate adds a suffix (`proto-update`), and each
+generator names its directory in its own `OWNED_DIR` constant. A
 generator in another crate reaches this directory from its own manifest —
 `Path::new(env!("CARGO_MANIFEST_DIR")).join("../proto/tests/vectors/<crate>")` —
 rather than starting a second location. Everything on the wire is one protocol
@@ -33,17 +34,19 @@ is what catches a suite that was renamed or dropped and left a stale file behind
 — a stale file is read by the other language exactly as if it were current.
 No vector data is shared between generators: no index, no manifest, no
 ordering. Generators may share derivation code (`proto::testing::vectors`) but
-never data. A second generator in another crate adds a directory and touches
-nothing here.
+never data. A new generator adds a directory and a line to the listing above,
+and changes nothing else here.
 
 A reader finds its work by globbing `crates/proto/tests/vectors/*/*.json`. It
 must not hardcode the list.
 
 Regenerate with the owning generator's own command, printed in the failure
-message. For this directory:
+message:
 
 ```
-TUNEL_UPDATE_VECTORS=1 cargo test -p proto --test vectors
+TUNEL_UPDATE_VECTORS=1 cargo test -p proto --test vectors           # proto/
+TUNEL_UPDATE_VECTORS=1 cargo test -p proto --test update_vectors    # proto-update/
+TUNEL_UPDATE_VECTORS=1 cargo test -p tunel-cp --test vectors        # tunel-cp/
 ```
 
 Then read the diff. A change to it is a change to the protocol, and the point of
@@ -105,7 +108,8 @@ checking these in is that the diff is what review sees.
 - **`fault`** is optional and is the refusing side's **own** closed vocabulary
   (`missing_field`, `wrong_type`, `unknown_field`, `unknown_action`, `malformed`
   for a signed action, since those words travel into the operator's trace;
-  `malformed`, `empty`, `piece`, `wrong_kind`, `no_body` for a server body).
+  `malformed`, `empty`, `invalid`, `piece`, `wrong_kind`, `no_body` for a
+  server body).
   It is measured, never asserted. A side with no such vocabulary omits it, and a
   reader that does not have the concept ignores it.
 
@@ -175,6 +179,17 @@ regeneration — not an edit to a file.
   parsed value re-emits the same bytes. `crates/proto/tests/payload.rs` does.
 - **Ordering and duplicate keys**, except where the subject is `text`. A JSON
   value cannot express either.
+- **What a parser keeps, beyond its verdict, on the Rust side.** The
+  TypeScript reader adds two field-level checks over every exemplar it
+  accepts (`pwa/test/vectors.test.ts`, *field by field*): every value sent
+  must be in the parsed result under the same member name (or its camelCase
+  spelling), and every member the validator reads must be set by at least one
+  exemplar, since a field no exemplar sets gets no generated mutation. Each
+  exception is declared with its reason, and a declaration that stops applying
+  fails. A value the app moves to another name, or turns into a sentence, is
+  one of those declarations; two members with the same name and value can
+  still mask each other. Nothing compares Rust's retained fields: Rust's
+  reader is the type, and its exemplar is the type serialized.
 - **The kind an envelope declares.** The suites are separate: a server body is
   checked as a body, and which frame kinds may carry it is `shapes[…].kinds`,
   not an assertion.

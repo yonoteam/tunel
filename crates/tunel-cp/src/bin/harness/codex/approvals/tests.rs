@@ -6,7 +6,7 @@ type JsonMutation = (&'static str, fn(&mut Value));
 /// draws a random epoch per process (see [`request_key`]).
 const EPOCH: &str = "e0";
 
-/// Returns the card id for a server request id. Tests name the server's id
+/// Tests name the server's id
 /// and derive the card id here, so the epoch prefix is written in one place.
 fn keyed(server_id: &str) -> String {
     format!("{EPOCH}.{server_id}")
@@ -34,7 +34,6 @@ fn a_card_from_a_new_process_never_borrows_an_earlier_process_id() {
 fn a_card_keeps_one_id_for_as_long_as_the_process_holding_it_does() {
     // The previous test does not imply this one. The decision comes back
     // naming this id, so an id that varied per call would match no answer.
-    // The id is stable within a process and distinct across processes.
     let a = to_card(EPOCH, &json!(7), COMMAND_APPROVAL, &command_params());
     let b = to_card(EPOCH, &json!(7), COMMAND_APPROVAL, &command_params());
     assert_eq!(a.expect("a card").request_id, b.expect("a card").request_id);
@@ -72,7 +71,7 @@ fn the_epoch_never_travels_back_to_the_server() {
 /// undeliverable answers. Most tests check where an answer is filed, not
 /// which answers could not be filed.
 fn to_reply(method: &str, decision: &Decision, input: &Value) -> Value {
-    to_reply_reporting(method, decision, input).0
+    to_reply_reporting(method, decision, input, None).0
 }
 use crate::harness::HarnessSink;
 use std::io::Write;
@@ -135,7 +134,6 @@ impl Harnessed {
         self.written.0.lock().expect("recorder").clear();
     }
 
-    /// Removes and returns every message queued for the control plane.
     fn drain(&self) -> Vec<ShimToCp> {
         std::iter::from_fn(|| self.session.take_outbound()).collect()
     }
@@ -150,8 +148,6 @@ impl Harnessed {
             .collect()
     }
 
-    /// Delivers the operator's answer as the control plane sends it, in a
-    /// `CpToShim::ApprovalDecided` message.
     fn decide(&self, request_id: &str, decision: Decision, input: &Value) -> anyhow::Result<()> {
         self.session.deliver(&CpToShim::ApprovalDecided {
             request_id: request_id.to_string(),
@@ -228,7 +224,6 @@ fn question_params() -> Value {
     })
 }
 
-/// A session with one command approval request waiting for the operator.
 fn a_codex_session_with_a_pending_approval(request_id: &str) -> Harnessed {
     let h = a_codex_session_with_a_running_turn();
     h.session
@@ -530,6 +525,7 @@ fn a_note_with_no_answer_files_the_note_and_answers_nothing() {
             note: Some("neither — keep what is there".into()),
         },
         &req.input,
+        None,
     );
     assert_eq!(
         reply["answers"]["q1"]["answers"],
@@ -554,6 +550,7 @@ fn a_note_with_no_answer_answers_nothing_on_a_single_question_card() {
             note: Some("ask me tomorrow".into()),
         },
         &req.input,
+        None,
     );
     assert_eq!(
         reply["answers"]["q7"]["answers"],
@@ -827,7 +824,6 @@ fn a_note_reading_exactly_like_an_option_is_not_filed_as_a_choice() {
     );
     assert_eq!(reply["answers"]["q2"]["answers"], json!(["Later"]));
     assert_eq!(reply["answers"]["q3"]["answers"], json!(["On"]));
-    // The first question holds its answer followed by the marked note.
     // The option `SQLite` is one of the first question's options, so a note filed as a
     // choice would land here and read as the operator having picked both.
     let first = reply["answers"]["q1"]["answers"]
@@ -847,8 +843,6 @@ fn a_note_reading_exactly_like_an_option_is_not_filed_as_a_choice() {
     assert_eq!(first[1], json!(format!("{CODEX_NOTE_PREFIX}SQLite")));
 }
 
-/// Checks where the note is filed and how it is marked.
-///
 /// This response shape maps each question id to that question's answers and
 /// has no card-level field, so the note goes inside an answer list behind a
 /// prefix sentence saying what it is. The model reads that prefix and the
@@ -1329,6 +1323,48 @@ fn an_ordinary_message_raises_no_card() {
 }
 
 #[test]
+fn a_withheld_async_question_raises_no_card() {
+    // Moderation withheld the answer, so the operator must not be shown its
+    // question either: the card would carry the withheld words.
+    let h = a_codex_session_with_a_running_turn();
+    let mut item = async_question_item("call_1");
+    item["item"]["moderation"] = json!({
+        "moderated": true,
+        "display": { "version": 1, "mode": "block", "reason": { "kind": "cyber" } }
+    });
+    h.session.on_notification("item/completed", item);
+    let mut hidden = async_question_item("call_2");
+    hidden["item"]["moderation"] = json!({
+        "moderated": true,
+        "display": {
+            "version": 1, "mode": "hide",
+            "replacement": { "kind": "wellbeingPromptHelpline" }
+        }
+    });
+    h.session.on_notification("item/completed", hidden);
+    let msgs = h.drain();
+    assert!(
+        carded(&msgs).is_empty(),
+        "a withheld answer raised a card: {msgs:?}"
+    );
+}
+
+#[test]
+fn a_shown_moderated_async_question_still_becomes_a_card() {
+    let h = a_codex_session_with_a_running_turn();
+    let mut item = async_question_item("call_1");
+    item["item"]["moderation"] = json!({
+        "moderated": true,
+        "display": { "version": 1, "mode": "show", "trustedContacts": {} }
+    });
+    h.session.on_notification("item/completed", item);
+    let mut no_display = async_question_item("call_2");
+    no_display["item"]["moderation"] = json!({ "moderated": true, "display": null });
+    h.session.on_notification("item/completed", no_display);
+    assert_eq!(carded(&h.drain()).len(), 2);
+}
+
+#[test]
 fn an_answer_to_an_async_question_reaches_the_model_as_words() {
     // No server request is open for this question, so there is no id to
     // reply to. The answer is sent as the operator's message, steered into
@@ -1396,4 +1432,225 @@ fn a_dismissed_or_expired_async_question_sends_the_model_nothing() {
             .expect("the decision was taken");
         assert!(h.sent().is_empty(), "{decision:?} sent {:?}", h.sent());
     }
+}
+
+/// The params of an administrator-managed checkpoint, as Codex 0.172.0 sent
+/// them for a command a managed rule marks as needing a person. Ids, times and
+/// the working directory are replaced with neutral values. The rest is as
+/// captured.
+fn human_command_params() -> Value {
+    json!({
+        "kind": "humanCommand",
+        "threadId": "t-1",
+        "turnId": "turn-1",
+        "itemId": "exec-1",
+        "startedAtMs": 1,
+        "approvalId": "approval-1",
+        "environmentId": "local",
+        "reason": "`/bin/bash -lc 'echo tunel-human-probe'` requires human approval: A person must approve this probe command.",
+        "command": "/bin/bash -lc 'echo tunel-human-probe'",
+        "cwd": "/srv/project",
+        "commandActions": [{ "type": "unknown", "command": "echo tunel-human-probe" }],
+        "availableDecisions": ["accept", "decline", "cancel"]
+    })
+}
+
+fn human_reply(decision: &Decision, available: &[&str]) -> Value {
+    let human = HumanCheckpoint {
+        available: available.iter().map(|w| (*w).to_string()).collect(),
+    };
+    to_reply_reporting(COMMAND_APPROVAL, decision, &Value::Null, Some(&human)).0
+}
+
+#[test]
+fn a_human_command_card_offers_no_session_scope() {
+    // Codex accepts only a one-time decision for a managed checkpoint. A
+    // session-wide offer on the card would be a button the server refuses.
+    let req = to_card(EPOCH, &json!(0), COMMAND_APPROVAL, &human_command_params()).expect("a card");
+    assert_eq!(req.suggestions, Vec::<Value>::new());
+    assert_eq!(
+        req.reason.as_deref(),
+        Some(
+            "`/bin/bash -lc 'echo tunel-human-probe'` requires human approval: A person must \
+             approve this probe command."
+        )
+    );
+    assert_eq!(req.display_name, "Run a command");
+}
+
+#[test]
+fn an_ordinary_command_card_still_offers_the_session_scope() {
+    let mut params = human_command_params();
+    params["kind"] = json!("command");
+    let req = to_card(EPOCH, &json!(0), COMMAND_APPROVAL, &params).expect("a card");
+    assert_eq!(req.suggestions, vec![json!("acceptForSession")]);
+    let req = to_card(EPOCH, &json!(0), COMMAND_APPROVAL, &command_params()).expect("a card");
+    assert_eq!(
+        req.suggestions,
+        vec![json!("acceptForSession")],
+        "a request with no kind, as older servers send, lost its session offer"
+    );
+}
+
+#[test]
+fn human_command_replies() {
+    let all = ["accept", "decline", "cancel"];
+    let session = Decision::Allow {
+        suggestion: Some(json!("acceptForSession")),
+    };
+    let cases: [(&str, Decision, &[&str], &str); 5] = [
+        ("a session allow", session, &all, "accept"),
+        (
+            "a plain allow",
+            Decision::Allow { suggestion: None },
+            &all,
+            "accept",
+        ),
+        ("a decline", Decision::Declined, &all, "decline"),
+        ("an expiry", Decision::Expired, &all, "decline"),
+        (
+            "an expiry with no decline offered",
+            Decision::Expired,
+            &["accept", "cancel"],
+            "cancel",
+        ),
+    ];
+    for (what, decision, available, word) in cases {
+        assert_eq!(
+            human_reply(&decision, available),
+            json!({ "decision": word }),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_human_command_answered_twice_writes_one_reply() {
+    let h = a_codex_session_with_a_running_turn();
+    h.session
+        .on_server_request(json!(0), COMMAND_APPROVAL, human_command_params());
+    h.drain();
+    h.forget_what_was_sent();
+    h.decide(
+        &keyed("0"),
+        Decision::Allow { suggestion: None },
+        &Value::Null,
+    )
+    .expect("the first answer was carried");
+    assert!(
+        h.decide(&keyed("0"), Decision::Declined, &Value::Null)
+            .is_err(),
+        "a second answer was reported as delivered"
+    );
+    let replies: Vec<_> = h
+        .sent()
+        .into_iter()
+        .filter(|(kind, _)| kind == "reply")
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0].1["result"], json!({ "decision": "accept" }));
+}
+
+/// The card the shim raised for the captured checkpoint, put to a control
+/// plane, and the decision that control plane sends back to the shim for the
+/// device frame `device`. `None` for `device` lets the request expire instead.
+fn through_the_broker(params: Value, device: Option<Value>) -> Value {
+    use std::io::{BufRead, BufReader};
+    use tunel_cp::testing::{deliver_and_settle, CpBuilder};
+
+    let h = a_codex_session_with_a_running_turn();
+    h.session
+        .on_server_request(json!(0), COMMAND_APPROVAL, params);
+    let card = h
+        .drain()
+        .into_iter()
+        .find_map(|m| match m {
+            ShimToCp::ApprovalRequested { request, .. } => Some(*request),
+            _ => None,
+        })
+        .expect("the operator was asked");
+    let request_id = card.request_id.clone();
+
+    let cp = CpBuilder::new_temp();
+    cp.collect_link();
+    let mut shim = BufReader::new(cp.connect_shim("tunel-abcd"));
+    cp.on_approval_requested("tunel-abcd".into(), card)
+        .expect("recorded");
+    match device {
+        Some(mut payload) => {
+            payload["request_id"] = json!(request_id);
+            payload["issued_at"] = json!(proto::frame::now_ms());
+            let keys = proto::identity::Keys::generate();
+            let frame = proto::frame::Frame {
+                v: 1,
+                channel: "control".into(),
+                model_id: None,
+                seq: 0,
+                ts: 0,
+                kind: "approval_response".into(),
+                content_type: "application/json".into(),
+                body: Some(proto::identity::signed_body(&keys, &payload)),
+                blob_ref: None,
+                part: None,
+                parts: None,
+            };
+            deliver_and_settle(&cp.cp, "d1", frame);
+        }
+        None => {
+            cp.age_pending_approvals(tunel_cp::daemon::APPROVAL_EXPIRY + Duration::from_secs(1));
+            cp.sweep_expired_approvals();
+        }
+    }
+    shim.get_ref()
+        .set_read_timeout(Some(proto::testing::WAIT))
+        .expect("read timeout");
+    let mut line = String::new();
+    shim.read_line(&mut line)
+        .expect("the control plane wrote nothing to the resident");
+    let decided: CpToShim = serde_json::from_str(&line).expect("a message the shim reads");
+    let CpToShim::ApprovalDecided {
+        request_id: decided_id,
+        decision,
+        input,
+    } = decided
+    else {
+        panic!("expected a decision, got {decided:?}");
+    };
+    assert_eq!(decided_id, request_id);
+
+    h.forget_what_was_sent();
+    h.decide(&decided_id, decision, &input)
+        .expect("the decision was carried");
+    let sent = h.sent();
+    let (kind, reply) = sent.first().expect("a reply went back");
+    assert_eq!(kind, "reply", "{sent:?}");
+    assert_eq!(reply["id"], json!(0), "{sent:?}");
+    reply["result"].clone()
+}
+
+#[test]
+fn a_captured_human_command_reaches_the_wire_as_decided() {
+    // A device on an older build, or a stale card, can still return the
+    // session offer. The broker finds no such offer on this card, and the
+    // shim sends the one-time word Codex accepts.
+    let stale_session_allow = json!({
+        "action": "approval_response", "model_id": "tunel-abcd",
+        "decision": "allow", "suggestion": "acceptForSession", "nonce": "n1"
+    });
+    assert_eq!(
+        through_the_broker(human_command_params(), Some(stale_session_allow)),
+        json!({ "decision": "accept" })
+    );
+    assert_eq!(
+        through_the_broker(human_command_params(), None),
+        json!({ "decision": "decline" }),
+        "an expiry"
+    );
+    let mut no_decline = human_command_params();
+    no_decline["availableDecisions"] = json!(["accept", "cancel"]);
+    assert_eq!(
+        through_the_broker(no_decline, None),
+        json!({ "decision": "cancel" }),
+        "an expiry where decline is not offered"
+    );
 }

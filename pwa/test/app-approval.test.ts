@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
-// Verify the app sends the selected approval and applies the correlated reply to its
-// card. View tests alone cannot detect a disconnected handler. Mock `Conn` to deliver
-// acknowledgements directly and inspect the session renderer's state. Each mock send
+// View tests alone cannot detect a disconnected handler. Each mock send
 // returns a distinct nonce so correlation is exercised.
+
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
@@ -43,7 +42,7 @@ vi.mock('../src/conn.js', () => ({
       mocks.sent.push({ modelId, requestId, decision, nonce });
       return nonce;
     }
-    expandGap(): void {}
+    historyBounds(): undefined { return undefined; }
     dispose(): void {}
   },
 }));

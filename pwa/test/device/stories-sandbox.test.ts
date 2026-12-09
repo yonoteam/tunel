@@ -3,23 +3,30 @@
 // `Stack.refuseSandbox` switch rather than injected records. Rollback
 // rendering uses a stored record because no story reaches rollback. The
 // control-plane test checks production of that record.
-// Check sentence containment and full-screen geometry. Other rollback
-// reasons must retain their quieter evidence style. A pass is `confirmed
-// in simulator (WebKit, iPhone metrics)`, not `confirmed on device`.
+// Check sentence containment and full-screen geometry. A rollback reason
+// with no sentence sits closed behind the row's ▸ and reads there verbatim.
+// A pass is `confirmed in simulator (WebKit, iPhone metrics)`, not
+// `confirmed on device`.
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test, expect, afterEach } from 'vitest';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { channelFile } from '../walkthrough/server.js';
+import { GRANT_PHASE_PREVIEW } from '../../src/model/trace-words.js';
 
 afterEach(async () => { await teardownLiveDeviceStory(); });
 const runIf = test.runIf(deviceCanRun(deviceReady(), process.env.TUNEL_REQUIRE_DEVICE === '1'));
 
-// Use the 414×896 Home Screen viewport.
 const DEVICE = 'iPhone XR';
 const PHONE = { width: 414, height: 896 };
-// Keep an independent expected sentence so changing the app copy fails here too.
+/** The server's sandbox sentence, which no line on screen shows verbatim. */
 const SANDBOX = 'The sandbox on the server is missing or out of date. Run the installer again at the desk.';
+// Keep independent expected lines so changing the app's words fails here too.
+const LAUNCH_SANDBOX = 'reporter not started: the sandbox is missing or out of date. Run the installer again on the computer.';
+const STARTING = 'Starting reporter…';
+/** The app's own words for a pick-up the sandbox refused. */
+const PICK_UP_SANDBOX = 'Couldn’t pick it up. The sandbox is missing or out of date. Run the installer again on the computer.';
 const APP_FIXTURES = path.join(__dirname, '..', 'walkthrough', 'fixtures', 'apps');
 const OTHER_REASON = 'the previous authority could not be restored';
 
@@ -40,23 +47,12 @@ async function expectOnPhone(screen: Screen, selector: string, words: string = s
   return box;
 }
 
-async function textStyle(screen: Screen, selector: string): Promise<{ font: string; size: string; color: string }> {
-  return screen.page.locator(selector).first().evaluate((e) => {
-    const c = getComputedStyle(e);
-    return { font: c.fontFamily, size: c.fontSize, color: c.color };
-  });
-}
-
-// Match the injective channel-to-filename mapping used by `file_for` in
-// `crates/tunel-cp/src/store.rs`.
-function channelFile(traceDir: string, channel: string): string {
-  const flat = [...Buffer.from(channel)].map((b) => {
-    const c = String.fromCharCode(b);
-    return /[A-Za-z0-9_-]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
-  }).join('');
-  return path.join(traceDir, `${flat}.jsonl`);
-}
-
+/** Every disk sample, the control plane republishes its disk decision while
+ * it holds the disk-admission lock exclusively, until the proof file is
+ * synced. A launch or pick-up admitted in that window is refused for the
+ * disk before the sandbox is checked, and under IO load a tap lands in it.
+ * An app open is admitted the same way. The launch, pick-up and app stories hold the shared admission lease from before
+ * the tap until the answer is on screen (`Stack.holdDiskAdmissionLease`). */
 async function fillLaunch(screen: Screen, folder: string): Promise<void> {
   const page = screen.page;
   await page.locator('[data-new-resident]').tap();
@@ -71,12 +67,18 @@ runIf('launch-refused-sandbox-out-of-date: the launch picker says the sandbox is
     await screen.open();
     stack.refuseSandbox(true);
     await fillLaunch(screen, 'reporter');
-    await screen.page.locator('[data-create-launch]').tap();
-    const notice = screen.page.locator('[data-browse-notice]');
-    // Wait past the pending notice to measure the refusal.
-    await screen.waitFor(async () => (await notice.count()) > 0 && (await notice.innerText()) !== 'starting…',
-      'the launch to be answered', 30_000);
-    expect(await notice.innerText()).toBe(SANDBOX);
+    const release = await stack.holdDiskAdmissionLease();
+    try {
+      await screen.page.locator('[data-create-launch]').tap();
+      const notice = screen.page.locator('[data-browse-notice]');
+      // Wait past the progress line to measure the refusal.
+      await screen.waitFor(async () => (await notice.count()) > 0 && (await notice.innerText()) !== STARTING,
+        'the launch to be answered', 30_000);
+      expect(await notice.innerText()).toBe(LAUNCH_SANDBOX);
+    } finally {
+      await release();
+    }
+    expect(await screen.page.locator('body').innerText()).not.toContain(SANDBOX);
     // Measure the notice at its initial top position. Scrolling to a notice
     // replaced on every render could race its replacement.
     await expectOnPhone(screen, '[data-browse-notice]');
@@ -95,10 +97,15 @@ runIf('pick-up-refused-sandbox-out-of-date: a pick-up says the sandbox is missin
     await screen.waitForSelector('[data-pick-up]', 30_000);
 
     stack.refuseSandbox(true);
-    await page.locator('[data-pick-up]').tap();
     const line = '[data-resume-result="sandbox-unavailable"]';
-    await screen.waitForSelector(line, 30_000);
-    expect(await page.locator(`${line} .s-main`).innerText()).toBe(SANDBOX);
+    const release = await stack.holdDiskAdmissionLease();
+    try {
+      await page.locator('[data-pick-up]').tap();
+      await screen.waitForSelector(line, 30_000);
+    } finally {
+      await release();
+    }
+    expect(await page.locator(`${line} .s-main`).innerText()).toBe(PICK_UP_SANDBOX);
     await expectOnPhone(screen, line, `${line} .s-main`);
     console.log(`WebKit screenshot: ${await screen.shot('pick-up-refused-sandbox-out-of-date', { fullPage: false })}`);
   }, {}, { device: DEVICE });
@@ -120,10 +127,15 @@ runIf('app-refused-sandbox-out-of-date: an app open says the sandbox is missing 
     await screen.waitForSelector('[data-entry="tunel-app.toml"]');
 
     stack.refuseSandbox(true);
-    await screen.tap('tunel-app.toml');
     const line = '[data-app-status][data-app-state="refused"]';
-    await screen.waitForSelector(line, 45_000);
-    expect(await page.locator(line).innerText()).toBe(`The app's command could not be started. ${SANDBOX}`);
+    const release = await stack.holdDiskAdmissionLease();
+    try {
+      await screen.tap('tunel-app.toml');
+      await screen.waitForSelector(line, 45_000);
+    } finally {
+      await release();
+    }
+    expect(await page.locator(line).innerText()).toBe('The app’s command could not be started. The sandbox is missing or out of date. Run the installer again on the computer.');
     expect(await screen.count('iframe[data-app-frame]')).toBe(0);
     await expectOnPhone(screen, line, `${line} .s-main`);
     console.log(`WebKit screenshot: ${await screen.shot('app-refused-sandbox-out-of-date', { fullPage: false })}`);
@@ -169,7 +181,7 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     const approve = page.locator(`[data-approval="${requestId}"] [data-approve]`);
     await approve.scrollIntoViewIfNeeded();
     await approve.tap();
-    const reason = `[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"] [data-grant-reason]`;
+    const reason = `[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"][data-grant-reason]`;
     await screen.waitForSelector(reason, 30_000);
     const phase = `[data-grant-phase="awaiting-registration"][data-grant-operation="${operationId}"]`;
     const row = page.locator(phase).last();
@@ -182,12 +194,12 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     await screen.waitForScrollSettle('[data-tail]:not([hidden])');
     await screen.nextFrame();
     expect(await page.locator(measured).count()).toBe(1);
-    expect(await page.locator(`${measured} [data-grant-reason]`).innerText()).toBe(SANDBOX);
-    await expectOnPhone(screen, measured, `${measured} [data-grant-reason]`);
-    // The sandbox sentence must use the phase row's normal text style rather
-    // than the grey monospace used for diagnostic evidence.
-    expect(await textStyle(screen, `${measured} [data-grant-reason]`))
-      .toEqual(await textStyle(screen, `${measured} [data-grant-phase-copy]`));
+    // The app's own words for the server's sandbox sentence on a write access row.
+    const GRANT_SANDBOX = 'The sandbox is missing or out of date. Run the installer again on the computer.';
+    // The sandbox sentence follows the phase's own words beside the title.
+    expect(await page.locator(`${measured}[data-grant-reason] [data-record-preview]`).innerText())
+      .toBe(`${GRANT_PHASE_PREVIEW['awaiting-registration']} ${GRANT_SANDBOX}`);
+    await expectOnPhone(screen, measured, `${measured} [data-record-preview]`);
     console.log(`WebKit screenshot: ${await screen.shot('approval-replacement-sandbox-out-of-date', { fullPage: false })}`);
   }, { syntheticMcp: true }, { device: DEVICE });
 }, 180_000);
@@ -220,16 +232,27 @@ runIf('approval-rollback-sandbox-out-of-date: the rollback row reads its reason 
     await screen.page.locator(`[data-resident-open="${ownerId}"]`).tap();
     await screen.waitForText('before the rollback');
     const row = '[data-grant-phase="rolling-back"][data-grant-operation="sandbox-rollback"]';
-    const reason = `${row} [data-grant-reason]`;
+    const reason = `${row}[data-grant-reason] [data-record-preview]`;
     const other = '[data-grant-operation="other-rollback"]';
+    // The app's own words for the server's sandbox sentence on a write access row.
+    const GRANT_SANDBOX = 'The sandbox is missing or out of date. Run the installer again on the computer.';
     await screen.waitForSelector(reason);
-    await screen.waitForSelector(`${other} [data-grant-reason]`);
-    expect(await screen.page.locator(reason).innerText()).toBe(SANDBOX);
-    expect(await textStyle(screen, reason)).toEqual(await textStyle(screen, `${row} [data-grant-phase-copy]`));
-    const copy = await textStyle(screen, `${other} [data-grant-phase-copy]`);
-    const evidence = await textStyle(screen, `${other} [data-grant-reason]`);
-    expect(evidence.font, 'another reason keeps its monospace').not.toBe(copy.font);
-    expect(evidence.color, 'another reason keeps its quieter colour').not.toBe(copy.color);
+    await screen.waitForSelector(`details${other}`);
+    expect(await screen.page.locator(reason).innerText())
+      .toBe(`${GRANT_PHASE_PREVIEW['rolling-back']} ${GRANT_SANDBOX}`);
+    // A reason with no sentence is not beside the title: it is behind the
+    // bubble's ▸, closed until opened, and reads there verbatim.
+    expect(await screen.page.locator(`${other}[data-grant-reason]`).count()).toBe(0);
+    const otherUnfold = screen.page.locator(`details${other}`);
+    expect(await otherUnfold.evaluate((d) => (d as HTMLDetailsElement).open)).toBe(false);
+    expect(await screen.page.locator(`${other} [data-unfold-text]`).isVisible()).toBe(false);
+    await otherUnfold.locator('summary').tap();
+    await screen.waitForSelector(`details${other}[open]`);
+    expect(await screen.page.locator(`${other} [data-unfold-text]`).innerText()).toContain(OTHER_REASON);
+    await screen.page.locator(other).evaluate((r) => r.scrollIntoView({ block: 'center' }));
+    await screen.waitForScrollSettle('[data-tail]:not([hidden])');
+    await screen.nextFrame();
+    await expectOnPhone(screen, other, `${other} [data-unfold-text]`);
     await screen.page.locator(row).evaluate((r) => r.scrollIntoView({ block: 'center' }));
     await screen.waitForScrollSettle('[data-tail]:not([hidden])');
     await screen.nextFrame();

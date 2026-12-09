@@ -6,8 +6,8 @@
 // pending request rather than sign another.
 import { test, expect } from 'vitest';
 import type { AppEvent } from '../../src/model/app-model.js';
-import type { AppState, Effect } from '../../src/model/types.js';
-import { foldChecked, orderings } from '../helpers/orderings.js';
+import type { AppState } from '../../src/model/types.js';
+import { everyOrdering, orderings } from '../helpers/orderings.js';
 import { headerTreeRequest, headerTreeRequestWithOtherSheet } from '../helpers/tree-removal-state.js';
 
 const TREE_IDS = ['root', 'child'];
@@ -63,27 +63,8 @@ const EVENTS: Record<EventNo, { label: string; event: AppEvent }> = {
 const NUMBERS: readonly EventNo[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const SEQUENCES = orderings(NUMBERS, 4);
 
-type Check = (
-  before: AppState, after: AppState, effects: readonly Effect[], where: string, event: AppEvent,
-) => void;
-
-/** The helper counts checked steps across all start states so an unmet event guard
- *  cannot pass without assertions. */
-function everyOrdering(across: readonly EventNo[], check: Check): number {
-  let checked = 0;
-  for (const [name, start] of STARTS) {
-    for (const sequence of SEQUENCES) {
-      foldChecked(start, sequence.map((n) => EVENTS[n].event), (before, event, after, effects, step) => {
-        if (!across.includes(sequence[step]!)) return;
-        checked += 1;
-        const where = `from "${name}" after [${sequence.slice(0, step + 1)
-          .map((n) => EVENTS[n].label).join(', ')}]`;
-        check(before, after, effects, where, event);
-      });
-    }
-  }
-  return checked;
-}
+const eventOf = (n: EventNo): AppEvent => EVENTS[n].event;
+const labelOf = (n: EventNo): string => EVENTS[n].label;
 
 test('orderings enumerates every sequence of distinct items, in every order', () => {
   const small = orderings([1, 2, 3], 2);
@@ -95,7 +76,7 @@ test('orderings enumerates every sequence of distinct items, in every order', ()
 
 test('I1: an answer leaves another resident\'s sheet alone', () => {
   let guarded = 0;
-  everyOrdering([1, 2, 3], (before, after, _effects, where) => {
+  everyOrdering(STARTS, SEQUENCES, eventOf, labelOf, [1, 2, 3], (before, after, _effects, where) => {
     const sheet = before.removal.confirming;
     if (sheet === null || TREE_IDS.includes(sheet)) return;
     guarded += 1;
@@ -106,7 +87,7 @@ test('I1: an answer leaves another resident\'s sheet alone', () => {
 
 test('I2: a withdrawn tree closes only its own sheet', () => {
   let guarded = 0;
-  everyOrdering([1, 2, 3, 4, 5], (before, after, _effects, where) => {
+  everyOrdering(STARTS, SEQUENCES, eventOf, labelOf, [1, 2, 3, 4, 5], (before, after, _effects, where) => {
     const walk = before.removal.tree.tree;
     if (walk === undefined || after.removal.tree.tree !== undefined) return;
     const sheet = before.removal.confirming;
@@ -120,7 +101,7 @@ test('I2: a withdrawn tree closes only its own sheet', () => {
 
 test('I3: a pending signed request keeps its correlation across a generation change', () => {
   let guarded = 0;
-  everyOrdering([4, 5], (before, after, _effects, where) => {
+  everyOrdering(STARTS, SEQUENCES, eventOf, labelOf, [4, 5], (before, after, _effects, where) => {
     const request = before.removal.tree.request;
     if (request?.state !== 'pending') return;
     guarded += 1;
@@ -133,13 +114,12 @@ test('I3: a pending signed request keeps its correlation across a generation cha
 });
 
 test('I4: an answer under an unknown nonce changes nothing it could show', () => {
-  const checked = everyOrdering([3], (before, after, effects, where) => {
+  everyOrdering(STARTS, SEQUENCES, eventOf, labelOf, [3], (before, after, effects, where) => {
     expect(effects, where).toEqual([]);
     expect(after.removal, where).toEqual(before.removal);
     expect(after.bulkRemoval, where).toEqual(before.bulkRemoval);
     expect(after.finished, where).toEqual(before.finished);
   });
-  expect(checked).toBeGreaterThan(0);
 });
 
 // Activity-row preservation cannot be checked by this event set:
@@ -147,13 +127,12 @@ test('I4: an answer under an unknown nonce changes nothing it could show', () =>
 // row still passed that assertion. Checking that all effects name `root` or
 // `child` detects the erroneous removal without a redundant `other` check.
 test('I5: an answer\'s effects stay within its operation', () => {
-  const checked = everyOrdering([1, 2], (_before, _after, effects, where) => {
+  everyOrdering(STARTS, SEQUENCES, eventOf, labelOf, [1, 2], (_before, _after, effects, where) => {
     for (const effect of effects) {
       expect(effect.kind, where).toBe('forget-explorer-location');
       expect(TREE_IDS, where).toContain((effect as { modelId?: string }).modelId);
     }
   });
-  expect(checked).toBeGreaterThan(0);
 });
 
 function namesRoot(ids: ReadonlyMap<string, readonly string[]>): boolean {
@@ -163,7 +142,7 @@ function namesRoot(ids: ReadonlyMap<string, readonly string[]>): boolean {
 test('I6: no second signed removal leaves while one naming the root is out', () => {
   let guarded = 0;
   let tapAfterWalkGone = 0;
-  everyOrdering(NUMBERS, (before, _after, effects, where, event) => {
+  everyOrdering(STARTS, SEQUENCES, eventOf, labelOf, NUMBERS, (before, _after, effects, where, event) => {
     if (!namesRoot(before.pendingHeaderRemovalIds)) return;
     guarded += 1;
     if (event.kind === 'ui-forget' && before.removal.tree.tree === undefined) tapAfterWalkGone += 1;
@@ -181,7 +160,7 @@ test('I6: no second signed removal leaves while one naming the root is out', () 
 test('I7: the answer to a header removal reaches its sheet, whatever happened to the walk', () => {
   let guarded = 0;
   let walkGone = 0;
-  everyOrdering([1, 2, 11], (before, after, _effects, where, event) => {
+  everyOrdering(STARTS, SEQUENCES, eventOf, labelOf, [1, 2, 11], (before, after, _effects, where, event) => {
     if (!before.pendingHeaderRemovalIds.has('n1')) return;
     const sheet = before.removal.confirming;
     if (sheet !== null && sheet !== 'root') return;

@@ -45,7 +45,6 @@ pub enum Hello {
 }
 
 impl Hello {
-    /// The protocol version this client says it speaks.
     pub fn version(&self) -> u16 {
         match self {
             Hello::Pair { v } | Hello::Resume { v } | Hello::PairRequest { v } => *v,
@@ -145,6 +144,11 @@ pub enum ClientMsg {
         /// middle of a record and the next request must name the part.
         #[serde(default)]
         from_part: u32,
+        /// Chosen by the client and echoed on the [`ServerMsg::History`] that
+        /// answers this request, so a late answer to an abandoned request can
+        /// be told from the current one. Never used for routing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rid: Option<u64>,
     },
     SetPushSubscription {
         subscription: String,
@@ -157,7 +161,6 @@ pub enum ServerMsg {
     Paired {
         device_id: String,
     },
-    /// A `pair_request` was refused, with a word from [`PairRefusal`].
     PairRefused {
         reason: PairRefusal,
     },
@@ -172,9 +175,12 @@ pub enum ServerMsg {
     History {
         channel: String,
         frames: Vec<Frame>,
+        /// The `rid` of the [`ClientMsg::RangeRequest`] this answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rid: Option<u64>,
     },
     /// Sent after a store-served tail for `channel` has been relayed in full:
-    /// the gap marker, if any, and every record precede this message.
+    /// the `replay_gap`, if any, and every record precede this message.
     ///
     /// Sent even when the tail was empty, because otherwise an empty
     /// channel's answer reaches the phone as no message at all, which cannot

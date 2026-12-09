@@ -3,6 +3,19 @@ use proto::push::{NotifyKind, PushKind};
 use proto::wire::{ClientMsg, Hello, ServerMsg};
 
 #[test]
+fn notify_accepts_old_payloads_and_preserves_a_name() {
+    let old = serde_json::json!({
+        "op": "notify", "device_id": null, "model_id": "m1", "kind": "approval_requested"
+    });
+    let decoded: CpToTun = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), old);
+    let mut named = old;
+    named["name"] = "Garden".into();
+    let decoded: CpToTun = serde_json::from_value(named.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), named);
+}
+
+#[test]
 fn tagged_json_shapes_are_stable() {
     let s = serde_json::to_string(&ClientMsg::Subscribe {
         channel: "trace/m1".into(),
@@ -24,6 +37,7 @@ fn tagged_json_shapes_are_stable() {
         device_id: None,
         model_id: Some("m1".into()),
         kind: NotifyKind::from_word("approval_pending"),
+        name: None,
     };
     let n = serde_json::to_string(&unrecognised).unwrap();
     assert_eq!(
@@ -36,6 +50,7 @@ fn tagged_json_shapes_are_stable() {
         device_id: None,
         model_id: None,
         kind: PushKind::TraceStoreFailed.into(),
+        name: None,
     })
     .unwrap();
     assert_eq!(
@@ -189,6 +204,36 @@ fn a_range_request_defaults_to_the_start_of_its_first_record() {
     }
 }
 
+/// A request id is optional both ways: a peer that predates it writes the old
+/// shape byte for byte and reads a message without it as `None`.
+#[test]
+fn a_range_request_id_is_echoed_on_history_and_absent_from_the_old_shapes() {
+    let old_request =
+        r#"{"op":"range_request","channel":"trace/m1","from_seq":2,"to_seq":9,"from_part":0}"#;
+    let old_history = r#"{"op":"history","channel":"trace/m1","frames":[]}"#;
+    for (old, with_rid) in [
+        (
+            old_request,
+            r#"{"op":"range_request","channel":"trace/m1","from_seq":2,"to_seq":9,"from_part":0,"rid":7}"#,
+        ),
+        (
+            old_history,
+            r#"{"op":"history","channel":"trace/m1","frames":[],"rid":7}"#,
+        ),
+    ] {
+        for json in [old, with_rid] {
+            let client = serde_json::from_str::<ClientMsg>(json);
+            let server = serde_json::from_str::<ServerMsg>(json);
+            let back = match (client, server) {
+                (Ok(m), _) => serde_json::to_string(&m).unwrap(),
+                (_, Ok(m)) => serde_json::to_string(&m).unwrap(),
+                (Err(e), _) => panic!("{json} did not parse: {e}"),
+            };
+            assert_eq!(back, json);
+        }
+    }
+}
+
 /// An enrolled device's app is not updated with the server, and an app built
 /// before the `tail` field existed sends a subscribe without it. That
 /// subscribe must still request the whole channel, not an empty one.
@@ -301,5 +346,204 @@ fn pair_request_hello_states_only_a_version_and_its_refusals_are_a_closed_list()
             serde_json::to_string(&msg).unwrap(),
             format!(r#"{{"op":"pair_refused","reason":"{}"}}"#, r.as_wire())
         );
+    }
+}
+
+fn link_frame() -> proto::frame::Frame {
+    proto::frame::Frame {
+        v: proto::frame::PROTO_V,
+        channel: "control".into(),
+        model_id: Some("m1".into()),
+        seq: 4,
+        ts: 1,
+        kind: "read".into(),
+        content_type: "application/json".into(),
+        body: Some(serde_json::json!({ "nonce": "n1" })),
+        blob_ref: None,
+        part: None,
+        parts: None,
+    }
+}
+
+/// The position of each daemon-link message, with no catch-all arm, so a new
+/// variant fails to compile here until it has an exemplar below.
+fn cp_to_tun_position(m: &CpToTun) -> usize {
+    match m {
+        CpToTun::Deliver { .. } => 0,
+        CpToTun::History { .. } => 1,
+        CpToTun::Tail { .. } => 2,
+        CpToTun::Direct { .. } => 3,
+        CpToTun::PreviewMinted { .. } => 4,
+        CpToTun::AppReady { .. } => 5,
+        CpToTun::AppRefused { .. } => 6,
+        CpToTun::AppStopped { .. } => 7,
+        CpToTun::Notify { .. } => 8,
+    }
+}
+
+fn tun_to_cp_position(m: &TunToCp) -> usize {
+    match m {
+        TunToCp::Inbound { .. } => 0,
+        TunToCp::RangeRequest { .. } => 1,
+        TunToCp::TailRequest { .. } => 2,
+        TunToCp::OpenApp { .. } => 3,
+        TunToCp::CloseApp { .. } => 4,
+        TunToCp::ConnectionGone { .. } => 5,
+        TunToCp::AppRelayFailed { .. } => 6,
+        TunToCp::Refused { .. } => 7,
+    }
+}
+
+fn every_cp_to_tun() -> Vec<CpToTun> {
+    vec![
+        CpToTun::Deliver {
+            channel: "trace/m1".into(),
+            frame: link_frame(),
+        },
+        CpToTun::History {
+            device_id: "d1".into(),
+            channel: "trace/m1".into(),
+            frames: vec![link_frame()],
+            ask: 9,
+        },
+        CpToTun::Tail {
+            device_id: "d1".into(),
+            channel: "trace/m1".into(),
+            frames: vec![link_frame()],
+            missing_from: 1,
+            missing_to: 3,
+            ask: 9,
+        },
+        CpToTun::Direct {
+            device_id: "d1".into(),
+            frame: link_frame(),
+        },
+        CpToTun::PreviewMinted {
+            device_id: "d1".into(),
+            model_id: "m1".into(),
+            token: "ab".repeat(32),
+            kind: proto::payload::PREVIEW_KIND_PDF.into(),
+            nonce: Some("n1".into()),
+            native: None,
+        },
+        CpToTun::AppReady {
+            device_id: "d1".into(),
+            conn: 2,
+            nonce: Some("n1".into()),
+            model_id: "m1".into(),
+            path: "site".into(),
+            name: "Site".into(),
+            port: 9000,
+            started: true,
+            manifest: Some(false),
+        },
+        CpToTun::AppRefused {
+            device_id: "d1".into(),
+            conn: 2,
+            nonce: Some("n1".into()),
+            model_id: "m1".into(),
+            path: "site".into(),
+            reason: proto::app::AppRefusal::NotReady,
+            detail: Some("detail".into()),
+        },
+        CpToTun::AppStopped { port: 9000 },
+        CpToTun::Notify {
+            device_id: Some("d1".into()),
+            model_id: Some("m1".into()),
+            kind: PushKind::TraceStoreFailed.into(),
+            name: Some("Garden".into()),
+        },
+    ]
+}
+
+fn every_tun_to_cp() -> Vec<TunToCp> {
+    vec![
+        TunToCp::Inbound {
+            device_id: "d1".into(),
+            frame: link_frame(),
+        },
+        TunToCp::RangeRequest {
+            device_id: "d1".into(),
+            channel: "trace/m1".into(),
+            from_seq: 1,
+            to_seq: 3,
+            from_part: 0,
+            ask: 9,
+        },
+        TunToCp::TailRequest {
+            device_id: "d1".into(),
+            channel: "trace/m1".into(),
+            after_seq: 0,
+            tail: 3,
+            ask: 9,
+        },
+        TunToCp::OpenApp {
+            device_id: "d1".into(),
+            conn: 2,
+            frame: link_frame(),
+            tunel_origin: "https://10.7.0.1:8443".into(),
+        },
+        TunToCp::CloseApp {
+            device_id: "d1".into(),
+            conn: 2,
+            frame: link_frame(),
+        },
+        TunToCp::ConnectionGone { conn: 2 },
+        TunToCp::AppRelayFailed {
+            port: 9000,
+            reason: proto::app::AppRefusal::PortUnavailable,
+        },
+        TunToCp::Refused {
+            device_id: "d1".into(),
+            command: proto::link::RefusedCommand::ALL[0],
+            reason: proto::link::RefusalReason::ALL[0],
+            model_id: Some("m1".into()),
+            nonce: Some("n1".into()),
+        },
+    ]
+}
+
+/// Add a field this build does not define to the message and to every frame
+/// it carries, as a newer daemon on the other end of the link would.
+fn with_fields_from_a_newer_peer(mut value: serde_json::Value) -> serde_json::Value {
+    let object = value.as_object_mut().unwrap();
+    for frame in object
+        .iter_mut()
+        .filter(|(key, _)| *key == "frame" || *key == "frames")
+        .flat_map(|(_, v)| match v {
+            serde_json::Value::Array(frames) => frames.iter_mut().collect::<Vec<_>>(),
+            one => vec![one],
+        })
+    {
+        frame["added_by_a_newer_peer"] = serde_json::json!({ "nested": [1, 2] });
+    }
+    object.insert("added_by_a_newer_peer".into(), serde_json::json!("word"));
+    value
+}
+
+/// The two daemons are deployed together, but the control plane restarts
+/// before `tunneld` in a deploy and either can be older for a while. A line
+/// either cannot parse is dropped with a warning, so a field added to a link
+/// message must never make the other side drop the whole message. Every
+/// variant, in both directions, still reads the fields it knows.
+#[test]
+fn every_daemon_link_message_accepts_fields_it_does_not_define() {
+    let cp_to_tun = every_cp_to_tun();
+    let positions: Vec<usize> = cp_to_tun.iter().map(cp_to_tun_position).collect();
+    assert_eq!(positions, (0..positions.len()).collect::<Vec<_>>());
+    for msg in cp_to_tun {
+        let grown = with_fields_from_a_newer_peer(serde_json::to_value(&msg).unwrap());
+        let read: CpToTun = serde_json::from_value(grown.clone())
+            .unwrap_or_else(|e| panic!("{grown} was refused: {e}"));
+        assert_eq!(read, msg, "{grown}");
+    }
+    let tun_to_cp = every_tun_to_cp();
+    let positions: Vec<usize> = tun_to_cp.iter().map(tun_to_cp_position).collect();
+    assert_eq!(positions, (0..positions.len()).collect::<Vec<_>>());
+    for msg in tun_to_cp {
+        let grown = with_fields_from_a_newer_peer(serde_json::to_value(&msg).unwrap());
+        let read: TunToCp = serde_json::from_value(grown.clone())
+            .unwrap_or_else(|e| panic!("{grown} was refused: {e}"));
+        assert_eq!(read, msg, "{grown}");
     }
 }

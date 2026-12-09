@@ -31,15 +31,16 @@ export function nativeCancellationEvent(
   return { ...s, nativeCancellations };
 }
 
-/** Each lifecycle map stores one request per resident. A `pending`
- * event replaces its entry. Reject answers and timeouts only if a different
+/** Each lifecycle map stores one request per resident. A `pending` or
+ * `not-sent` event replaces its entry: a request that never left the phone
+ * is the newest word. Reject answers and timeouts only if a different
  * nonce is stored, preventing late outcomes from overwriting newer requests.
  *
  * Accept an answer with no stored entry: stop and resume clear each other’s
  * entries, but their eventual answers still apply. Dropping `resumed` after
  * a stop cleared its entry could leave "Stopped." on a running session. */
 function ownsEntry(e: { state: string; nonce: string }, stored: { nonce?: string } | undefined): boolean {
-  return e.state === 'pending' || stored?.nonce === undefined || stored.nonce === e.nonce;
+  return e.state === 'pending' || e.state === 'not-sent' || stored?.nonce === undefined || stored.nonce === e.nonce;
 }
 
 /** The transition keeps one compaction outcome per resident because the sheet can
@@ -105,6 +106,15 @@ export function stopEvent(s: LifecycleState, e: Extract<ConnEvent, { kind: 'stop
   return { ...s, stops, resumes };
 }
 
+/** Remove the stop line carrying this nonce, whichever id it is stored under:
+ * a native child's line is stored under its owner. A newer stop has another
+ * nonce, so an older timer never removes it. */
+export function expireStop(s: LifecycleState, nonce: string): LifecycleState {
+  const stops = new Map(s.stops);
+  for (const [id, stop] of s.stops) if (stop.nonce === nonce) stops.delete(id);
+  return stops.size === s.stops.size ? s : { ...s, stops };
+}
+
 /** The resume transition clears the stop result only on `resumed`. A pending or failed
  * resume has not invalidated it. Retaining "Stopped." after a successful
  * resume would falsely report a running session as stopped. */
@@ -154,7 +164,7 @@ export function launchRequested(s: LifecycleState, nonce: string, name: string |
   return { ...s, pendingLaunchNonce: nonce, pendingLaunchName: name };
 }
 
-/** The transition clears the pending launch nonce and name. The caller decides when a launch
+/** The caller decides when a launch
  * has settled through `LaunchAction.terminal`. */
 export function launchSettled(s: LifecycleState): LifecycleState {
   return { ...s, pendingLaunchNonce: null, pendingLaunchName: null };

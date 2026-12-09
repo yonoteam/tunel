@@ -24,6 +24,12 @@ pub(crate) struct Pending<T> {
 pub(crate) struct PendingOutcomes<T> {
     deadline: Duration,
     entries: Mutex<HashMap<String, Pending<T>>>,
+    /// Requests past the deadline whose outcome is still accepted, as
+    /// resident id to nonce. A compaction can outlast its deadline, and the
+    /// phone keeps showing it in progress after `Unanswered`. One per
+    /// resident, replaced by that resident's next request, so the map is
+    /// bounded by the residents that have had one.
+    late: Mutex<HashMap<String, String>>,
 }
 
 impl<T> PendingOutcomes<T> {
@@ -31,10 +37,12 @@ impl<T> PendingOutcomes<T> {
         Self {
             deadline,
             entries: Mutex::new(HashMap::new()),
+            late: Mutex::new(HashMap::new()),
         }
     }
 
     pub(crate) fn insert(&self, nonce: &str, model_id: &str, value: T, now: u64) {
+        self.late.lock().expect("late outcomes").remove(model_id);
         self.entries.lock().expect("pending outcomes").insert(
             nonce.to_string(),
             Pending {
@@ -62,6 +70,28 @@ impl<T> PendingOutcomes<T> {
             .collect()
     }
 
+    /// [`Self::take_expired`], remembering each expired request as late so
+    /// [`Self::take_late`] still accepts its outcome.
+    pub(crate) fn take_expired_keeping_late(&self, now: u64) -> Vec<(String, Pending<T>)> {
+        let expired = self.take_expired(now);
+        let mut late = self.late.lock().expect("late outcomes");
+        for (nonce, pending) in &expired {
+            late.insert(pending.model_id.clone(), nonce.clone());
+        }
+        expired
+    }
+
+    /// Whether `nonce` is the resident's late request, forgetting it if so:
+    /// a late outcome is accepted once.
+    pub(crate) fn take_late(&self, model_id: &str, nonce: &str) -> bool {
+        let mut late = self.late.lock().expect("late outcomes");
+        if late.get(model_id).map(String::as_str) != Some(nonce) {
+            return false;
+        }
+        late.remove(model_id);
+        true
+    }
+
     #[cfg(feature = "testing")]
     pub(crate) fn age(&self, by: Duration) {
         let mut pending = self.entries.lock().expect("pending outcomes");
@@ -72,16 +102,15 @@ impl<T> PendingOutcomes<T> {
 }
 
 impl Cp {
-    /// Publishes an `Unanswered` outcome for every compact whose deadline has
-    /// passed.
-    ///
-    /// The result is `Unanswered`, never `Failed`, because no compaction was
-    /// attempted. The likeliest cause is a resident whose shim predates the
-    /// instruction and drops it without a reply, so the sentence the phone
-    /// shows for this result tells the operator to stop and start the session
-    /// rather than reporting a failed compaction.
+    /// The result is `Unanswered`, never `Failed`: as far as this daemon can
+    /// tell, nothing has failed. A long compaction can still be running, so
+    /// the request is kept as late and its outcome, when the harness sends
+    /// one, is still published. The phone keeps the request in progress
+    /// until then, or until the resident stops.
     pub(crate) fn sweep_expired_compacts(&self) {
-        let expired = self.pending_compacts.take_expired(proto::frame::now_ms());
+        let expired = self
+            .pending_compacts
+            .take_expired_keeping_late(proto::frame::now_ms());
         for (nonce, pending) in expired {
             if let Err(err) = self.publish(commands::frame_for_compact_ack(
                 &pending.model_id,
@@ -102,8 +131,6 @@ impl Cp {
         self.pending_compacts.age(by);
     }
 
-    /// Records a compact as awaiting its outcome, and sends it to the shim.
-    ///
     /// Only the shim can answer `busy`, because the registry records when a
     /// turn *ended* and no state outside the shim records that one began.
     pub(crate) fn send_compact_to_resident(
@@ -117,9 +144,6 @@ impl Cp {
         self.send_holding_pending(&self.pending_compacts, model_id, nonce, (), &msg)
     }
 
-    /// Publishes an `Unanswered` outcome for every model switch whose
-    /// deadline has passed.
-    ///
     /// The result is `Unanswered`, never `Failed`, for the reason given on
     /// `sweep_expired_compacts`: as far as this daemon can tell, no switch was
     /// attempted. The likeliest cause is a resident whose shim predates the
@@ -155,9 +179,6 @@ impl Cp {
         self.pending_harness_models.age(by);
     }
 
-    /// Records a model switch as awaiting its outcome, and sends it to the
-    /// shim.
-    ///
     /// The model is stored with the nonce because the outcome carries only the
     /// nonce. Once a harness reports that it accepted the switch, the record's
     /// model is written from the value stored here.
@@ -206,11 +227,12 @@ impl Cp {
         }
     }
 
-    // The outcome is matched to the pending compact by its nonce. An outcome
-    // whose nonce is not pending publishes nothing. It is either a duplicate
-    // of an outcome already published or an answer to a compact this daemon
-    // never sent, and a second ack would reach the phone as a new outcome
-    // for a sheet that is already closed.
+    // The outcome is matched to the pending compact by its nonce, or to the
+    // resident's late one, which the deadline acked `Unanswered` while the
+    // harness went on compacting. Any other outcome publishes nothing. It is
+    // either a duplicate of an outcome already published or an answer to a
+    // compact this daemon never sent, and a second ack would reach the phone
+    // as a new outcome for a sheet that is already closed.
     pub(super) fn on_compact_outcome(
         &self,
         model_id: String,
@@ -219,8 +241,9 @@ impl Cp {
         busy: bool,
         detail: Option<String>,
     ) {
-        let known = self.pending_compacts.take(&nonce);
-        if known.is_some() {
+        let known = self.pending_compacts.take(&nonce).is_some()
+            || self.pending_compacts.take_late(&model_id, &nonce);
+        if known {
             let result = if ok {
                 proto::payload::CompactResult::Compacted
             } else if busy {

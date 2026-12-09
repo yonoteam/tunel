@@ -79,6 +79,37 @@ fn a_model_this_harness_hides_is_never_offered_to_the_operator() {
 }
 
 #[test]
+fn codex_publishes_entries_equal_to_its_ids() {
+    // A Codex model is named by its id on the phone, as before the names
+    // existed, so each entry's id, label and resolved model are that id.
+    let s = a_session_with_no_running_turn("t-1");
+    s.on_reply_to_model_list(json!({
+        "data": [
+            { "id": "gpt-5.6-sol", "displayName": "GPT-5.6-Sol" },
+            { "id": "gpt-5.6-terra", "displayName": "GPT-5.6-Terra" },
+        ]
+    }));
+    let entries = s
+        .drain_messages()
+        .into_iter()
+        .filter_map(|msg| match msg {
+            ShimToCp::HarnessModelState { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .next_back()
+        .expect("a state was published");
+    let expected: Vec<proto::payload::HarnessModelEntry> = ["gpt-5.6-sol", "gpt-5.6-terra"]
+        .iter()
+        .map(|id| proto::payload::HarnessModelEntry {
+            id: id.to_string(),
+            label: id.to_string(),
+            resolved: Some(id.to_string()),
+        })
+        .collect();
+    assert_eq!(entries, expected);
+}
+
+#[test]
 fn a_list_this_side_cannot_read_is_unreported_rather_than_empty() {
     // A list reported empty and a list never reported are different facts,
     // and the control plane shows a different sentence for each. Restarting
@@ -155,6 +186,9 @@ fn a_switch_while_a_turn_is_running_is_taken_and_not_refused() {
     let (method, params) = s.last_request();
     assert_eq!(method, "turn/steer");
     assert!(params.get("model").is_none(), "{params}");
+    // Operator text goes one message at a time, so the next waits for this
+    // steer's answer.
+    s.on_reply_to_last(json!({}));
 
     s.on_notification(
         "turn/completed",

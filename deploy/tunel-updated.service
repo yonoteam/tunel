@@ -23,7 +23,7 @@ ExecStart=/usr/local/bin/tunel-updated run --operator __OPERATOR__ --pwa-dir __P
 Restart=on-failure
 RestartSec=2
 
-# Keep updater-created files private to root by default. The daemon binds
+# The daemon binds
 # sockets owner-only, then sets card.sock and stage.sock to their required
 # groups and modes after bind to grant their peers access.
 UMask=0077

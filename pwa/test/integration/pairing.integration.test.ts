@@ -5,6 +5,9 @@ import path from 'node:path';
 import 'fake-indexeddb/auto';
 import { Conn } from '../../src/conn.js';
 import { generateDeviceKeys } from '../../src/identity.js';
+import { PROTO_V, type Frame } from '../../src/wire.js';
+import { ResidentHistorySource } from '../../src/model/resident-history-source.js';
+import { historyStatus } from '../../src/model/history.js';
 import { TraceCache } from '../../src/cache.js';
 import { wsTransport } from './ws-transport.js';
 import { crossStackBinaries } from '../helpers/cross-stack-binaries.js';
@@ -14,6 +17,10 @@ const BIN = crossStackBinaries.tunneld;
 const CPBIN = crossStackBinaries.controlPlane;
 const RESIDENT_BIN = crossStackBinaries.resident;
 const FAKE_CLAUDE = path.join(REPO, 'crates', 'tunel-cp', 'tests', 'fixtures', 'fake-claude.sh');
+const HISTORY_CHANNELS = ['trace/history-probe', 'native-unattributed/history-probe'];
+const HISTORY_LAST = 24;
+const HISTORY_CAP_BYTES = 4096;
+const tracePath = (channel: string) => path.join(dir, 'traces', `${channel.replace('/', '%2F')}.jsonl`);
 const run = existsSync(BIN) && existsSync(CPBIN) && existsSync(RESIDENT_BIN);
 
 let diagnosticFd: number;
@@ -81,6 +88,14 @@ beforeAll(async () => {
       free: 90 * 1024 ** 3 / 4096, block_size: 4096,
     }));
     const cpEnv = { ...process.env, TUNEL_TEST_ONLY_DISK_STATS: diskStats };
+    mkdirSync(path.join(dir, 'traces'));
+    for (const channel of HISTORY_CHANNELS) {
+      const records = Array.from({ length: HISTORY_LAST }, (_, i): Frame => ({
+        v: PROTO_V, channel, seq: i + 1, ts: i + 1, type: 'trace',
+        content_type: 'application/json', body: { text: 'history fixture '.repeat(30) },
+      }));
+      writeFileSync(tracePath(channel), records.map((record) => JSON.stringify(record) + '\n').join(''));
+    }
     const cpToml = path.join(dir, 'cp.toml');
     writeFileSync(cpToml, [
       `registry_path = ${JSON.stringify(path.join(dir, 'registry-residents.json'))}`,
@@ -90,6 +105,7 @@ beforeAll(async () => {
       `resident_bin = ${JSON.stringify(RESIDENT_BIN)}`,
       `claude_bin = ${JSON.stringify(FAKE_CLAUDE)}`,
       'heartbeat_ms = 200',
+      `trace_cap_bytes = ${HISTORY_CAP_BYTES}`,
     ].join('\n'));
     // Use `--no-systemd` to run residents as child processes without a unit
     // manager. A resident must produce the trace because the real control
@@ -141,7 +157,7 @@ test('pairing integration selects every binary from the gate-provided debug dire
   ]);
 });
 
-test.runIf(run)('pairs (PoP) and resumes against a live tunneld, then STOPs', async () => {
+test.runIf(run)('pairs and resumes against live daemons, reads front-pruned history, then STOPs', async () => {
   onTestFailed(reportDiagnostics);
   const keys = generateDeviceKeys();
   const cache = new TraceCache(64);
@@ -153,7 +169,7 @@ test.runIf(run)('pairs (PoP) and resumes against a live tunneld, then STOPs', as
   const state = await conn.pair(bundle);
   expect(state.deviceId).toBe(keys.deviceId);
 
-  const conn2 = new Conn({ keys, cache, connect: () => wsTransport(url) });
+  const conn2 = new Conn({ keys, cache, connect: () => wsTransport(url), rangeAnswerTimeoutMs: 3000 });
   const frames: unknown[] = [];
   const channel = `trace/${modelId}`;
   conn2.on((e) => { if (e.kind === 'frame' && e.frame.channel === channel) frames.push(e.frame.body); });
@@ -164,6 +180,38 @@ test.runIf(run)('pairs (PoP) and resumes against a live tunneld, then STOPs', as
   await vi.waitFor(() => expect(frames.length, JSON.stringify(frames)).toBeGreaterThan(0),
     { timeout: 5000, interval: 25 });
   expect(frames[0], JSON.stringify(frames)).toMatchObject({ type: 'system', subtype: 'init' });
+
+  for (const historyChannel of HISTORY_CHANNELS) {
+    const floor = await vi.waitFor(() => {
+      const lines = readFileSync(tracePath(historyChannel), 'utf8').trimEnd().split('\n');
+      const first = (JSON.parse(lines[0]!) as Frame).seq;
+      expect(first).toBeGreaterThan(1);
+      expect(first).toBeLessThan(HISTORY_LAST);
+      return first;
+    }, { timeout: 5000, interval: 25 });
+    conn2.subscribe(historyChannel, 'from-zero');
+    await vi.waitFor(() => {
+      expect(conn2.tailComplete(historyChannel)).toBe(true);
+      expect(cache.frames(historyChannel).map((frame) => frame.seq))
+        .toEqual(Array.from({ length: HISTORY_LAST - floor + 1 }, (_, index) => floor + index));
+    }, { timeout: 5000, interval: 25 });
+    const signal = new AbortController().signal;
+    const pruned = await conn2.readHistoryPage(historyChannel, 1, floor, 0, signal);
+    expect(pruned).toEqual({ kind: 'page', correlated: true, frames: [] });
+    const source = new ResidentHistorySource(conn2, historyChannel, () => ({ floor: 1, newest: HISTORY_LAST }));
+    const floorReply = await source.read({ direction: 'older', at: floor }, signal);
+    expect(floorReply).toEqual({ kind: 'edge', edge: 'floor', records: [] });
+    const waiting = { demand: null, newest: true, floor: false };
+    expect(historyStatus(waiting)).toBeNull();
+    expect(historyStatus({ ...waiting, floor: true })).toBe('Start of available history.');
+    const surviving = await conn2.readHistoryPage(historyChannel, 1, HISTORY_LAST + 1, 0, signal);
+    expect(surviving).toMatchObject({
+      kind: 'page', correlated: true,
+      frames: Array.from({ length: HISTORY_LAST - floor + 1 }, (_, index) => ({
+        channel: historyChannel, seq: floor + index,
+      })),
+    });
+  }
 
   conn2.subscribe('control', 'live');
   let acked = false;

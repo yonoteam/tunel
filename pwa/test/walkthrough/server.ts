@@ -86,8 +86,7 @@ export interface FakeAsrState {
   closed: string[];
 }
 
-/** Exchange one newline-delimited control message with the fake ASR peer.
- * Expose this helper for framing and failure tests. */
+/** Expose this helper for framing and failure tests. */
 export async function fakeAsrControl(
   socketPath: string,
   command: Record<string, unknown>,
@@ -129,6 +128,16 @@ export const TEST_TUNNEL_ADDRESS_BASE = '10.99.0.';
 /** The walkthrough skips without debug binaries, as the pairing integration
  * test does, unless the caller requires walkthrough prerequisites. */
 export const binariesBuilt = existsSync(TUNNELD) && existsSync(CP) && existsSync(RESIDENT);
+
+/** The store's file for `channel`, by the injective channel-to-filename
+ * mapping of `file_for` in `crates/tunel-cp/src/store.rs`. */
+export function channelFile(traceDir: string, channel: string): string {
+  const flat = [...Buffer.from(channel)].map((b) => {
+    const c = String.fromCharCode(b);
+    return /[A-Za-z0-9_-]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
+  }).join('');
+  return path.join(traceDir, `${flat}.jsonl`);
+}
 
 /** Scratch stays under the main repository to fit AF_UNIX path limits.
  * The checkout hash separates worktrees and the invocation ID prevents a
@@ -372,8 +381,7 @@ export function unclaimPort(port: number, dir: string = APP_PORT_CLAIMS): void {
   if (claimHolder(file) === process.pid) rmSync(file, { force: true });
 }
 
-/** Whether a live claim in `dir` holds the port. A claim from an exited
- * process holds nothing: `claimPort` takes it over. */
+/** A claim from an exited process holds nothing: `claimPort` takes it over. */
 function liveClaim(port: number, dir: string): boolean {
   const holder = claimHolder(path.join(dir, String(port)));
   return holder !== null && pidAlive(holder);
@@ -437,8 +445,6 @@ function overlaps(lo: number, hi: number, range: { lo: number; hi: number }): bo
   return lo <= range.hi && hi >= range.lo;
 }
 
-/** Claim both endpoints inclusively and probe public ports plus loopback
- * partners. Release the partial claim on any failure. */
 async function tryClaimAppRange(lo: number, hi: number, tunnelClaimDir: string): Promise<AppPortRange | null> {
   const claimed: number[] = [];
   let ok = true;
@@ -621,6 +627,7 @@ export interface Stack {
   /** Pair on load through the app's `#pair=` fragment. Each call mints a fresh
    * single-use token. Reusing a URL fails as unknown for the second device. */
   pairUrl(): string;
+  diagnosticsDir(): string;
   serverPubHex: string;
   /** Mint a fresh single-use token per device. */
   token(): string;
@@ -631,6 +638,11 @@ export interface Stack {
   /** The helper holds the publisher's exclusive lease to reproduce nonblocking admission
    * refusal without racing the sampler. Release resolves after the holder exits. */
   holdDiskPublicationLease(): Promise<() => Promise<void>>;
+  /** Hold the shared lease an admitted launch holds. A disk publication waits for
+   * it, so a launch or pick-up tapped while it is held reaches the checks after the
+   * disk check instead of meeting a publication in progress. Release resolves after
+   * the holder exits. */
+  holdDiskAdmissionLease(): Promise<() => Promise<void>>;
   /** Return fixed ASR metadata without PCM, context or text. */
   asrJournal(): FakeAsrJournalEntry[];
   /** Release the named accepted request, rather than the newest request. */
@@ -1031,7 +1043,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       // in its cgroup, so the default would refuse every control-plane link.
       'cp_peer_check = false',
       ...(opts.derivePreviewSocket ? [] : [`preview_socket = ${JSON.stringify(previewSocket)}`]),
-      // Retain shipped expiry windows unless overridden. Keep the key above
+      // Keep the key above
       // `[wg]` or TOML assigns it to that table and `deny_unknown_fields`
       // rejects the config.
       ...(opts.previewExpiryMs === undefined
@@ -1142,7 +1154,6 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       ...(opts.derivePreviewSocket ? [] : [`preview_socket = ${JSON.stringify(previewSocket)}`]),
       // Publish activity maps on a short heartbeat so stories need not wait seconds.
       'heartbeat_ms = 200',
-      // Retain the shipped store cap unless a story explicitly overrides it.
       ...(opts.traceCapBytes === undefined ? [] : [`trace_cap_bytes = ${opts.traceCapBytes}`]),
     ].join('\n'));
     mkdirSync(path.join(dir, 'work'), { recursive: true });
@@ -1177,6 +1188,29 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
     // is returned. Otherwise they retain bound sockets and about 50 MB for
     // a Node fixture, as observed after failed runs.
     const spawned: ChildProcess[] = [];
+    /** Disk-lease holders not yet released. `stop()` kills them, so a story
+     * that fails before releasing one, or while one still waits for the lock,
+     * leaves no process holding the stack's lock. */
+    const leaseHolders = new Set<ChildProcess>();
+    const holdDiskLease = async (mode: '--exclusive' | '--shared'): Promise<() => Promise<void>> => {
+      const holder = spawn('flock', [
+        mode, '--no-fork', `${adapterSocket}.disk-admission.lock`,
+        process.execPath, '-e',
+        'process.stdout.write("locked\\n"); process.stdin.once("data", () => process.exit(0));',
+      ]);
+      spawned.push(holder);
+      leaseHolders.add(holder);
+      holder.once('exit', () => leaseHolders.delete(holder));
+      await once(holder.stdout!, 'data');
+      let released = false;
+      return async () => {
+        if (released) return;
+        released = true;
+        const exited = once(holder, 'exit');
+        holder.stdin!.end('release');
+        await exited;
+      };
+    };
     try {
       // Establish ASR readiness before starting the control-plane dial loop.
       if (opts.asrMode) {
@@ -1389,6 +1423,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       const stack: Stack = {
         wsUrl: `ws://127.0.0.1:${wsPort}/ws`,
         httpsUrl,
+        diagnosticsDir: () => path.join(dir, 'diagnostics'),
         pairUrl(): string {
           const bundle = {
             token: this.token(),
@@ -1397,9 +1432,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
             wg_endpoint: '',
             wg_subnet_base: '',
           };
-          // Match the base64url encoding decoded by `b64urlDecode` in `store.ts`.
-          const b64 = Buffer.from(JSON.stringify(bundle), 'utf8').toString('base64');
-          const frag = b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+          const frag = Buffer.from(JSON.stringify(bundle), 'utf8').toString('base64url');
           return `${httpsUrl}/#pair=${frag}`;
         },
         serverPubHex,
@@ -1407,23 +1440,8 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         diskPublicationComplete(): boolean {
           return cp?.pid !== undefined && diskObservationPublished(adapterSocket, cp.pid);
         },
-        async holdDiskPublicationLease(): Promise<() => Promise<void>> {
-          const holder = spawn('flock', [
-            '--exclusive', '--no-fork', `${adapterSocket}.disk-admission.lock`,
-            process.execPath, '-e',
-            'process.stdout.write("locked\\n"); process.stdin.once("data", () => process.exit(0));',
-          ]);
-          spawned.push(holder);
-          await once(holder.stdout!, 'data');
-          let released = false;
-          return async () => {
-            if (released) return;
-            released = true;
-            const exited = once(holder, 'exit');
-            holder.stdin!.end('release');
-            await exited;
-          };
-        },
+        holdDiskPublicationLease: () => holdDiskLease('--exclusive'),
+        holdDiskAdmissionLease: () => holdDiskLease('--shared'),
         asrJournal(): FakeAsrJournalEntry[] {
           if (!existsSync(asrJournalPath)) return [];
           return readFileSync(asrJournalPath, 'utf8').split('\n').filter(Boolean)
@@ -1510,7 +1528,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
               if (e.kind !== 'frame' || e.frame.channel !== 'control' || e.frame.type !== 'chat_ack') return;
               const body = e.frame.body as { nonce?: string; delivered?: boolean; reason?: string };
               const wake = body.nonce === undefined ? undefined : chatAckWaiters.get(body.nonce);
-              if (!wake) return; // no pending send matches this nonce
+              if (!wake) return;
               chatAckWaiters.delete(body.nonce!);
               wake({ delivered: body.delivered === true, ...(typeof body.reason === 'string' ? { reason: body.reason } : {}) });
             });
@@ -1722,6 +1740,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
         appProcesses: () => liveAppProcesses(appChildren),
         stop(): void {
           for (const child of spawned) liveDaemons.delete(child);
+          for (const holder of leaseHolders) holder.kill('SIGKILL');
           // Apps have independent process groups and outlive the control plane,
           // so kill them separately.
           for (const app of liveAppProcesses(appChildren)) {

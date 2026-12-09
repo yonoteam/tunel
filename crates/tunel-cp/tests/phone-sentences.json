@@ -1,0 +1,49 @@
+{
+  "chat_undelivered": [
+    "session not connected. Try again.",
+    "busy. Try again.",
+    "native input generation is stale"
+  ],
+  "compact_delivery_failure": "Compacting may not have run. Try again.",
+  "generator": "crates/tunel-cp/tests/phone_sentences.rs",
+  "launch_refusals": [
+    "no folder chosen",
+    "This harness version can’t be a coordinator.",
+    "no folder is set up for launching",
+    "That folder is outside the allowed area.",
+    "folder can’t be used",
+    "folder missing",
+    "folder couldn’t be created",
+    "not a folder",
+    "name already in use",
+    "name too long",
+    "harness failed to start",
+    "Busy — try again.",
+    "Ollama works only with Codex",
+    "The sandbox on the server is missing or out of date. Run the installer again at the desk.",
+    "no model was chosen",
+    "Tunel could not establish the shared resident safety boundary. No resident was started.",
+    "A writable filesystem is at Tunel’s emergency reserve. No resident was started. Free space, then try again.",
+    "Tunel could not read the disk safety status. No resident was started. Try again shortly."
+  ],
+  "listing_errors": [
+    "that path is not inside this session's directory",
+    "there is nothing at that path",
+    "that directory could not be read",
+    "that session's directory could not be read"
+  ],
+  "regenerate": "TUNEL_UPDATE_PHONE_SENTENCES=1 cargo test -p tunel-cp --test phone_sentences",
+  "row_reasons": [
+    "Handoff failed — may still be running",
+    "Lost contact — may still be running",
+    "Never started",
+    "Never started",
+    "Ended unexpectedly",
+    "Still running",
+    "Handoff unconfirmed — stopped",
+    "stopped at a memory limit",
+    "Tunel stopped this resident because a writable filesystem reached its emergency reserve.",
+    "Ended before it could be verified"
+  ],
+  "sandbox": "The sandbox on the server is missing or out of date. Run the installer again at the desk."
+}

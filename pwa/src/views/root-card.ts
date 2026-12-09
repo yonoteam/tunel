@@ -1,6 +1,6 @@
 /**
- * Root commands require the deploy approval's slide and PIN. Declining takes
- * one tap. Reuse the card node across activity-map redraws to preserve typed
+ * Root commands require the deploy approval's slide and PIN. Declining is a
+ * red slide below the approve controls, as on the deploy card. Reuse the card node across activity-map redraws to preserve typed
  * PIN digits, the armed slider and the iOS keyboard.
  *
  * Render each argument through `displaySafe` to distinguish spaces, empty
@@ -8,8 +8,8 @@
  * not the escaped display text.
  */
 
-import { dismissible, el } from './parts.js';
-import { slideToConfirm } from './slider.js';
+import { dismissible, el, NO_DEPLOY_KEY, withToneIcon } from './parts.js';
+import { approvalControls } from './deploy.js';
 import type { Handlers } from './types.js';
 import { commandLine, folderLine, rootResultSentence, rootResultTone, ROOT_NOT_SENT } from '../model/root.js';
 import { rootCommandOf, type RootCard, type RootResult } from '../model/root.js';
@@ -30,20 +30,23 @@ export interface RootOverlayView {
   sessionName?: string;
 }
 
+/** What the card says once the PIN is accepted and the command is on its way. */
+export const ROOT_SENT_LINE = 'Sent. Waiting…';
+
 const SENTENCE = {
   consequence: 'Runs as root on this computer.',
-  decline: 'Decline',
+  decline: 'Slide to decline',
   slide: 'Slide to approve',
-  caption: 'Then enter the deploy PIN below',
+  caption: 'Then enter the deploy PIN.',
   submit: 'Confirm PIN and run',
   wrongPin: 'Wrong PIN. Try again.',
-  // Keep missing-key wording consistent with Settings.
-  noKey: 'No deploy key on this device.',
+  noKey: NO_DEPLOY_KEY,
   checking: 'Checking the PIN…',
+  sent: ROOT_SENT_LINE,
 };
 
 export function rootTitle(sessionName?: string): string {
-  return sessionName ? `${sessionName} asks to run as root` : 'A session asks to run as root';
+  return sessionName ? `${sessionName} asks to run as root` : 'A resident asks to run as root';
 }
 
 /** Only red results are dismissible, consistent with other cards. Return null
@@ -51,6 +54,7 @@ export function rootTitle(sessionName?: string): string {
 export function renderRootResult(r: RootResult, h?: Handlers): HTMLElement | null {
   const tone = rootResultTone(r);
   const banner = el('div', { className: `statusbanner ${tone}` });
+  withToneIcon(banner);
   banner.setAttribute('data-root-result', r.outcome);
   banner.setAttribute('data-root-request', r.request_id);
   banner.setAttribute('role', 'status');
@@ -62,34 +66,30 @@ export function renderRootResult(r: RootResult, h?: Handlers): HTMLElement | nul
   return kept;
 }
 
+type ApproveSection = HTMLElement & { refreshControls(): void };
+
 function approveSection(card: RootCard, h: Handlers): HTMLElement {
   // Sign the command snapshot displayed on this card, not a newer model value.
   const command = rootCommandOf(card);
-  const section = el('div', { className: 'deploycard-approve' });
+  const section = el('div', { className: 'deploycard-approve' }) as ApproveSection;
   section.setAttribute('data-root-approve-section', '');
 
-  const decline = el('button', { className: 'btn btn--wide' }, SENTENCE.decline) as HTMLButtonElement;
-  decline.type = 'button';
-  decline.setAttribute('data-root-decline', '');
-  decline.addEventListener('click', () => {
-    if (decline.disabled) return;
-    h.onRootDecline?.(command);
+  // Require a deliberate slide and PIN because approval runs a command as root.
+  const controls = approvalControls({
+    approveLabel: SENTENCE.slide, caption: SENTENCE.caption, slideClass: 'slider--deploy',
+    pinLabel: SENTENCE.submit, declineLabel: SENTENCE.decline,
+    onArmed: () => {
+      section.setAttribute('data-armed', 'true');
+      section.refreshControls();
+    },
+    onPinSubmit: (pin) => h.onRootApprove?.(command, pin),
+    onDecline: h.onRootDecline ? () => h.onRootDecline?.(command) : undefined,
+    attrs: { slide: 'data-root-slide', pin: 'data-root-pin', submit: 'data-root-submit', decline: 'data-root-decline' },
   });
+  const { slider, pinField, pinInput, decline } = controls;
+  section.refreshControls = () => refreshControls(section, controls);
 
-  const pinField = el('div', { className: 'field deploycard-pin-field' });
-  const pinInput = el('input') as HTMLInputElement;
-  pinInput.type = 'text';
-  pinInput.autocomplete = 'off';
-  // Match the deploy key's numeric PIN policy.
-  pinInput.setAttribute('inputmode', 'numeric');
-  pinInput.setAttribute('pattern', '[0-9]*');
-  pinInput.placeholder = 'PIN';
-  pinInput.setAttribute('data-root-pin', '');
-  pinInput.setAttribute('aria-label', 'Deploy PIN');
-  pinInput.disabled = true;
-  pinField.appendChild(pinInput);
-
-  const errorLine = el('div', { className: 'deploycard-pin-error' }, SENTENCE.wrongPin);
+  const errorLine = el('div', { className: 'field-error' }, SENTENCE.wrongPin);
   errorLine.setAttribute('data-root-pin-error', '');
   errorLine.setAttribute('role', 'status');
   errorLine.hidden = true;
@@ -99,66 +99,46 @@ function approveSection(card: RootCard, h: Handlers): HTMLElement {
   verifyingLine.setAttribute('role', 'status');
   verifyingLine.hidden = true;
 
-  const submit = el('button', { className: 'btn btn--accent btn--wide' }, SENTENCE.submit) as HTMLButtonElement;
-  submit.setAttribute('data-root-submit', '');
-  submit.disabled = true;
+  pinInput.addEventListener('input', () => section.refreshControls());
 
-  pinInput.addEventListener('input', () => {
-    const digits = pinInput.value.replace(/[^0-9]/g, '');
-    if (digits !== pinInput.value) pinInput.value = digits;
-    refreshControls(section);
-  });
-  submit.addEventListener('click', () => {
-    if (submit.disabled) return;
-    h.onRootApprove?.(command, pinInput.value);
-  });
-
-  // Require a deliberate slide and PIN because approval runs a command as root.
-  const slider = slideToConfirm({
-    label: SENTENCE.slide,
-    caption: SENTENCE.caption,
-    className: 'slider--deploy',
-    onConfirm: () => {
-      section.setAttribute('data-armed', 'true');
-      refreshControls(section);
-      pinInput.focus();
-    },
-  });
-  slider.setAttribute('data-root-slide', '');
-
-  const noKeyLine = el('div', { className: 'deploycard-pin-error' }, SENTENCE.noKey);
+  const noKeyLine = el('div', { className: 'field-error' }, SENTENCE.noKey);
   noKeyLine.setAttribute('data-root-no-key', '');
   noKeyLine.setAttribute('role', 'status');
   noKeyLine.hidden = true;
 
-  section.append(decline, slider, pinField, errorLine, noKeyLine, verifyingLine, submit);
+  section.append(slider, pinField, errorLine, noKeyLine, verifyingLine);
+  if (decline) section.append(decline);
+  section.refreshControls();
   return section;
 }
 
-function refreshControls(section: HTMLElement): void {
+/** Approve slider until slid, then the PIN box in its place; the decline
+ *  slider stays below and waits while a PIN is checked or an answer is
+ *  unacknowledged. */
+function refreshControls(section: HTMLElement, controls: ReturnType<typeof approvalControls>): void {
   const armed = section.getAttribute('data-armed') === 'true';
   const verifying = section.getAttribute('data-verifying') === 'true'
     || section.getAttribute('data-in-flight') === 'true';
-  const pinInput = section.querySelector('[data-root-pin]') as HTMLInputElement;
-  const submit = section.querySelector('[data-root-submit]') as HTMLButtonElement;
-  const decline = section.querySelector('[data-root-decline]') as HTMLButtonElement;
-  pinInput.disabled = !armed || verifying;
-  submit.disabled = !armed || verifying || pinInput.value.length === 0;
-  decline.disabled = verifying;
+  controls.refresh({
+    armed, approveMovable: !verifying,
+    pinEnabled: armed && !verifying,
+    submitEnabled: armed && !verifying && controls.pinInput.value.length > 0,
+    declineVisible: true, declineMovable: !verifying,
+  });
 }
 
 /** Update session name and verification state without resetting PIN entry. */
 function applyContext(wrap: HTMLElement, view: RootOverlayView): void {
   const title = wrap.querySelector('[data-root-title]');
   if (title) title.textContent = rootTitle(view.sessionName);
-  const section = wrap.querySelector('[data-root-approve-section]') as HTMLElement | null;
+  const section = wrap.querySelector('[data-root-approve-section]') as ApproveSection | null;
   if (!section) return;
   section.setAttribute('data-verifying', String(Boolean(view.verifying)));
   section.setAttribute('data-in-flight', String(Boolean(view.inFlight)));
   (section.querySelector('[data-root-verifying]') as HTMLElement).hidden = !view.verifying;
   (section.querySelector('[data-root-pin-error]') as HTMLElement).hidden = !view.pinError;
   (section.querySelector('[data-root-no-key]') as HTMLElement).hidden = !view.noKey;
-  refreshControls(section);
+  section.refreshControls();
 }
 
 /** Rebuild the card and disarm its slide and PIN when the request id, arguments,
@@ -173,13 +153,13 @@ function cardKey(card: RootCard, notSent: string | null | undefined, approvalSen
  *  until the updater's `running` result arrives, as on the deploy card. */
 function checkingLine(): HTMLElement {
   const banner = el('div', { className: 'statusbanner is-pending' });
+  withToneIcon(banner);
   banner.setAttribute('data-root-checking', '');
   banner.setAttribute('role', 'status');
-  banner.appendChild(el('div', { className: 's-main' }, SENTENCE.checking));
+  banner.appendChild(el('div', { className: 's-main' }, SENTENCE.sent));
   return banner;
 }
 
-/** The root card renderer preserves the previous node's identity while its card key is unchanged. */
 export function renderRootCard(card: RootCard, view: RootOverlayView, h: Handlers, previous: HTMLElement | null): HTMLElement {
   const key = cardKey(card, view.notSent, Boolean(view.approvalSent));
   if (previous && previous.getAttribute('data-root-key') === key) {
@@ -210,6 +190,7 @@ export function renderRootCard(card: RootCard, view: RootOverlayView, h: Handler
 
   if (view.notSent) {
     const line = el('div', { className: 'statusbanner is-halt' });
+    withToneIcon(line);
     line.setAttribute('data-root-not-sent', '');
     line.setAttribute('role', 'status');
     line.appendChild(el('div', { className: 's-main' }, ROOT_NOT_SENT));

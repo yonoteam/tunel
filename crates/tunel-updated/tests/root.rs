@@ -38,9 +38,7 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 struct FakeRunner {
     calls: Mutex<Vec<(Vec<String>, String)>>,
     active: AtomicBool,
-    /// How many times `active()` was called.
     active_calls: AtomicUsize,
-    /// When set, `run` reports that the run could not start.
     fail_run: AtomicBool,
     timed_out: AtomicBool,
     hold: Option<Hold>,
@@ -62,8 +60,6 @@ impl FakeRunner {
         }
     }
 
-    /// A runner whose `run` reports on `started` and then waits for a send
-    /// on the returned release channel.
     fn holding() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -111,7 +107,6 @@ impl RootRunner for FakeRunner {
     }
 }
 
-/// Returns the same `model_id`, or no resident, for every connection.
 struct FakeSession(Option<String>);
 
 impl PeerSession for FakeSession {
@@ -266,7 +261,6 @@ impl Asker {
         }
     }
 
-    /// The answer line, within [`WAIT`].
     async fn answer(&mut self) -> Value {
         let mut line = String::new();
         let n = tokio::time::timeout(WAIT, self.reader.read_line(&mut line))
@@ -328,7 +322,6 @@ impl Card {
         }
     }
 
-    /// The next root result of any kind, `running` included.
     async fn next_root_result(&mut self) -> RootResult {
         loop {
             match self.recv().await.expect("a root result") {
@@ -382,7 +375,7 @@ fn decline(request_id: &str) -> Value {
 }
 
 fn key() -> SigningKey {
-    SigningKey::generate(&mut rand::rngs::OsRng)
+    proto::identity::new_signing_key()
 }
 
 fn strings(v: &[&str]) -> Vec<String> {
@@ -505,8 +498,6 @@ async fn busy_while_pending() {
     );
 }
 
-/// Rule: a request while a command is running is `busy`.
-///
 /// Mutation: let `register` accept a `Running` slot. Run: the asker is held.
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_while_running() {
@@ -799,9 +790,6 @@ async fn a_signature_over_a_different_argv_or_cwd_is_refused() {
     assert!(stack.runner.calls().is_empty());
 }
 
-/// Rule: a deploy inner signature can never approve a root command, even
-/// for the same request id.
-///
 /// Mutation: in `verify_root`, also accept a signature over
 /// `deploy_inner_string(id, "", 0)`. Run: the runner is called.
 #[tokio::test(flavor = "multi_thread")]
@@ -858,8 +846,6 @@ async fn a_reused_id_is_refused() {
     assert_eq!(stack.runner.calls().len(), 1);
 }
 
-/// Rule: two approvals racing on two connections run the command once.
-///
 /// Mutation: make `RootSlot::take_running` return `Running` without moving
 /// the slot or marking the id used. Run: both approvals run and the final
 /// count is two (or the wait for a refusal expires).
@@ -1161,8 +1147,6 @@ async fn a_run_that_could_not_start_is_not_reported_as_ran() {
     assert_eq!(root_log(&stack.store), vec![LogEvent::RootRefused]);
 }
 
-/// Rule: a run stopped by its time limit says so in the caller's answer.
-///
 /// Mutation: always answer `timed_out: false`. Run: the assertion fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_stopped_by_its_limit_answers_timed_out() {
@@ -1184,9 +1168,6 @@ async fn a_run_stopped_by_its_limit_answers_timed_out() {
     assert_eq!(answer["timed_out"], true);
 }
 
-/// Rule: a root approval while `watchdog.json` exists is refused the same
-/// way.
-///
 /// Mutation: drop the `watchdog_state_exists` check in `RootSlot::respond`.
 /// Run: the command runs.
 #[tokio::test(flavor = "multi_thread")]
@@ -1323,6 +1304,10 @@ async fn a_deploy_approval_while_the_unit_is_active_is_refused() {
     let result = deploy_result(&mut card).await;
     assert_eq!(result.outcome, DeployOutcome::Refused);
     assert_eq!(result.message, "Not installed: a root command is running.");
+    assert_eq!(
+        result.reason.as_deref(),
+        Some(proto::update::deploy_reason::ROOT_RUNNING)
+    );
     assert!(stack.store.pending().is_some());
     assert_eq!(stack.store.peek_next_serial().unwrap(), serial);
 }
@@ -1362,6 +1347,10 @@ async fn while_a_root_command_runs_deploys_wait_and_the_reader_does_not() {
     .await;
     let result = deploy_result(&mut card).await;
     assert_eq!(result.message, "Not installed: a root command is running.");
+    assert_eq!(
+        result.reason.as_deref(),
+        Some(proto::update::deploy_reason::ROOT_RUNNING)
+    );
     assert!(stack.store.pending().is_some());
 
     // A hand-written awaiting deploy. Its commit must be answered while the

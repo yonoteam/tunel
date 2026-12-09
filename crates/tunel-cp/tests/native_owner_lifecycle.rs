@@ -268,8 +268,9 @@ fn send_authenticated_shim_message(stream: &mut UnixStream, message: &tunel_cp::
 
 const ALREADY_OWNS: &str = "another tunel-cp daemon already owns";
 
-/// Retry only singleton contention. A forked process may retain the old descriptor until exec
-/// after its daemon is dropped; any other bind error must fail.
+/// Retry any error carrying the prefix `singleton_guard` puts on every lock failure, not only
+/// contention. A forked process may retain the old descriptor until exec after its daemon is
+/// dropped; any other bind error must fail.
 #[track_caller]
 fn rebind<T>(mut bind: impl FnMut() -> anyhow::Result<T>) -> T {
     wait(

@@ -148,7 +148,6 @@ fn a_doubled_slash_resolves_like_a_single_one() {
     assert_eq!(resolve_within(&root, &asked).unwrap(), plain);
 }
 
-/// A trailing slash on a directory that exists is a spelling of that directory.
 #[test]
 fn a_trailing_slash_on_a_real_directory_resolves() {
     let (_tmp, root) = fixture();
@@ -301,7 +300,6 @@ fn within_root_accepts_the_root_itself() {
     assert!(within_root(&root, &root).is_ok());
 }
 
-/// `within_root` accepts a canonical path nested under the root.
 #[test]
 fn within_root_accepts_a_directory_inside() {
     let (_tmp, root) = fixture();
@@ -321,7 +319,6 @@ fn within_root_refuses_a_sibling_sharing_the_roots_name_as_a_prefix() {
     assert!(within_root(&root, &sibling).is_err());
 }
 
-/// A path with no relation to the root at all is refused.
 #[test]
 fn within_root_refuses_a_path_outside_entirely() {
     let (tmp, root) = fixture();
@@ -443,6 +440,96 @@ fn a_listing_reports_how_many_residents_are_in_the_directory_itself() {
     // double-book the same resident under both fields.
     let root_listing = testing::list_dir(&cp, "").unwrap();
     assert_eq!(root_listing.here_sessions, 0);
+}
+
+#[test]
+fn a_listing_counts_only_independent_residents_and_preserves_the_existing_status_policy() {
+    use proto::payload::{ExecutionKind, NativeState};
+    use tunel_cp::registry::ResidentState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let here = root.join("here");
+    std::fs::create_dir_all(&here).unwrap();
+    let here = here.canonicalize().unwrap();
+    let registry = tmp.path().join("registry.json");
+    for (id, kind, state, native_state) in [
+        (
+            "planner",
+            ExecutionKind::Independent,
+            ResidentState::Running,
+            None,
+        ),
+        (
+            "active-child",
+            ExecutionKind::Native,
+            ResidentState::Running,
+            Some(NativeState::Running),
+        ),
+        (
+            "ended-child",
+            ExecutionKind::Native,
+            ResidentState::Running,
+            Some(NativeState::Completed),
+        ),
+        (
+            "failed-child",
+            ExecutionKind::Native,
+            ResidentState::Running,
+            Some(NativeState::Failed),
+        ),
+        (
+            "stopped",
+            ExecutionKind::Independent,
+            ResidentState::Stopped,
+            None,
+        ),
+        (
+            "handed-off",
+            ExecutionKind::Independent,
+            ResidentState::HandedOff,
+            None,
+        ),
+    ] {
+        testing::register_resident_with(&registry, id, state, |record| {
+            record.dir.clone_from(&here);
+            record.execution.kind = kind;
+            record.execution.native_state = native_state;
+        });
+    }
+    let cp = cp_with_root(tmp.path(), Some(root));
+    let assert_counts = |expected| {
+        assert_eq!(
+            testing::list_dir(&cp, here.to_str().unwrap())
+                .unwrap()
+                .here_sessions,
+            expected
+        );
+        let listing = testing::list_dir(&cp, "").unwrap();
+        assert_eq!(listing.here_sessions, 0);
+        assert_eq!(
+            listing
+                .entries
+                .iter()
+                .find(|entry| entry.name == "here")
+                .unwrap()
+                .sessions,
+            expected
+        );
+    };
+    assert_counts(1);
+    for (index, state) in [
+        ResidentState::Starting,
+        ResidentState::HandingOff,
+        ResidentState::Reconfiguring,
+        ResidentState::Unreachable,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        testing::register_resident_in(&registry, &format!("independent-{index}"), state, &here);
+        assert_counts(index + 2);
+    }
 }
 
 #[test]
@@ -682,6 +769,76 @@ fn a_refused_browse_echoes_the_token_too() {
     assert_eq!(listings.len(), 1, "{listings:?}");
     assert!(listings[0]["error"].as_str().is_some(), "{listings:?}");
     assert_eq!(listings[0]["nonce"], "b-2", "{listings:?}");
+}
+
+fn refused_browse_word(case: &str, reason: &str, prose: &str) {
+    let (tmp, root) = fixture();
+    let requested = match case {
+        "outside" => tmp.path().join("outside"),
+        "file" => {
+            let file = root.join("notes.txt");
+            std::fs::write(&file, "notes").unwrap();
+            file
+        }
+        _ => root.join("gone"),
+    };
+    let cp = cp_with_root(tmp.path(), (case != "no_root").then_some(root));
+    let link = testing::collect(
+        cp.clone(),
+        std::os::unix::net::UnixListener::bind(tmp.path().join("cp.sock")).unwrap(),
+    );
+    let held = (case == "busy").then(|| testing::hold_all_worker_slots(&cp));
+    testing::deliver(
+        &cp,
+        proto::link::TunToCp::Inbound {
+            device_id: "d1".into(),
+            frame: browse_frame(requested.to_str().unwrap(), Some("browse-word")),
+        },
+    )
+    .unwrap();
+    drop(held);
+    assert!(testing::wait_for_inbound_workers(&cp));
+    let listings = link.bodies("listing");
+    assert_eq!(listings.len(), 1);
+    assert_eq!(listings[0]["reason"], reason);
+    assert!(
+        listings[0]["error"].as_str().unwrap().contains(prose),
+        "{listings:?}"
+    );
+    assert_eq!(listings[0]["nonce"], "browse-word");
+}
+
+#[test]
+fn a_listing_outside_the_root_says_outside() {
+    refused_browse_word("outside", "outside", "outside the browsable root");
+}
+
+#[test]
+fn a_missing_folder_says_missing() {
+    refused_browse_word("missing", "missing", "is not a directory");
+}
+
+#[test]
+fn a_file_says_not_a_folder() {
+    refused_browse_word("file", "not_a_folder", "is not a directory");
+}
+
+#[test]
+fn no_browse_root_says_not_set_up() {
+    refused_browse_word(
+        "no_root",
+        "not_set_up",
+        "no browsable root is configured on this server",
+    );
+}
+
+#[test]
+fn a_busy_browse_says_busy() {
+    refused_browse_word(
+        "busy",
+        "busy",
+        "the server is too busy to read a directory right now",
+    );
 }
 
 /// A phone whose bundle predates the token sends a browse without one, and
@@ -1613,7 +1770,7 @@ fn a_refused_listing_carries_an_error_and_omits_what_it_could_not_read() {
     assert_eq!(listings.len(), 1, "{listings:?}");
     assert_eq!(
         field_names(&listings[0]),
-        ["entries", "error", "nonce", "parent", "path"]
+        ["entries", "error", "nonce", "parent", "path", "reason"]
     );
     // The path is echoed exactly as asked for, not as resolved — nothing
     // resolved it.

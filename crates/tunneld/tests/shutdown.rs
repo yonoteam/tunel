@@ -13,9 +13,9 @@ use std::time::Duration;
 use tunneld::config::Config;
 use tunneld::registry::Registry;
 
-/// Keep this bound inside `DRAIN_DEADLINE` to distinguish normal connection closure from
-/// shutdown forced by the drain ceiling.
+/// Distinguishes normal connection closure from shutdown forced by the drain ceiling.
 const STOP_BOUND: Duration = Duration::from_secs(5);
+const _: () = assert!(STOP_BOUND.as_nanos() < tunneld::app::DRAIN_DEADLINE.as_nanos());
 
 #[path = "common/tls.rs"]
 mod tls;

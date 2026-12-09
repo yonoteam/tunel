@@ -57,6 +57,127 @@
     },
     {
       "accepted_by": [
+        "ts"
+      ],
+      "path": "/at",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_item",
+      "why": "as for `imported_record`: the row falls back to the frame's own time"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/source",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_item",
+      "why": "as for `imported_record`: nothing on the phone reads it"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/tunel_origin",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_item",
+      "why": "as for `imported_record`: anything but `operator` is read as the harness's own words, the safe side"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "/unanswered",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_item",
+      "why": "as for `imported_record`: read as `=== true` and nothing else"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/item",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_item",
+      "why": "the item rides as an opaque `serde_json::Value` and is read only on the phone, where an item that is not an object is a raw line"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/item/type",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_item",
+      "why": "the phone draws an item by its type word through the live Codex mapper, and an item it cannot name is a raw line"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/item/text",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_item",
+      "why": "an agent message with no text is drawn as a raw line rather than as empty words"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/item/content",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_item",
+      "why": "a user message whose content is not its blocks is a raw line"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/item/content/0",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_item",
+      "why": "same, one block down"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/item/content/0/text",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_item",
+      "why": "same, for the block's text"
+    },
+    {
+      "accepted_by": [
+        "rust"
+      ],
+      "path": "/item/content/0/type",
+      "rejected_by": [
+        "ts"
+      ],
+      "shape": "imported_item",
+      "why": "same, for the block's type word"
+    },
+    {
+      "accepted_by": [
         "rust"
       ],
       "path": "/message",
@@ -147,6 +268,17 @@
       "accepted_by": [
         "ts"
       ],
+      "path": "/cause",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_boundary",
+      "why": "the cause is a closed word here and a word the phone matches against a table that falls back: a cause it does not know, an empty one or one that is not a string reads as \"The terminal part could not be shown.\", never as itself, so the boundary is drawn either way"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
       "path": "/unreadable_lines",
       "rejected_by": [
         "rust"
@@ -163,13 +295,28 @@
         "rust"
       ],
       "shape": "imported_boundary",
-      "why": "a boundary claiming to have counted the lines of a transcript it could not open. The type has no field for it, so no site can write one; this side refuses the bytes and the phone draws the boundary — and, because it reads the count wherever it finds one, draws \"3 lines could not be read\" under a period nothing was read of at all. Worth knowing before those bytes are made writable"
+      "why": "a cause word a later server invents: the closed enum here refuses it, while the phone reads any other word as \"The terminal part could not be shown.\" and draws the boundary"
+    },
+    {
+      "accepted_by": [
+        "ts"
+      ],
+      "path": "*",
+      "rejected_by": [
+        "rust"
+      ],
+      "shape": "imported_boundary",
+      "why": "a boundary claiming to have counted the lines of a transcript it could not open. The type has no field for it, so no site can write one; this side refuses the bytes and the phone draws the boundary — and, because it reads the count wherever it finds one, draws \"3 lines could not be shown.\" under a period nothing was read of at all. Worth knowing before those bytes are made writable"
     }
   ],
   "shapes": {
     "imported_boundary": {
       "kinds": [],
       "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field"
+    },
+    "imported_item": {
+      "kinds": [],
+      "note": "what was done at a keyboard in a Codex thread the tunnel picked up again; the harness's own item is carried whole in place of a message, because a command or a file change has no role"
     },
     "imported_record": {
       "kinds": [],
@@ -4621,6 +4768,2472 @@
       }
     },
     {
+      "id": "imported_item.said",
+      "shape": "imported_item",
+      "note": "what was done at a keyboard in a Codex thread the tunnel picked up again; the harness's own item is carried whole in place of a message, because a command or a file change has no role",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed",
+      "shape": "imported_item",
+      "note": "what was done at a keyboard in a Codex thread the tunnel picked up again; the harness's own item is carried whole in place of a message, because a command or a file change has no role",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.remove.at",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.retype.at",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.null.at",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.remove.item",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.retype.item",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": "not-an-object",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.null.item",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "null",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": null,
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.remove.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.retype.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": 7,
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.null.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "null",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": null,
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.empty.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.remove.item.text",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.retype.item.text",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": 7,
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.null.item.text",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "null",
+        "path": "/item/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": null,
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.empty.item.text",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/item/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.remove.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.retype.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": 7
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.null.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "null",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": null
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.empty.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": ""
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.remove.source",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.retype.source",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": 7,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.null.source",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": null,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.empty.source",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.remove.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.retype.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.null.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.empty.type",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.unknown_field",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "item": {
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.said.unknown_field.item",
+      "shape": "imported_item",
+      "from": "imported_item.said",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "a_field_from_a_later_server": "x",
+            "id": "i1",
+            "text": "said",
+            "type": "agentMessage"
+          },
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.at",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.at",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.at",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.item",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.item",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": "not-an-object",
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.item",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": null,
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.item.content",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.item.content",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": "not-a-list",
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.item.content",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/item/content"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": null,
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.item.content.0",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.item.content.0",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              "not-an-object"
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.item.content.0",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/item/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              null
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.item.content.0.text",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.item.content.0.text",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": 7,
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.item.content.0.text",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/item/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": null,
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.empty.item.content.0.text",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/item/content/0/text"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.item.content.0.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.item.content.0.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": 7
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.item.content.0.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/item/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": null
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.empty.item.content.0.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/item/content/0/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": ""
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": 7,
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": null,
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.empty.item.id",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/item/id"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": 7
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": null
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.empty.item.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/item/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": ""
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.source",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.source",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": 7,
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.source",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": null,
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.empty.source",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.tunel_origin",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.tunel_origin",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": 7,
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.tunel_origin",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": null,
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.empty.tunel_origin",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/tunel_origin"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": 7,
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": null,
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.empty.type",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.remove.unanswered",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "remove",
+        "path": "/unanswered"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.retype.unanswered",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "retype",
+        "path": "/unanswered"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": "false"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.null.unanswered",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "null",
+        "path": "/unanswered"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.unknown_field",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.unknown_field.item",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/item"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "a_field_from_a_later_server": "x",
+            "content": [
+              {
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.typed.unknown_field.item.content.0",
+      "shape": "imported_item",
+      "from": "imported_item.typed",
+      "mutation": {
+        "op": "unknown_field",
+        "path": "/item/content/0"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "item": {
+            "content": [
+              {
+                "a_field_from_a_later_server": "x",
+                "text": "typed",
+                "type": "text"
+              }
+            ],
+            "id": "u1",
+            "type": "userMessage"
+          },
+          "source": "terminal",
+          "tunel_origin": "operator",
+          "type": "imported",
+          "unanswered": true
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_item.structural.not_an_object",
+      "shape": "imported_item",
+      "mutation": {
+        "op": "structural",
+        "what": "not_an_object"
+      },
+      "input": {
+        "json": "not-an-object"
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
       "id": "imported_boundary.keyboard_resume",
       "shape": "imported_boundary",
       "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field",
@@ -4664,7 +7277,53 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable",
+      "id": "imported_boundary.unreadable_too_large",
+      "shape": "imported_boundary",
+      "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other",
+      "shape": "imported_boundary",
+      "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field",
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_from_an_older_control_plane",
       "shape": "imported_boundary",
       "note": "the edge of a held period: the sentence that explains everything under it, or the note that stands where the words would have been — and neither can carry the other's field",
       "input": {
@@ -5548,9 +8207,1295 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.remove.at",
+      "id": "imported_boundary.unreadable_too_large.remove.at",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.retype.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.null.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.remove.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.retype.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": 7,
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.null.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": null,
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.empty.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.remove.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.retype.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": 7,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.null.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": null,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.empty.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.remove.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.retype.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": 7,
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.null.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": null,
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.empty.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.remove.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.retype.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": 7,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.null.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": null,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.empty.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.remove.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.retype.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.null.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.empty.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_too_large.unknown_field",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_too_large",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "cause": "too_large",
+          "reason": "the transcript is past the size this will read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.remove.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "remove",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.retype.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "retype",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": "7",
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.null.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "null",
+        "path": "/at"
+      },
+      "input": {
+        "json": {
+          "at": null,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.remove.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "remove",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.retype.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "retype",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": 7,
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.null.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "null",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": null,
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.empty.cause",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "empty",
+        "path": "/cause"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.remove.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "remove",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.retype.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "retype",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": 7,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.null.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "null",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": null,
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.empty.reason",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "empty",
+        "path": "/reason"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.remove.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "remove",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.retype.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "retype",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": 7,
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.null.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "null",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": null,
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.empty.source",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "empty",
+        "path": "/source"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.remove.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "remove",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.retype.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "retype",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": 7,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.null.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "null",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": null,
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.empty.subtype",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "empty",
+        "path": "/subtype"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.remove.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "remove",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.retype.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "retype",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": 7
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.null.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "null",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": null
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.empty.type",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "empty",
+        "path": "/type"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": ""
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "reject"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_other.unknown_field",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_other",
+      "mutation": {
+        "op": "unknown_field",
+        "path": ""
+      },
+      "input": {
+        "json": {
+          "a_field_from_a_later_server": "x",
+          "at": 1786713766236,
+          "cause": "unreadable",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "accept"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.remove.at",
+      "shape": "imported_boundary",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "remove",
         "path": "/at"
@@ -5573,9 +9518,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.retype.at",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.retype.at",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "retype",
         "path": "/at"
@@ -5599,9 +9544,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.null.at",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.null.at",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "null",
         "path": "/at"
@@ -5625,9 +9570,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.remove.reason",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.remove.reason",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "remove",
         "path": "/reason"
@@ -5650,9 +9595,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.retype.reason",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.retype.reason",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "retype",
         "path": "/reason"
@@ -5676,9 +9621,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.null.reason",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.null.reason",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "null",
         "path": "/reason"
@@ -5702,9 +9647,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.empty.reason",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.empty.reason",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "empty",
         "path": "/reason"
@@ -5728,9 +9673,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.remove.source",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.remove.source",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "remove",
         "path": "/source"
@@ -5753,9 +9698,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.retype.source",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.retype.source",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "retype",
         "path": "/source"
@@ -5779,9 +9724,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.null.source",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.null.source",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "null",
         "path": "/source"
@@ -5805,9 +9750,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.empty.source",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.empty.source",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "empty",
         "path": "/source"
@@ -5831,9 +9776,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.remove.subtype",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.remove.subtype",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "remove",
         "path": "/subtype"
@@ -5856,9 +9801,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.retype.subtype",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.retype.subtype",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "retype",
         "path": "/subtype"
@@ -5882,9 +9827,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.null.subtype",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.null.subtype",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "null",
         "path": "/subtype"
@@ -5908,9 +9853,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.empty.subtype",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.empty.subtype",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "empty",
         "path": "/subtype"
@@ -5934,9 +9879,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.remove.type",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.remove.type",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "remove",
         "path": "/type"
@@ -5959,9 +9904,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.retype.type",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.retype.type",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "retype",
         "path": "/type"
@@ -5985,9 +9930,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.null.type",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.null.type",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "null",
         "path": "/type"
@@ -6011,9 +9956,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.empty.type",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.empty.type",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "empty",
         "path": "/type"
@@ -6037,9 +9982,9 @@
       }
     },
     {
-      "id": "imported_boundary.unreadable.unknown_field",
+      "id": "imported_boundary.unreadable_from_an_older_control_plane.unknown_field",
       "shape": "imported_boundary",
-      "from": "imported_boundary.unreadable",
+      "from": "imported_boundary.unreadable_from_an_older_control_plane",
       "mutation": {
         "op": "unknown_field",
         "path": ""
@@ -6121,6 +10066,32 @@
           "subtype": "unreadable",
           "type": "imported",
           "unreadable_lines": 3
+        }
+      },
+      "verdict": {
+        "rust": {
+          "outcome": "reject"
+        },
+        "ts": {
+          "outcome": "accept"
+        }
+      }
+    },
+    {
+      "id": "imported_boundary.structural.a_later_word",
+      "shape": "imported_boundary",
+      "mutation": {
+        "op": "structural",
+        "what": "a_later_word"
+      },
+      "input": {
+        "json": {
+          "at": 1786713766236,
+          "cause": "a_later_word",
+          "reason": "the transcript could not be read",
+          "source": "terminal",
+          "subtype": "unreadable",
+          "type": "imported"
         }
       },
       "verdict": {

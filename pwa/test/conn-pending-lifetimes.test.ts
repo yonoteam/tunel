@@ -6,7 +6,6 @@ import { PROTO_V, type Frame } from '../src/wire.js';
 import { x25519 } from '@vendor/@noble/curves/ed25519.js';
 import { IKResponder } from './helpers/ik-responder.js';
 import { PendingRequests } from '../src/conn-correlate.js';
-// Resolve a dotted member path on the connection, binding a method to its owner.
 const at = (o: any, p: string): any => { const k = p.split('.'); const last = k.pop()!; const owner = k.reduce((v, key) => v[key], o); const value = owner[last]; return typeof value === 'function' ? value.bind(owner) : value; };
 
 function fixture() {
@@ -28,7 +27,7 @@ function frame(type: string, body: unknown, channel = 'control'): Frame {
 
 // Keep this ownership inventory as test data rather than runtime request policy.
 const families = [
-  { name: 'stop', map: 'lifecycle.pendingStops', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendStop('m1'), handler: 'lifecycle.noteStopAck', type: 'stop_ack' },
+  { name: 'stop', map: 'lifecycle.pendingStops', noLink: 'not-sent', disposal: 'clears', send: (c: Conn) => c.sendStop('m1'), handler: 'lifecycle.noteStopAck', type: 'stop_ack' },
   { name: 'compact', map: 'pendingCompacts', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendCompact('m1'), handler: 'noteCompactAck', type: 'compact_ack' },
   { name: 'harness-model', map: 'pendingHarnessModels', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendSetHarnessModel('m1', 'sonnet'), handler: 'noteHarnessModelAck', type: 'harness_model_ack' },
   { name: 'revoke', map: 'pendingRevokes', noLink: 'null', disposal: 'clears', send: (c: Conn) => c.sendRevoke('d1'), handler: 'noteRevokeAck', type: 'revoke_ack' },
@@ -38,9 +37,9 @@ const families = [
   { name: 'preview', map: 'files.pendingPreviews', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendPreview('m1', 'a') },
   { name: 'app', map: 'files.pendingApps', noLink: 'deadline', disposal: 'clears', send: (c: Conn) => c.sendOpenApp('m1', 'a', 'screen') },
   { name: 'launch', map: 'lifecycle.pendingLaunches', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendLaunch('', false, 'claude-code', '', false), handler: 'lifecycle.noteLaunchAck', type: 'launch_ack' },
-  { name: 'resume', map: 'lifecycle.pendingResumes', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendResume('m1'), handler: 'lifecycle.noteResumeAck', type: 'resume_ack' },
-  { name: 'forget', map: 'lifecycle.pendingForgets', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendForget('m1'), handler: 'lifecycle.noteForgetAck', type: 'forget_ack' },
-  { name: 'forget-many', map: 'lifecycle.pendingForgetMany', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendForgetMany(['m1']), handler: 'lifecycle.noteForgetManyAck', type: 'forget_many_ack' },
+  { name: 'resume', map: 'lifecycle.pendingResumes', noLink: 'not-sent', disposal: 'clears', send: (c: Conn) => c.sendResume('m1'), handler: 'lifecycle.noteResumeAck', type: 'resume_ack' },
+  { name: 'forget', map: 'lifecycle.pendingForgets', noLink: 'empty', disposal: 'clears', send: (c: Conn) => c.sendForget('m1'), handler: 'lifecycle.noteForgetAck', type: 'forget_ack' },
+  { name: 'forget-many', map: 'lifecycle.pendingForgetMany', noLink: 'empty', disposal: 'clears', send: (c: Conn) => c.sendForgetMany(['m1']), handler: 'lifecycle.noteForgetManyAck', type: 'forget_many_ack' },
   { name: 'native-cancel', map: 'lifecycle.pendingNativeCancels', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendCancelNative('m1', 1), handler: 'lifecycle.noteCancelNativeAck', type: 'cancel_native_ack' },
   { name: 'approval', map: 'lifecycle.pendingApprovals', noLink: 'throws', disposal: 'clears', send: (c: Conn) => c.sendApproval('m1', 'r1', { decision: 'allow' }), handler: 'lifecycle.noteApprovalAck', type: 'approval_ack' },
 ] as const;
@@ -216,6 +215,18 @@ describe('timed request ownership', () => {
     inner.transport = null;
     inner.session = null;
     if (row.noLink === 'throws') expect(() => row.send(conn)).toThrow();
+    else if (row.noLink === 'not-sent') {
+      row.send(conn);
+      expect([...at(inner, row.map).entries()]).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(events).toEqual([expect.objectContaining({ kind: row.name, modelId: 'm1', state: 'not-sent', nonce: expect.stringMatching(/^[0-9a-f]{16}$/) })]);
+    }
+    else if (row.noLink === 'empty') {
+      expect(row.send(conn)).toBe('');
+      expect([...at(inner, row.map).entries()]).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(events).toHaveLength(0);
+    }
     else if (row.noLink === 'null') {
       expect(row.send(conn)).toBeNull();
       expect([...at(inner, row.map).entries()]).toHaveLength(0);

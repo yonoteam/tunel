@@ -31,11 +31,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// word, so renaming the frame kind does not rename the push kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushKind {
-    /// A resident's harness ended.
     ResidentExited,
     /// A resident is blocked on the operator's answer.
     ApprovalRequested,
-    /// The trace store failed to store a record. It concerns the server
+    /// It concerns the server
     /// rather than one session, so every subscribed device is notified.
     TraceStoreFailed,
     /// A deploy card is waiting for a slide and a PIN. Sent by `tunneld`
@@ -97,8 +96,6 @@ pub enum NotifyKind {
 }
 
 impl NotifyKind {
-    /// The kind for a word: `Known` when [`PushKind::from_wire`] names it,
-    /// `Unrecognised` otherwise.
     pub fn from_word(word: &str) -> Self {
         match PushKind::from_wire(word) {
             Some(kind) => NotifyKind::Known(kind),

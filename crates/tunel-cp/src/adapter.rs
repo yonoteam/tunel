@@ -65,7 +65,14 @@ impl DiskNoticeId {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpRequest {
     ListTools,
+    /// The first page of the residents a coordinator may address.
     ListResidents,
+    /// The page that follows an earlier page whose `next` was `after`. A bare
+    /// `ListResidents` stays the first page, so a shim started before pages
+    /// existed still gets an answer.
+    ListResidentsAfter {
+        after: String,
+    },
     SendMessage {
         to: String,
         text: String,
@@ -114,6 +121,10 @@ pub enum McpResponse {
     },
     Residents {
         residents: Vec<ResidentSummary>,
+        /// Present when more residents follow. The caller passes it back
+        /// unchanged as `after` to read the next page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
     },
     CoordinatorMessage {
         outcome: crate::message_journal::MessageOutcome,
@@ -125,6 +136,16 @@ pub enum McpResponse {
         detail: Option<String>,
     },
 }
+
+/// The most bytes one `list_residents` answer may take once it is the text of
+/// a tool result: the list's JSON, encoded again as a JSON string. That is the
+/// largest form the list takes on its way to the harness, and every relay line
+/// that carries it is bounded by [`crate::mcp::MCP_RELAY_MAX_RESPONSE_BYTES`].
+/// The margin covers the envelope around it on the bridge's line to the
+/// harness: the JSON-RPC wrapper and the harness's own request id. A list
+/// within this bound is sent whole, as it always was; only a longer one is
+/// paged.
+pub const MAX_RESIDENT_PAGE_BYTES: usize = crate::mcp::MCP_RELAY_MAX_RESPONSE_BYTES - 1024;
 
 /// A resident as listed to another resident. Paths and identity internals stay
 /// on the control plane, and `workspace_label` is a display label only.
@@ -318,13 +339,23 @@ pub enum ShimToCp {
     /// is reported rather than withheld, because the list is still useful and
     /// the screen explains an unknown current model in its own sentence.
     ///
-    /// The strings are the harness's own names, unmapped. Claude is switched
-    /// by alias and reports a full id, so the two never compare equal, and no
-    /// code here compares them.
+    /// The strings are the harness's own names, unmapped, and code here does
+    /// not compare them. An entry may be an alias (`opus`), which never equals
+    /// the full id the harness reports, or an exact id, which does. The phone
+    /// matches the reported model against an entry's `resolved` name, then its
+    /// `id`.
+    ///
+    /// `entries` are the same models as `available`, in the same order, each
+    /// with the harness's own name for it. Empty when the shim has no names,
+    /// and absent from a shim started before the field existed, which is why
+    /// it defaults: such a resident keeps running across a deploy and its
+    /// state must still parse.
     HarnessModelState {
         model_id: String,
         harness_model: Option<String>,
         available: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entries: Vec<proto::payload::HarnessModelEntry>,
     },
     /// The result of a model switch the control plane requested.
     ///
@@ -570,7 +601,7 @@ pub fn user_message_line(text: &str) -> String {
 /// the control plane can tell them apart.
 pub fn user_message_trace_value(text: &str) -> serde_json::Value {
     let mut v = user_message_value(text);
-    v["tunel_origin"] = serde_json::json!("operator");
+    v["tunel_origin"] = serde_json::json!(crate::daemon::transcript::Origin::Operator);
     v
 }
 
@@ -912,8 +943,6 @@ mod tests {
             detail: None,
         };
         assert_ne!(busy, failed, "busy and failed are the same value");
-        // The two values also serialize differently, not only compare
-        // differently.
         assert_ne!(
             serde_json::to_string(&busy).unwrap(),
             serde_json::to_string(&failed).unwrap(),
@@ -959,6 +988,7 @@ mod tests {
             model_id: "tunel-abcd".into(),
             harness_model: Some("claude-opus-5".into()),
             available: vec!["opus".into(), "sonnet".into()],
+            entries: Vec::new(),
         };
         assert_eq!(msg.model_id(), "tunel-abcd");
     }
@@ -984,11 +1014,13 @@ mod tests {
             model_id: "m".into(),
             harness_model: None,
             available: vec!["opus".into()],
+            entries: Vec::new(),
         };
         let named = ShimToCp::HarnessModelState {
             model_id: "m".into(),
             harness_model: Some("opus".into()),
             available: vec!["opus".into()],
+            entries: Vec::new(),
         };
         assert_ne!(
             serde_json::to_string(&unnamed).unwrap(),
@@ -1015,6 +1047,7 @@ mod tests {
                 "haiku".into(),
                 "fable".into(),
             ],
+            entries: Vec::new(),
         };
         let back: ShimToCp = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
         let ShimToCp::HarnessModelState { available, .. } = &back else {
@@ -1022,6 +1055,39 @@ mod tests {
         };
         assert_eq!(available, &["opus", "sonnet", "haiku", "fable"]);
         assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn a_reported_model_carries_the_offered_names_and_writes_none_it_lacks() {
+        // A state with no names writes the bytes an older shim writes, and a
+        // state with names keeps them whole and in order.
+        let without = ShimToCp::HarnessModelState {
+            model_id: "m".into(),
+            harness_model: None,
+            available: vec!["opus".into()],
+            entries: Vec::new(),
+        };
+        let line = serde_json::to_string(&without).unwrap();
+        assert!(!line.contains("entries"), "{line}");
+        let with = ShimToCp::HarnessModelState {
+            model_id: "m".into(),
+            harness_model: None,
+            available: vec!["opus".into(), "claude-opus-4-8".into()],
+            entries: vec![
+                proto::payload::HarnessModelEntry {
+                    id: "opus".into(),
+                    label: "Opus 5.5".into(),
+                    resolved: Some("claude-opus-5-5".into()),
+                },
+                proto::payload::HarnessModelEntry {
+                    id: "claude-opus-4-8".into(),
+                    label: "Opus 4.8".into(),
+                    resolved: None,
+                },
+            ],
+        };
+        let back: ShimToCp = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
     }
 
     #[test]

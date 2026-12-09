@@ -23,6 +23,6 @@ test('an invalid snapshot preserves the previous rows by reference', () => {
 test('an invalid snapshot reports why it was rejected', () => {
   const r = applySnapshot(initialActivity, { models: 'not a list' });
   expect(r.effects).toEqual([
-    { kind: 'report-error', message: 'the session list could not be read: models must be an array' },
+    { kind: 'report-error', message: 'the resident list could not be read: models must be an array' },
   ]);
 });

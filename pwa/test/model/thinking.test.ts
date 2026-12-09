@@ -15,7 +15,7 @@ import { measured } from '../helpers/measured.js';
 const at = (seq: number, body: unknown, channel = 'trace/m1'): Frame =>
   ({ v: 1, channel, seq, ts: seq, type: 'trace', content_type: 'application/json', body });
 const state = (frames: Frame[], over: Partial<SessionState> = {}): SessionState => ({
-  mode: 'running', stateWord: 'running', frames, gap: null, stop: null, resume: null, chat: null, ...over,
+  mode: 'running', stateWord: 'running', frames, stop: null, resume: null, chat: null, ...over,
 });
 const said = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
 const result = (text: string) => ({ type: 'result', subtype: 'success', result: text, is_error: false });

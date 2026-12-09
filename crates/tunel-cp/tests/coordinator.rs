@@ -143,6 +143,7 @@ fn seed_transport_accepted_message(
             native_context: None,
         })
         .unwrap();
+    journal.mark_dispatch_started(&record.message_id).unwrap();
     journal
         .transition_outcome(
             &record.message_id,
@@ -1350,6 +1351,290 @@ fn coordinator_directory_and_tool_list_are_narrow_and_authenticated() {
     assert!(!resident.contains_key("dir"));
 }
 
+/// Inserts a coordinator `planner` and `count` ordinary residents named by
+/// `name_of`, and returns every id in id order. The ids are inserted out of
+/// order, so a list in id order cannot come from insertion order by accident.
+/// `large` gives every resident a workspace label of characters JSON escapes,
+/// which the tool result then escapes again as text, so a few dozen residents
+/// are beyond the byte bound.
+fn seed_directory(
+    dir: &Path,
+    count: usize,
+    name_of: impl Fn(usize) -> String,
+    large: bool,
+) -> Vec<String> {
+    let cfg = CpBuilder::new(dir).config();
+    let mut registry = Registry::load_or_create(&cfg.registry_path).unwrap();
+    registry
+        .insert(record(
+            "planner",
+            "Planner",
+            proto::harness::Harness::Codex,
+            true,
+            dir,
+        ))
+        .unwrap();
+    for step in 0..count {
+        let index = (step * 37) % count;
+        let id = format!("resident-{index:04}");
+        let workspace = if large {
+            dir.join(format!("{id}{}", "\\".repeat(200)))
+        } else {
+            dir.to_path_buf()
+        };
+        registry
+            .insert(record(
+                &id,
+                &name_of(index),
+                proto::harness::Harness::Codex,
+                false,
+                &workspace,
+            ))
+            .unwrap();
+    }
+    let mut ids: Vec<String> = registry
+        .list()
+        .into_iter()
+        .map(|record| record.model_id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A name at its size limit, made of characters JSON escapes.
+fn large_name(index: usize) -> String {
+    format!(
+        "{index:04}{}",
+        "\"".repeat(proto::action::MAX_RESIDENT_NAME_CHARS - 4)
+    )
+}
+
+fn names_in_id_order(ids: &[String], name_of: impl Fn(usize) -> String) -> Vec<String> {
+    ids.iter()
+        .map(|id| match id.strip_prefix("resident-") {
+            Some(index) => name_of(index.parse().unwrap()),
+            None => "Planner".into(),
+        })
+        .collect()
+}
+
+/// The `response` of the control plane's answer, as the JSON on the shim's
+/// socket.
+fn list_raw(
+    cp: &Arc<tunel_cp::daemon::Cp>,
+    planner: &mut UnixStream,
+    request_id: &str,
+    after: Option<&str>,
+) -> serde_json::Value {
+    testing::deliver_registered_shim_message(
+        cp,
+        ShimToCp::McpRequest {
+            model_id: "planner".into(),
+            request_id: request_id.into(),
+            request: match after {
+                None => McpRequest::ListResidents,
+                Some(after) => McpRequest::ListResidentsAfter {
+                    after: after.into(),
+                },
+            },
+        },
+    )
+    .unwrap();
+    let line: serde_json::Value = serde_json::from_str(&read_line(planner).unwrap()).unwrap();
+    assert_eq!(line["op"], "mcp_response", "{line}");
+    assert_eq!(line["request_id"], request_id);
+    line["response"].clone()
+}
+
+fn list_page(
+    cp: &Arc<tunel_cp::daemon::Cp>,
+    planner: &mut UnixStream,
+    request_id: &str,
+    after: Option<&str>,
+) -> McpResponse {
+    serde_json::from_value(list_raw(cp, planner, request_id, after)).unwrap()
+}
+
+fn residents_page(response: McpResponse) -> (Vec<String>, Option<String>) {
+    let McpResponse::Residents { residents, next } = response else {
+        panic!("expected residents, got {response:?}");
+    };
+    (
+        residents
+            .into_iter()
+            .map(|resident| resident.name)
+            .collect(),
+        next,
+    )
+}
+
+/// `McpResponse::Residents` as a shim built before pages existed declares it.
+/// That shim still runs after a deploy, until its resident is relaunched.
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum PrePagingResponse {
+    Residents {
+        residents: Vec<tunel_cp::adapter::ResidentSummary>,
+    },
+}
+
+#[test]
+fn a_registry_that_fits_is_listed_whole_in_the_shape_an_older_shim_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    // As many residents as the host this was measured on, with short names.
+    let name_of = |index: usize| format!("Resident {index}");
+    let ids = seed_directory(dir.path(), 136, name_of, false);
+    let cp = CpBuilder::new(dir.path())
+        .launcher(Arc::new(TestLauncher))
+        .bind();
+    let mut planner = testing::connect_shim(&cp, "planner");
+
+    let raw = list_raw(&cp, &mut planner, "whole", None);
+    assert!(
+        raw.get("next").is_none(),
+        "a list that fits has no next: {raw}"
+    );
+    let PrePagingResponse::Residents { residents } =
+        serde_json::from_value(raw).expect("an older shim parses a list that fits");
+    let names: Vec<String> = residents.into_iter().map(|row| row.name).collect();
+    assert_eq!(names, names_in_id_order(&ids, name_of));
+
+    // The older shape is strict: it is what refuses a page, so it must not be
+    // sent one for a list it could have read whole.
+    let paged = serde_json::to_value(McpResponse::Residents {
+        residents: Vec::new(),
+        next: Some("resident-0001".into()),
+    })
+    .unwrap();
+    assert!(serde_json::from_value::<PrePagingResponse>(paged).is_err());
+}
+
+#[test]
+fn a_list_beyond_the_byte_bound_pages_through_the_bridge_in_id_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = seed_directory(dir.path(), 100, large_name, true);
+    let cp = CpBuilder::new(dir.path())
+        .launcher(Arc::new(TestLauncher))
+        .bind();
+    let planner_shim = testing::connect_shim(&cp, "planner");
+    let relay = coordinator_relay_socket(dir.path(), "p.sock");
+    // One relay request per page at most. The thread is left blocked in
+    // `accept` once the walk ends.
+    let _server = serve_cp_mcp_bridge(
+        &relay,
+        "planner".into(),
+        Arc::clone(&cp),
+        planner_shim,
+        ids.len(),
+    );
+    let mut planner = StdioMcpClient::spawn(&relay);
+
+    let mut listed = Vec::new();
+    let mut pages = 0;
+    let mut after: Option<String> = None;
+    loop {
+        let arguments = match &after {
+            None => serde_json::json!({}),
+            Some(after) => serde_json::json!({ "after": after }),
+        };
+        let answer = planner.call_tool(&format!("page-{pages}"), "list_residents", arguments);
+        assert!(answer.get("error").is_none(), "{answer}");
+        assert!(answer["result"].get("isError").is_none(), "{answer}");
+        let text = response_text(&answer);
+        assert!(
+            serde_json::to_string(text).unwrap().len()
+                <= tunel_cp::adapter::MAX_RESIDENT_PAGE_BYTES,
+            "page {pages} is over the byte bound as a tool result"
+        );
+        let page: serde_json::Value = serde_json::from_str(text).unwrap();
+        // A page is an object with `next`; the last part, which fits, is the
+        // bare array a whole list has always been.
+        let (rows, next) = match &page {
+            serde_json::Value::Array(rows) => (rows.clone(), None),
+            object => (
+                object["residents"].as_array().unwrap().clone(),
+                Some(object["next"].as_str().unwrap().to_owned()),
+            ),
+        };
+        assert!(!rows.is_empty(), "every page makes progress");
+        listed.extend(
+            rows.iter()
+                .map(|row| row["name"].as_str().unwrap().to_owned()),
+        );
+        pages += 1;
+        match next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+        assert!(pages <= ids.len(), "the walk never ended");
+    }
+    assert!(pages > 1, "the list was beyond one answer");
+    assert_eq!(listed, names_in_id_order(&ids, large_name));
+    planner.finish();
+}
+
+#[test]
+fn a_stale_cursor_continues_after_its_place_and_an_invalid_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = seed_directory(dir.path(), 100, large_name, true);
+    let cfg = CpBuilder::new(dir.path()).config();
+    let cp = CpBuilder::new(dir.path())
+        .launcher(Arc::new(TestLauncher))
+        .bind();
+    let mut planner = testing::connect_shim(&cp, "planner");
+
+    let (first, next) = residents_page(list_page(&cp, &mut planner, "first", None));
+    let next = next.expect("a second page");
+    let cut = first.len();
+    assert_eq!(
+        next,
+        ids[cut - 1],
+        "the cursor is the last id the page carried"
+    );
+    // The row the cursor points after, and the row that would have opened the
+    // next page, are both removed before the walk goes on.
+    {
+        let mut registry = Registry::load_or_create(&cfg.registry_path).unwrap();
+        assert!(registry.remove(&ids[cut - 1]).unwrap());
+        assert!(registry.remove(&ids[cut]).unwrap());
+    }
+    let mut rest = Vec::new();
+    let mut after = Some(next);
+    let mut pages = 0;
+    while let Some(cursor) = after {
+        let (names, next) = residents_page(list_page(
+            &cp,
+            &mut planner,
+            &format!("rest-{pages}"),
+            Some(&cursor),
+        ));
+        rest.extend(names);
+        after = next;
+        pages += 1;
+        assert!(pages <= ids.len(), "the walk never ended");
+    }
+    assert_eq!(
+        rest,
+        names_in_id_order(&ids[cut + 1..], large_name),
+        "the walk resumes at the first surviving row"
+    );
+
+    for invalid in ["", "not a cursor", "resident\"0001"] {
+        let response = list_page(&cp, &mut planner, "invalid", Some(invalid));
+        let McpResponse::CoordinatorMessage {
+            outcome, detail, ..
+        } = response
+        else {
+            panic!("an invalid cursor {invalid:?} was answered {response:?}");
+        };
+        assert_eq!(outcome, tunel_cp::message_journal::MessageOutcome::Refused);
+        assert!(
+            detail.unwrap().contains("cursor"),
+            "the refusal names the cursor"
+        );
+    }
+}
+
 #[test]
 fn bound_ordinary_recipient_gets_only_reply_tool_and_can_reply_to_coordinator() {
     let dir = tempfile::tempdir().unwrap();
@@ -1876,6 +2161,7 @@ fn failure_after_exchange_commit_recovers_projections_without_redispatch() {
     )
     .unwrap();
 
+    assert!(testing::wait_for_inbound_workers(&cp));
     worker
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
@@ -1943,7 +2229,8 @@ fn failure_after_exchange_commit_recovers_projections_without_redispatch() {
     message_store.reconciliation_work(deadline_ms).unwrap();
     assert_eq!(
         message_store.get(&message_id).unwrap().unwrap().outcome,
-        tunel_cp::message_journal::MessageOutcome::Unknown
+        tunel_cp::message_journal::MessageOutcome::Refused,
+        "the crash came before dispatch started, so the text is known unsent"
     );
     drop(message_store);
 
@@ -1964,7 +2251,7 @@ fn failure_after_exchange_commit_recovers_projections_without_redispatch() {
         }));
         assert!(frames.iter().any(|frame| {
             frame.body.as_ref().unwrap()["message_id"] == message_id
-                && frame.body.as_ref().unwrap()["stage"] == "unknown"
+                && frame.body.as_ref().unwrap()["stage"] == "refused"
         }));
     }
 }

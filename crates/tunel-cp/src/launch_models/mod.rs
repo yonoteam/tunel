@@ -1,5 +1,6 @@
 //! The models each harness row offers on the launch picker's wheel.
 
+pub mod claude;
 pub mod codex;
 pub mod recents;
 
@@ -15,21 +16,24 @@ use proto::payload::{LaunchModelEntry, LaunchModelsAnswer, ModelPlace};
 use crate::harness_probe::Flight;
 use crate::ollama::{self, Limits};
 use crate::usage::UsageProbeConfig;
+use claude::ClaudeCatalog;
 use codex::CodexModels;
 use recents::RecentModels;
 
-/// The Claude Code models offered by the launch picker and the Claude shim,
-/// as the aliases the harness accepts in `/model`.
+/// The Claude Code models offered when Claude answers no usable catalogue,
+/// and the models the Claude shim offers its in-session switch, as the
+/// aliases the harness accepts in `/model`.
 ///
-/// The list is a constant, deliberately not read from the harness. The
-/// harness does list its models (`/model` with no argument answers
-/// `Available: sonnet, opus, haiku, fable, best, …`), but it answers as an
-/// assistant message, so asking would post that list into the operator's
-/// conversation and add a turn to the transcript. The probe capture of 31
-/// August 2026 also shows that the answer is prose, which the harness may
-/// reword at any release.
+/// The launch picker reads Claude's own catalogue first (`claude.rs`,
+/// `list_models`). These aliases are its fallback: an older Claude without
+/// that request, an error, a timeout, or a catalogue whose rows name no
+/// resolved model. The fallback offer is incomplete, so a launch naming a
+/// model outside it is not refused.
 ///
-/// The harness lists more models than the offered aliases.
+/// The same fallback is offered in a resident's in-session switch when Claude
+/// answers no usable catalogue. The catalogue itself comes from `list_models`.
+///
+/// The harness accepts more aliases than these.
 /// Deliberate choice: offer `opus`, `sonnet`, `haiku`, and `fable`, excluding `best` and `default`.
 ///
 /// These are aliases, and the harness reports a full id (`claude-opus-5`) for
@@ -113,6 +117,7 @@ pub struct NotOffered;
 /// and the recent models.
 pub struct LaunchModels {
     probe: UsageProbeConfig,
+    claude_flight: Flight<ClaudeCatalog>,
     codex_flight: Flight<CodexModels>,
     ollama: OllamaSource,
     recents: RecentModels,
@@ -127,6 +132,7 @@ impl LaunchModels {
     pub fn new(probe: UsageProbeConfig, store_dir: &Path, ollama: OllamaSource) -> Self {
         Self {
             probe,
+            claude_flight: Flight::default(),
             codex_flight: Flight::default(),
             ollama,
             recents: RecentModels::open(store_dir),
@@ -135,13 +141,22 @@ impl LaunchModels {
         }
     }
 
-    /// Builds `row`'s current offer. Building it starts Codex or queries
-    /// Ollama, so the call blocks until they answer or time out. `now` is the
-    /// clock in unix milliseconds for the Codex check's cache and deadline.
+    /// Builds `row`'s current offer. Building it starts Claude or Codex, or
+    /// queries Ollama, so the call blocks until they answer or time out. `now`
+    /// is the clock in unix milliseconds for the harness checks' cache and
+    /// deadline.
     pub fn offer(&self, row: LaunchRow, now: impl Fn() -> i64) -> Offer {
         match (row.harness, row.provider) {
             (_, Some(Provider::Ollama)) => self.ollama_offer(),
-            (Harness::ClaudeCode, None) => Offer {
+            (Harness::ClaudeCode, None) => self.claude_offer(now),
+            (Harness::Codex, None) => self.codex_offer(now),
+        }
+    }
+
+    fn claude_offer(&self, now: impl Fn() -> i64) -> Offer {
+        let catalog = claude::list_models(&self.probe, &self.claude_flight, now);
+        if !catalog.read {
+            return Offer {
                 models: HARNESS_MODELS
                     .iter()
                     .map(|alias| LaunchModelEntry {
@@ -151,10 +166,23 @@ impl LaunchModels {
                     })
                     .collect(),
                 default: Some("opus".to_string()),
-                complete: true,
+                complete: false,
                 unreachable: false,
-            },
-            (Harness::Codex, None) => self.codex_offer(now),
+            };
+        }
+        Offer {
+            models: catalog
+                .entries
+                .into_iter()
+                .map(|e| LaunchModelEntry {
+                    id: e.value,
+                    label: e.label,
+                    place: None,
+                })
+                .collect(),
+            default: catalog.default,
+            complete: true,
+            unreachable: false,
         }
     }
 
@@ -265,10 +293,6 @@ impl LaunchModels {
         answer
     }
 
-    /// Whether a launch of `row` on `harness_model` may go ahead. The check
-    /// does no I/O and reads only the last offer answered for the row. With no
-    /// answered offer, or an incomplete one, the launch goes ahead. Only a
-    /// complete offer that lacks the model refuses it.
     pub fn check_offered(&self, row: LaunchRow, harness_model: &str) -> Result<(), NotOffered> {
         let answered = self.answered.lock().unwrap_or_else(|e| e.into_inner());
         match answered.get(&row.key()) {

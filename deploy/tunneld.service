@@ -30,7 +30,7 @@ ExecStart=/usr/local/bin/tunneld run --config __PREFIX__/tunneld.toml
 Restart=on-failure
 RestartSec=2
 
-# Keep files private by default. The registry contains device records, push
+# The registry contains device records, push
 # subscriptions and unexpired tokens that can enrol devices with watch/stop
 # rights. The daemon explicitly writes keys.json and registry.json at 0600.
 # This umask protects other files, such as spools or caches, from being

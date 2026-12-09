@@ -130,20 +130,35 @@ export function folderLine(cwd: string): string {
   return `in ${displaySafe(cwd)}`;
 }
 
+/** The updater's refusal sentences that have an approved wording on screen,
+ * keyed by the sentence the updater sends. Any other reason keeps the
+ * updater's own sentence. */
+export const UPDATER_REFUSAL_WORDS: Readonly<Record<string, string>> = {
+  'Not run: the updater could not start it.': 'Not run. It could not be started.',
+  'Not run: the updater was busy.': 'Not run. Busy. Try again.',
+  "Not run: this device's deploy key is not trusted.": 'Not run. This device’s deploy key is not trusted.',
+  // The operator's wordings of 28 November, each after "Not run." as above.
+  'Not run: a deploy is being installed.': 'Not run. A deploy is being installed. Try again after it.',
+  'Not run: the request is no longer waiting.': 'Not run. No longer waiting.',
+  'Not run: the approval could not be read.': 'Not run. The approval could not be read. Try again.',
+  'Not run: no updater is set up on this computer.': 'Not run. No updater is set up on the computer.',
+};
+
 /** Normalize older senders' bare refusal reasons to the updater's
- * `Not run:` sentence format. */
+ * `Not run:` sentence format, then draw the approved wording where there is one. */
 export function rootResultSentence(r: RootResult): string {
   switch (r.outcome) {
     case 'running': return 'Running as root…';
     case 'ran': return r.exit_code !== undefined ? `Ran as root. Exit status ${r.exit_code}.` : 'Ran as root.';
     case 'declined': return 'Declined.';
-    case 'expired': return 'No answer came. It expired.';
-    case 'withdrawn': return 'The session stopped waiting. Nothing ran.';
+    case 'expired': return 'No answer. It expired.';
+    case 'withdrawn': return 'The resident stopped waiting. Nothing ran.';
     case 'refused': {
       const m = r.message.trim();
       if (m === '') return 'Not run.';
       const body = (m.startsWith('Not run:') ? m : `Not run: ${m}`).replace(/\.+$/, '');
-      return `${body}.`;
+      const sentence = `${body}.`;
+      return UPDATER_REFUSAL_WORDS[sentence] ?? sentence;
     }
   }
 }

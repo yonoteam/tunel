@@ -54,7 +54,7 @@ runIf('editor-screen: a Markdown file, rendered, then edited from the keyboard a
 
     await screen.waitForSelector('[data-file-rendered] h3');
     const sw = await target(screen, '[data-editor-screen] .word-switch');
-    const bar = await screen.box('[data-editor-screen] > .filesnav');
+    const bar = await screen.box('[data-editor-screen] > [data-session-top]');
     expect(bar.x + bar.width - (sw.x + sw.width), 'the switch ends at the bar\'s right').toBeLessThan(24);
     expect(await screen.page.locator('[data-file-switch]').isChecked()).toBe(true);
     expect(await screen.page.locator('[data-edit-bar]').isVisible()).toBe(false);
@@ -183,6 +183,37 @@ runIf('editor-resting-caret-after-blur: a tapped place keeps a drawn cursor once
     expect(caret.y, 'the caret stands on the tapped line').toBeGreaterThanOrEqual(line.y - 2);
     expect(caret.y, 'and not below it').toBeLessThanOrEqual(line.y + line.height);
     await screen.shot('editor-resting-caret', { fullPage: false });
+  }, {}, { device: 'iPhone XR' });
+}, 180_000);
+
+// LaTeX is prose: a long line wraps into several rows and nothing scrolls sideways.
+runIf('editor-tex-wraps: a long .tex line spans several rows and the editor does not scroll sideways', async () => {
+  await deviceStory('editor-tex-wraps', async (stack, screen) => {
+    await stack.startResident('weekly');
+    const prose = 'a long sentence of prose '.repeat(12).trim();
+    writeFileSync(path.join(stack.dir, 'work', 'weekly', 'paper.tex'), `short\n${prose}\nshort again\n`);
+    await screen.open();
+    await screen.tap('weekly');
+    await screen.waitForSelector('[data-open-files]');
+    await screen.page.locator('[data-open-files]').first().tap();
+    await screen.waitForText('paper.tex');
+    await screen.tap('paper.tex');
+    await screen.waitForSelector('[data-editor-host] .cm-line:nth-child(3)');
+    expect(screen.page.viewportSize()).toEqual({ width: 414, height: 896 });
+    const m = await screen.page.evaluate(() => {
+      const lines = Array.from(document.querySelectorAll('[data-editor-host] .cm-line')) as HTMLElement[];
+      const scroller = document.querySelector('[data-editor-host] .cm-scroller') as HTMLElement;
+      return {
+        heights: lines.map((l) => l.getBoundingClientRect().height),
+        lineHeight: parseFloat(getComputedStyle(lines[1]!).lineHeight),
+        scrollWidth: scroller.scrollWidth,
+        clientWidth: scroller.clientWidth,
+      };
+    });
+    expect(m.heights[1]! / m.lineHeight, 'the long line spans several rows').toBeGreaterThan(2.5);
+    expect(m.scrollWidth, 'nothing scrolls sideways').toBe(m.clientWidth);
+    await screen.assertNoOverflow();
+    await screen.shot('editor-tex-wraps', { fullPage: false });
   }, {}, { device: 'iPhone XR' });
 }, 180_000);
 

@@ -59,6 +59,9 @@ export interface EditorHandle {
   /// scrolls that text back under the point. The editor draws only the
   /// lines near the screen and estimates the rest, so the scroll is left to it.
   holdAt(at: { x: number; y: number }): (k: number) => void;
+  /// Scrolls the selection's head into view, `margin` clear of the
+  /// scroller's edges, by the least move. Never focuses the editor.
+  revealSelection(margin: number): void;
   destroy(): void;
 }
 
@@ -235,6 +238,7 @@ export function mountEditor(
     });
   };
 
+  const wraps = opts.lang === 'markdown' || opts.lang === 'latex';
   const view: EditorView = new EditorView({
     parent,
     state: EditorState.create({
@@ -246,8 +250,8 @@ export function mountEditor(
         // Never pruned, so Undo always reaches the opening text.
         history({ minDepth: Infinity }),
         drawSelection(),
-        // Wrap Markdown for reading on narrow screens. Code keeps its rows.
-        opts.lang === 'markdown' ? EditorView.lineWrapping : [],
+        // Wrap prose (Markdown, LaTeX) for reading on narrow screens. Code keeps its rows.
+        wraps ? EditorView.lineWrapping : [],
         keymap.of([...defaultKeymap, ...historyKeymap]),
         languageExtension(opts.lang),
         syntaxHighlighting(style),
@@ -261,8 +265,8 @@ export function mountEditor(
         }),
         // Only unwrapped content may extend past its scroller's edge.
         EditorView.contentAttributes.of({
-          autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
-          ...(opts.lang === 'markdown' ? {} : { 'data-scrolls-x': '' }),
+          autocapitalize: 'off', autocorrect: wraps ? 'on' : 'off', spellcheck: 'false',
+          ...(wraps ? {} : { 'data-scrolls-x': '' }),
         }),
         EditorView.updateListener.of((u) => { if (u.docChanged) schedule(); }),
       ],
@@ -339,6 +343,11 @@ export function mountEditor(
       const into = row ? at.y - row.top : 0;
       return (k) => view.dispatch({
         effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: at.y - top - into * k }),
+      });
+    },
+    revealSelection(margin) {
+      view.dispatch({
+        effects: EditorView.scrollIntoView(view.state.selection.main.head, { y: 'nearest', yMargin: margin }),
       });
     },
     destroy() {

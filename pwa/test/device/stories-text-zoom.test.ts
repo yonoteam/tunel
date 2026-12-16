@@ -10,6 +10,7 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { FINGER_IDS, pinch as fingersPinch } from './fingers.js';
 
 afterEach(async () => {
   await teardownLiveDeviceStory();
@@ -28,7 +29,7 @@ interface Pinched { during: string[]; transformed: boolean; blockScaled: boolean
  *  `gap`, the centre is just below a paragraph, where no text is under it.
  *  With `on`, the centre is on the first element `on` selects. */
 async function pinch(screen: Screen, text: string, from: number, to: number, gap = false, on = ''): Promise<Pinched> {
-  return screen.page.evaluate(async ({ text, from, to, gap, on }) => {
+  return screen.page.evaluate(async ({ text, from, to, gap, on, ids }) => {
     const frame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
     const body = document.querySelector('[data-file-body]') as HTMLElement;
     const box = body.getBoundingClientRect();
@@ -51,10 +52,11 @@ async function pinch(screen: Screen, text: string, from: number, to: number, gap
       if (document.elementFromPoint(mid.x, mid.y)?.closest(text)) throw new Error('the centre is on text, not between paragraphs');
     }
     const size = () => getComputedStyle(document.querySelector(`[data-file-body] ${text}`)!).fontSize;
-    const finger = (type: string, id: number, half: number) => {
-      const x = mid.x + (id === 1 ? -half : half);
+    // `which` 0 is the left finger, 1 the right.
+    const finger = (type: string, which: 0 | 1, half: number) => {
+      const x = mid.x + (which === 0 ? -half : half);
       const at = document.elementFromPoint(x, mid.y) ?? body;
-      at.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: id, clientX: x, clientY: mid.y, pointerType: 'touch' }));
+      at.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: ids[which], clientX: x, clientY: mid.y, pointerType: 'touch' }));
     };
     // The character under the centre: its block's text, its offset in it,
     // and how far above the centre its top is.
@@ -93,12 +95,12 @@ async function pinch(screen: Screen, text: string, from: number, to: number, gap
       range.selectNodeContents(block);
       return new Set([...range.getClientRects()].filter((b) => b.width > 0).map((b) => Math.round(b.bottom))).size;
     };
+    finger('pointerdown', 0, from / 2);
     finger('pointerdown', 1, from / 2);
-    finger('pointerdown', 2, from / 2);
     for (let i = 1; i <= 10; i++) {
       const half = (from + (to - from) * i / 10) / 2;
+      finger('pointermove', 0, half);
       finger('pointermove', 1, half);
-      finger('pointermove', 2, half);
       await frame();
       during.push(size());
       transformed ||= [...body.querySelectorAll<HTMLElement>('*')].some((c) => c.style.transform !== '');
@@ -106,8 +108,8 @@ async function pinch(screen: Screen, text: string, from: number, to: number, gap
     }
     const rowsDuring = rows();
     const underDuring = under();
-    finger('pointerup', 2, to / 2);
     finger('pointerup', 1, to / 2);
+    finger('pointerup', 0, to / 2);
     for (let i = 0; i < 4; i++) await frame();
 
     const zoom = body.style.getPropertyValue('--text-zoom');
@@ -115,18 +117,42 @@ async function pinch(screen: Screen, text: string, from: number, to: number, gap
     const block = [...body.querySelectorAll(text)].find((el) => el.textContent === char.text);
     const drift = block ? mid.y - topOf(block, char.offset) - char.above * ratio : NaN;
     return { during, transformed, blockScaled, rowsDuring, rowsAfter: rows(), underDuring, drift, before, after: under(), zoom };
-  }, { text, from, to, gap, on });
+  }, { text, from, to, gap, on, ids: FINGER_IDS });
 }
 
 /** Halfway down, so that zooming out leaves text above the paragraph to
  *  scroll by: the lines re-wrap, and near the top of the file the paragraph
- *  cannot stay under the fingers. */
-async function scrollDown(screen: Screen, scroller: string): Promise<void> {
-  await screen.page.evaluate((sel) => {
-    const el = document.querySelector(sel)!;
-    el.scrollTop = el.scrollHeight / 2;
-  }, scroller);
-  await screen.page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+ *  cannot stay under the fingers. Then, if the pinch centre is not on a
+ *  `text` block with text in it, the nearest one is moved under it. The
+ *  editor's scroll height is an estimate until it has measured its lines, so
+ *  half of it lands on a different line from run to run, and a blank line
+ *  between paragraphs (an empty `.cm-line`) can be the one under the centre.
+ *  Each scroll waits for the scroller's `scroll` event, which the editor
+ *  draws the lines it now shows from, and then two frames. */
+async function scrollDown(screen: Screen, scroller: string, text: string): Promise<void> {
+  await screen.page.evaluate(async ({ sel, text }) => {
+    const frame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+    const el = document.querySelector(sel) as HTMLElement;
+    const scrollTo = async (top: number) => {
+      const was = el.scrollTop;
+      const scrolled = new Promise<void>((r) => el.addEventListener('scroll', () => r(), { once: true }));
+      el.scrollTop = top;
+      if (el.scrollTop !== was) await scrolled;
+      await frame();
+      await frame();
+    };
+    await scrollTo(el.scrollHeight / 2);
+    const body = document.querySelector('[data-file-body]') as HTMLElement;
+    const box = body.getBoundingClientRect();
+    const mid = { x: box.left + box.width / 2, y: box.top + box.height * 0.6 };
+    const under = document.elementFromPoint(mid.x, mid.y)?.closest(text);
+    if (under && /\S/.test(under.textContent ?? '')) return;
+    const gap = (r: DOMRect) => (mid.y < r.top ? r.top - mid.y : mid.y > r.bottom ? mid.y - r.bottom : 0);
+    const nearest = [...body.querySelectorAll(text)].filter((b) => /\S/.test(b.textContent ?? ''))
+      .map((b) => b.getBoundingClientRect()).sort((a, b) => gap(a) - gap(b))[0];
+    if (!nearest) throw new Error(`no ${text} with text near the pinch centre`);
+    await scrollTo(el.scrollTop + nearest.top + nearest.height / 2 - mid.y);
+  }, { sel: scroller, text });
 }
 
 runIf('text-zoom: a pinch scales the text as a picture, then sets the size once and keeps the paragraph under the fingers', async () => {
@@ -141,7 +167,7 @@ runIf('text-zoom: a pinch scales the text as a picture, then sets the size once 
     await screen.tap('notes.md');
     await screen.waitForSelector('[data-file-rendered] p');
 
-    await scrollDown(screen, '[data-file-body] > .md');
+    await scrollDown(screen, '[data-file-body] > .md', 'p');
     const rendered = await pinch(screen, 'p', 200, 100);
     expect(new Set(rendered.during), 'the font size changed while the fingers moved').toEqual(new Set(['16px']));
     expect(rendered.transformed, 'nothing scaled while the fingers moved').toBe(true);
@@ -166,7 +192,7 @@ runIf('text-zoom: a pinch scales the text as a picture, then sets the size once 
 
     await screen.page.locator('[data-editor-screen] .word-switch').tap();
     await screen.waitForSelector('[data-editor-host] .cm-content');
-    await scrollDown(screen, '[data-file-body] .cm-scroller');
+    await scrollDown(screen, '[data-file-body] .cm-scroller', '.cm-line');
     const edited = await pinch(screen, '.cm-line', 100, 200);
     // The code block's pinch left the text at 150%, which the editor keeps.
     expect(new Set(edited.during), 'the font size changed while the fingers moved').toEqual(new Set(['19.5px']));
@@ -178,5 +204,35 @@ runIf('text-zoom: a pinch scales the text as a picture, then sets the size once 
     expect(edited.rowsAfter, 'the lines re-wrapped when the fingers lifted').toBe(edited.rowsDuring);
     expect(Math.abs(edited.drift), `the character under the fingers moved ${edited.drift}px`).toBeLessThan(4);
     await screen.shot('text-zoom-editor-in');
+  });
+}, 180_000);
+
+// A tap leaves the engine's mouse where it landed, and WebKit then sends a
+// real pointermove from it whenever the page scrolls under it (measured:
+// pointerId 1, pointerType 'mouse', at the last tap's point). Here the mouse
+// moves on purpose after the last finger move, where a scroll's move landed
+// under load. A finger that shares the mouse's id is moved by it, and the
+// pinch sets the size from a distance the fingers never had.
+runIf('text-zoom: the mouse a tap left behind does not move a finger of a pinch', async () => {
+  await deviceStory('text-zoom-mouse', async (stack, screen) => {
+    await stack.startResident('weekly');
+    writeFileSync(path.join(stack.dir, 'work', 'weekly', 'notes.md'), NOTES);
+    await screen.open();
+    await screen.tap('weekly');
+    await screen.waitForSelector('[data-open-files]');
+    await screen.page.locator('[data-open-files]').first().tap();
+    await screen.waitForText('notes.md');
+    await screen.tap('notes.md');
+    await screen.waitForSelector('[data-file-rendered] p');
+
+    const box = await screen.box('[data-file-body]');
+    const mid = { x: box.x + box.width / 2, y: box.y + box.height * 0.6 };
+    await fingersPinch(screen.page, {
+      mid, ratio: 1.5, moves: 10, end: 'lift',
+      afterMove: async (step) => { if (step === 10) await screen.page.mouse.move(box.x + 20, box.y + 20); },
+    });
+    await screen.page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
+    const zoom = await screen.page.locator('[data-file-body]').evaluate((el) => (el as HTMLElement).style.getPropertyValue('--text-zoom'));
+    expect(Number(zoom), `the text zoom after a pinch to 150%: ${zoom}`).toBeCloseTo(1.5, 6);
   });
 }, 180_000);

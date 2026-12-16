@@ -406,6 +406,84 @@ fn tunel_stage_sh_cancel_frees_the_pending_slot() {
     );
 }
 
+/// Serves every connection to `socket` with `reply`, recording the header line
+/// each connection sent. The header is recorded before the reply is written,
+/// so once the script has exited every connection it made is in the list.
+fn serve_canned_replies(
+    socket: &Path,
+    reply: &'static str,
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{Read as _, Write as _};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&headers);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = Vec::new();
+            if stream.read_to_end(&mut request).is_err() {
+                return;
+            }
+            let header = request.split(|b| *b == b'\n').next().unwrap_or_default();
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(header).into_owned());
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        }
+    });
+    headers
+}
+
+/// The cancel branch exits with the status of its reply check, removes its
+/// temporary response file, and never goes on to stage. The repository is a
+/// complete fake build, so a cancel that fell through would stage it and
+/// make a second connection.
+/// Observed mutation: deleting the cancel branch's `exit "$CANCEL_STATUS"`
+/// staged the fake build after each cancel, a second connection.
+/// Observed failure before the fix: with `exec python3` the EXIT trap never
+/// ran, and the response file stayed in the repository's tmp/.
+fn assert_cancel_returns(reply: &'static str, expected_status: i32) {
+    assert_transport_tools();
+    let repo_dir = tempfile::tempdir().unwrap();
+    build_fake_repo(repo_dir.path());
+    let socket = repo_dir.path().join("stage.sock");
+    let headers = serve_canned_replies(&socket, reply);
+
+    let script = repo_root().join("scripts/tunel-stage.sh");
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script)
+        .arg("--cancel")
+        .arg("request-id")
+        .env("REPO_ROOT", repo_dir.path())
+        .env(
+            "TUNEL_TEST_ONLY_SANDBOX_BIN",
+            fake_sandbox_path(repo_dir.path()),
+        )
+        .env("STAGE_SOCKET", &socket);
+    let output = run_with_timeout(cmd, "tunel-stage.sh --cancel", "killed");
+
+    assert_eq!(output.status.code(), Some(expected_status), "{output:?}");
+    let headers = headers.lock().unwrap().clone();
+    assert_eq!(headers.len(), 1, "connections made: {headers:?}");
+    let header: serde_json::Value = serde_json::from_str(&headers[0]).unwrap();
+    assert_eq!(header["verb"], "cancel", "{headers:?}");
+    let left: Vec<_> = std::fs::read_dir(repo_dir.path().join("tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "temporary files left in tmp/: {left:?}");
+}
+
+#[test]
+fn tunel_stage_sh_cancel_that_clears_exits_0_and_leaves_nothing() {
+    assert_cancel_returns(r#"{"ok":true,"cleared":true}"#, 0);
+}
+
+#[test]
+fn tunel_stage_sh_cancel_that_is_refused_exits_1_and_leaves_nothing() {
+    assert_cancel_returns(r#"{"ok":false,"reason":"no such stage"}"#, 1);
+}
+
 /// An empty asset directory would otherwise produce a deploy containing only
 /// binaries, with no `pwa/` target. Require the local emptiness diagnostic
 /// before any connection attempt.
@@ -627,11 +705,12 @@ fn private_tmp_refusal_never_connects_to_the_stage_socket() {
         "uppercase X",
         "tmpfiles command failed",
     ] {
-        let dir = tempfile::tempdir_in(Path::new("../../tmp")).unwrap();
+        std::fs::create_dir_all("../../tmp/t").unwrap();
+        let dir = tempfile::tempdir_in(Path::new("../../tmp/t")).unwrap();
         build_fake_repo(dir.path());
         let cp = dir.path().join("target/release/tunel-cp");
         std::fs::write(&cp, format!("#!/bin/sh\ncase \"$1\" in sandbox-interface) echo 1;; check-private-tmp) echo '{reason}' >&2; exit 97;; *) exit 91;; esac\n")).unwrap();
-        let socket = Path::new("../../tmp")
+        let socket = Path::new("../../tmp/t")
             .join(dir.path().file_name().unwrap())
             .join("stage.sock");
         let listener = UnixListener::bind(&socket).unwrap();

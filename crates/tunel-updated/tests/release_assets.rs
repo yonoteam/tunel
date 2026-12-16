@@ -32,6 +32,13 @@ fn repo_root() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
+/// A directory under the checkout's tmp/t/, which scripts/run.sh empties.
+fn scratch() -> tempfile::TempDir {
+    let parent = repo_root().join("tmp/t");
+    std::fs::create_dir_all(&parent).unwrap();
+    tempfile::tempdir_in(parent).unwrap()
+}
+
 fn build_fake_tree(dir: &Path, with_resident: bool) {
     let bin_dir = dir.join("target/release");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -99,7 +106,7 @@ fn build_bundle(dir: &Path, out: &Path, commit: &str, summary: &str) -> std::pro
 
 #[test]
 fn build_bundle_output_is_accepted_by_the_updater() {
-    let dir = tempfile::tempdir_in(repo_root().join("tmp")).unwrap();
+    let dir = scratch();
     build_fake_tree(dir.path(), true);
     let out = dir.path().join("bundle.tar");
     let output = build_bundle(dir.path(), &out, "abc1234", "Tunel 0.1.0");
@@ -119,7 +126,7 @@ fn build_bundle_output_is_accepted_by_the_updater() {
 
 #[test]
 fn build_bundle_names_a_missing_binary() {
-    let dir = tempfile::tempdir_in(repo_root().join("tmp")).unwrap();
+    let dir = scratch();
     build_fake_tree(dir.path(), false);
     let out = dir.path().join("bundle.tar");
     let output = build_bundle(dir.path(), &out, "abc1234", "Tunel 0.1.0");
@@ -134,7 +141,7 @@ fn build_bundle_names_a_missing_binary() {
 
 #[test]
 fn build_bundle_preserves_explicitly_empty_metadata() {
-    let dir = tempfile::tempdir_in(repo_root().join("tmp")).unwrap();
+    let dir = scratch();
     build_fake_tree(dir.path(), true);
     let out = dir.path().join("bundle.tar");
     let output = build_bundle(dir.path(), &out, "", "");
@@ -173,7 +180,7 @@ fn release(dir: &Path, version: &str, out: &Path) -> std::process::Output {
 }
 
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir_in(repo_root().join("tmp")).unwrap();
+    let dir = scratch();
     build_fake_tree(dir.path(), true);
     dir
 }

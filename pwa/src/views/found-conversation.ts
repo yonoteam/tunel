@@ -3,7 +3,7 @@ import { conversationLinkIndicator, type ConversationLink } from './link-indicat
 // Show a shell-started Claude Code conversation read-only, with session-style
 // messages and tool calls, updating while open as requested by the operator.
 // Keep page following and shell rendering together because they share state.
-import { backLabel, el, dismissible, clockTime, withToneIcon } from './parts.js';
+import { el, dismissible, clockTime, topBar, withToneIcon } from './parts.js';
 import { traceRow, type TraceContext } from './session-parts.js';
 import { drawnEntries, EDGE_PX } from './session-tail.js';
 import { foldCompactionSummaries, toTraceItems, type TraceItem } from '../trace.js';
@@ -607,24 +607,18 @@ export function renderFoundConversation(root: HTMLElement, s: FoundConversationS
     root.replaceChildren();
     shell = el('div', { className: 'session-column found-conversation' });
     shell.setAttribute('data-found', s.foundId);
-    const top = el('div', { className: 'session-top' });
-    top.setAttribute('data-session-top', '');
-    const back = el('button', { className: 'back-btn' });
-    back.replaceChildren(backLabel('Spawned'));
-    back.setAttribute('data-back', '');
-    back.addEventListener('click', () => h.onBack());
-    top.appendChild(back);
     const title = el('h2');
     title.setAttribute('data-found-title', '');
     title.appendChild(el('span', { className: 'spawned-task-label' }, FOUND_LABEL));
     const nick = el('span', { className: 'spawned-nickname' });
     nick.setAttribute('data-found-nickname', '');
     title.appendChild(nick);
-    top.appendChild(title);
     const linkSlot = el('span', { className: 'session-link-slot' });
     linkSlot.setAttribute('data-link-slot', '');
-    top.appendChild(linkSlot);
-    shell.appendChild(top);
+    shell.appendChild(topBar({
+      back: { label: 'Spawned', marker: 'data-back', onClick: () => h.onBack() },
+      title, trailing: [linkSlot],
+    }));
     const readOnly = el('div', { className: 'native-read-only' }, FOUND_READ_ONLY);
     readOnly.setAttribute('data-found-read-only', '');
     shell.appendChild(readOnly);

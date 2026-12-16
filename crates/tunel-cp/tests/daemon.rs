@@ -1857,7 +1857,7 @@ fn a_handoff_whose_process_died_mid_kill_does_not_strand_the_record_forever() {
     // and close handlers suppress handoff states, and phone resume and forget refuse a kill in
     // flight. Reconciliation must resolve the abandoned declaration. Keep scratch inside the
     // checkout and use a relative socket path to stay within `sockaddr_un` limits.
-    let scratch = std::path::Path::new("../../tmp/multi-resident-workspaces");
+    let scratch = std::path::Path::new("../../tmp/t/multi-resident-workspaces");
     std::fs::create_dir_all(scratch).unwrap();
     let dir = tempfile::tempdir_in(scratch).unwrap();
     let tunnel = FakeTunnel::bind_in(dir.path());

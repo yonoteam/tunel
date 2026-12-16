@@ -12,7 +12,6 @@ const NOT_APP_WORDING = [
   '.spawned-nickname',
   '.dirrow .name',
   '.crumb',
-  '.pathtext',
   '[data-quoted]',
 ].join(', ');
 

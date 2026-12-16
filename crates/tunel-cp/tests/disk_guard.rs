@@ -591,9 +591,11 @@ fn a_failed_probe_keeps_the_last_warning_and_does_not_start_a_new_episode() {
 #[test]
 fn real_probe_resolves_missing_paths_and_symlink_aliases_without_filling_a_disk() {
     use tunel_cp::daemon::disk_guard::{FsProbe, SystemProbe};
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t");
+    std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::Builder::new()
         .prefix("disk-probe-")
-        .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp"))
+        .tempdir_in(scratch)
         .unwrap();
     let alias = dir.path().join("alias");
     std::os::unix::fs::symlink(dir.path(), &alias).unwrap();

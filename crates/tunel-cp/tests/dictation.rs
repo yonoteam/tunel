@@ -38,10 +38,10 @@ fn accept(listener: &UnixListener) -> UnixStream {
 
 impl Rig {
     fn new() -> Self {
-        std::fs::create_dir_all("tmp").unwrap();
+        std::fs::create_dir_all("../../tmp/t").unwrap();
         let dir = tempfile::Builder::new()
             .prefix("dict-")
-            .tempdir_in("tmp")
+            .tempdir_in("../../tmp/t")
             .unwrap();
         let base = dir
             .path()
@@ -1173,10 +1173,10 @@ fn service_loss_after_accepted_finish_is_final_unavailable() {
 
 #[test]
 fn vocabulary_has_deterministic_priority_unicode_deduplication_and_utf8_caps() {
-    std::fs::create_dir_all("tmp").unwrap();
+    std::fs::create_dir_all("../../tmp/t").unwrap();
     let dir = tempfile::Builder::new()
         .prefix("vocab-")
-        .tempdir_in("tmp")
+        .tempdir_in("../../tmp/t")
         .unwrap();
     let cfg = CpBuilder::new(dir.path()).config();
     testing::register_resident_at(&cfg.registry_path, "resident", ResidentState::Stopped);
@@ -1205,7 +1205,7 @@ fn vocabulary_has_deterministic_priority_unicode_deduplication_and_utf8_caps() {
         "stop_ack VecDeque",
     )
     .0;
-    assert_eq!(&terms[..4], &["Tunel", "Äther", "Resident Name", "tmp"]);
+    assert_eq!(&terms[..4], &["Tunel", "Äther", "Resident Name", ".."]);
     assert!(terms.iter().position(|x| x == "Alpha.ts") < terms.iter().position(|x| x == "zeta.rs"));
     assert!(terms.iter().position(|x| x == "Arc") < terms.iter().position(|x| x == "VecDeque"));
     assert_eq!(
@@ -1478,10 +1478,10 @@ fn a_dropped_final_still_releases_the_service_and_never_becomes_a_stored_retry()
 
 #[test]
 fn vocabulary_skips_invalid_lines_and_oversized_terms_and_never_recurses_or_reads_past_file_cap() {
-    std::fs::create_dir_all("tmp").unwrap();
+    std::fs::create_dir_all("../../tmp/t").unwrap();
     let dir = tempfile::Builder::new()
         .prefix("words-")
-        .tempdir_in("tmp")
+        .tempdir_in("../../tmp/t")
         .unwrap();
     let cfg = CpBuilder::new(dir.path()).config();
     testing::register_resident_at(&cfg.registry_path, "r", ResidentState::Stopped);

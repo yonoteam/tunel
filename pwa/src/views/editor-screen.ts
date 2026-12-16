@@ -9,14 +9,15 @@ import { installTextZoom } from './text-zoom.js';
  *  survives redraws, so the cursor, the selection, Undo's history and the
  *  open keyboard are never rebuilt. */
 
-import { backLabel, dismissible, el, LOADING, message, pathIcon, wordSwitch } from './parts.js';
+import { backLabel, dismissible, el, LOADING, message, pathField, pathGlyph, pathIcon, topBar, wordSwitch } from './parts.js';
 import { renderMarkdown, upgradeMarkdownPaths } from './markdown.js';
 import { EDGE_REFUSAL_SENTENCE } from './files.js';
 import { readRefusalSentence } from '../model/refusals.js';
 import type { EditorDoc, Origin } from '../model/types.js';
-import { isMarkdown, texPdfSibling } from '../model/editor-doc.js';
+import { texPdfSibling } from '../model/editor-doc.js';
 import { clearPdfFrame, syncPdfFrame } from './pdf-frame.js';
 import { NOTHING_CAME_BACK, refusalSentence } from './preview.js';
+import { setEditorReveal } from './viewport-lock.js';
 import { editorTakesText, type DictationTarget } from '../dictation.js';
 // Types only: the editor module is loaded at run time (`/editor.js`).
 import type { EditorHandle, EditorLang } from '../editor/editor.js';
@@ -153,9 +154,14 @@ export function editorSaved(root: ParentNode, doc: EditorDoc): void {
   found.m.handle.markSaved();
 }
 
+/* The mounted editor whose reveal the viewport lock holds. */
+let revealing: Mounted | null = null;
+
 function destroyMounted(host: HTMLElement | null): void {
   if (!host) return;
-  mounted.get(host)?.handle.destroy();
+  const m = mounted.get(host);
+  if (m !== undefined && m === revealing) { setEditorReveal(null); revealing = null; }
+  m?.handle.destroy();
   mounted.delete(host);
 }
 
@@ -469,6 +475,8 @@ function drawEditor(body: HTMLElement, view: EditorScreenView, h: EditorScreenHa
       }),
     };
     mounted.set(host, record);
+    revealing = record;
+    setEditorReveal((margin) => record.handle.revealSelection(margin));
     m = record;
   }
   const rec = m!;
@@ -594,33 +602,19 @@ export function renderEditorScreen(root: HTMLElement, view: EditorScreenView, h:
     shell.setAttribute('data-editor-model', view.modelId);
     shell.setAttribute('data-editor-path', view.path);
 
-    const nav = el('div', { className: 'filesnav' });
-    const back = el('button', { className: 'back-btn' });
-    back.setAttribute('type', 'button');
-    back.setAttribute('data-file-back', '');
-    nav.appendChild(back);
-    const title = el('div', { className: 'filestitle' }, leaf(view.path));
+    const title = el('h2', {}, leaf(view.path));
     title.setAttribute('data-file-title', '');
-    nav.appendChild(title);
     const slot = el('div', { className: 'source-slot' });
     slot.setAttribute('data-file-right', '');
     slot.appendChild(wordSwitch('App', 'data-file-switch'));
-    nav.appendChild(slot);
-    shell.appendChild(nav);
+    const bar = topBar({
+      back: { label: view.back, marker: 'data-file-back', onClick: () => h.onFileBack() },
+      title, trailing: [slot],
+    });
+    bar.querySelector('[data-file-back]')!.setAttribute('data-label', view.back);
+    shell.appendChild(bar);
 
-    const field = el('div', { className: 'field pathfield' });
-    const glyph = el('span', { className: 'pathglyph' });
-    glyph.setAttribute('aria-hidden', 'true');
-    field.appendChild(glyph);
-    const input = el('input') as HTMLInputElement;
-    input.setAttribute('data-file-path', '');
-    input.setAttribute('aria-label', 'Path');
-    input.setAttribute('autocapitalize', 'off');
-    input.setAttribute('autocorrect', 'off');
-    input.setAttribute('autocomplete', 'off');
-    input.setAttribute('spellcheck', 'false');
-    field.appendChild(input);
-    shell.appendChild(field);
+    shell.appendChild(pathField({ value: view.path, marker: 'data-file-path' }));
     root.appendChild(shell);
   }
   const s = shell!;
@@ -634,7 +628,7 @@ export function renderEditorScreen(root: HTMLElement, view: EditorScreenView, h:
   const slot = s.querySelector('[data-file-right]') as HTMLElement;
   syncRightSlot(slot, s.querySelector('[data-file-switch]') as HTMLInputElement, {
     switchable: view.switchable, on: view.rendered, dirty: view.doc.dirty === true,
-    keepSwitchWhileDirty: isMarkdown(view.path),
+    keepSwitchWhileDirty: true,
     onSwitch: (on) => h.onEditorSwitch(on),
     onUndo: () => {
       // A recording holds fixed positions in the text. Undoing an earlier
@@ -647,9 +641,7 @@ export function renderEditorScreen(root: HTMLElement, view: EditorScreenView, h:
 
   const input = s.querySelector('[data-file-path]') as HTMLInputElement;
   const glyph = input.previousElementSibling as HTMLElement;
-  const refreshGlyph = () => {
-    glyph.textContent = input.value.startsWith('/') ? '' : input.value === '' ? '~' : '~/';
-  };
+  const refreshGlyph = () => { glyph.textContent = pathGlyph(input.value); };
   if (document.activeElement !== input && input.value !== view.path && !input.hasAttribute('data-typed')) {
     input.value = view.path;
   }

@@ -8,7 +8,7 @@ pub fn scratch() -> std::io::Result<tempfile::TempDir> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
     let checkout = crate_dir.parent().unwrap().parent().unwrap();
     // Preserve the short checkout alias even when scratch lives outside it.
-    let root = relative(&checkout.join("tmp/install-fixtures"));
+    let root = relative(&checkout.join("tmp/t/install-fixtures"));
     std::fs::create_dir_all(&root).unwrap();
     tempfile::tempdir_in(root)
 }

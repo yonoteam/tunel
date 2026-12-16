@@ -5,6 +5,17 @@
   },
   "diagnostics": {
     "exemplars": {
+      "action": {
+        "kind": "action",
+        "name": "back",
+        "t": 3120
+      },
+      "action-back-outcome": {
+        "kind": "action",
+        "name": "back",
+        "outcome": "save-then-leave",
+        "t": 3125
+      },
       "callback-gap": {
         "activity": "scrolling",
         "gap_ms": 220,
@@ -40,6 +51,12 @@
         "t": 3200,
         "text": "hello"
       },
+      "focus-editor": {
+        "change": "gained",
+        "field": "data-editor-host",
+        "kind": "focus",
+        "t": 3250
+      },
       "history": {
         "at": "m1",
         "batch": 3,
@@ -57,6 +74,96 @@
         "since_ask_ms": 140,
         "t": 2500
       },
+      "layout": {
+        "back": [
+          8,
+          4,
+          60,
+          40
+        ],
+        "back_hit": true,
+        "column": [
+          0,
+          0,
+          393,
+          396
+        ],
+        "column_scroll": 0,
+        "field": {
+          "clip": [
+            16,
+            120,
+            361,
+            30
+          ],
+          "name": "data-rename-input",
+          "rect": [
+            16,
+            120,
+            361,
+            40
+          ]
+        },
+        "file_kind": "tex",
+        "header": [
+          0,
+          0,
+          393,
+          48
+        ],
+        "kind": "layout",
+        "layout_h": 793,
+        "layout_w": 393,
+        "moment": "settled",
+        "screen": "file-edit",
+        "scroll_y": 0,
+        "sheet": [
+          0,
+          -4,
+          393,
+          400
+        ],
+        "t": 4000,
+        "vv_h": 396,
+        "vv_scale_pct": 100,
+        "vv_top": 0
+      },
+      "layout-editor-no-caret": {
+        "column_scroll": 0,
+        "field": {
+          "clip": [
+            0,
+            48,
+            393,
+            300
+          ],
+          "name": "data-editor-host"
+        },
+        "file_kind": "md",
+        "kind": "layout",
+        "layout_h": 793,
+        "layout_w": 393,
+        "moment": "focus",
+        "screen": "file-edit",
+        "scroll_y": 0,
+        "t": 4015,
+        "vv_h": 396,
+        "vv_scale_pct": 100,
+        "vv_top": 0
+      },
+      "layout-minimal": {
+        "column_scroll": 0,
+        "kind": "layout",
+        "layout_h": 793,
+        "layout_w": 393,
+        "moment": "start",
+        "screen": "workspaces",
+        "scroll_y": 0,
+        "t": 4010,
+        "vv_h": 0,
+        "vv_scale_pct": 100,
+        "vv_top": 0
+      },
       "lifecycle": {
         "change": "pageshow-restored",
         "kind": "lifecycle",
@@ -73,6 +180,28 @@
         "kind": "link",
         "rtt_ms": 38,
         "t": 3550
+      },
+      "link-timeout": {
+        "change": "timeout",
+        "kind": "link",
+        "t": 3560
+      },
+      "pdf": {
+        "canvas_mib": 96,
+        "change": "drawn",
+        "kind": "pdf",
+        "ms": 412,
+        "page": 3,
+        "t": 3570,
+        "zoom_pct": 250
+      },
+      "pdf-resize": {
+        "change": "resize",
+        "height": 640,
+        "kind": "pdf",
+        "t": 3580,
+        "width": 393,
+        "zoom_pct": 100
       },
       "piece": {
         "dropped": {
@@ -138,6 +267,27 @@
             "t": 3100
           },
           {
+            "at": "m1",
+            "control": "data-send",
+            "gesture": 7,
+            "kind": "touch",
+            "phase": "start",
+            "t": 3050,
+            "x": 38,
+            "y": 85
+          },
+          {
+            "kind": "action",
+            "name": "back",
+            "t": 3120
+          },
+          {
+            "kind": "action",
+            "name": "back",
+            "outcome": "save-then-leave",
+            "t": 3125
+          },
+          {
             "at": "notes.md",
             "kind": "pinch",
             "moves": 1,
@@ -154,10 +304,42 @@
             "text": "hello"
           },
           {
+            "change": "gained",
+            "field": "data-editor-host",
+            "kind": "focus",
+            "t": 3250
+          },
+          {
+            "column_scroll": 0,
+            "field": {
+              "clip": [
+                0,
+                48,
+                393,
+                300
+              ],
+              "name": "data-editor-host"
+            },
+            "file_kind": "md",
+            "kind": "layout",
+            "layout_h": 793,
+            "layout_w": 393,
+            "moment": "focus",
+            "screen": "file-edit",
+            "scroll_y": 0,
+            "t": 4015,
+            "vv_h": 396,
+            "vv_scale_pct": 100,
+            "vv_top": 0
+          },
+          {
             "height": 520,
             "kind": "viewport",
+            "layout_h": 793,
             "offset_top": 0,
+            "page_top": 59,
             "scale_pct": 100,
+            "scroll_y": 0,
             "t": 3300,
             "trigger": "resize"
           },
@@ -186,6 +368,28 @@
             "t": 3550
           },
           {
+            "change": "timeout",
+            "kind": "link",
+            "t": 3560
+          },
+          {
+            "canvas_mib": 96,
+            "change": "drawn",
+            "kind": "pdf",
+            "ms": 412,
+            "page": 3,
+            "t": 3570,
+            "zoom_pct": 250
+          },
+          {
+            "change": "resize",
+            "height": 640,
+            "kind": "pdf",
+            "t": 3580,
+            "width": 393,
+            "zoom_pct": 100
+          },
+          {
             "height": 900,
             "kind": "scroll",
             "pane": "file",
@@ -210,6 +414,86 @@
             "kind": "error",
             "line": 10,
             "t": 3800
+          },
+          {
+            "back": [
+              8,
+              4,
+              60,
+              40
+            ],
+            "back_hit": true,
+            "column": [
+              0,
+              0,
+              393,
+              396
+            ],
+            "column_scroll": 0,
+            "field": {
+              "clip": [
+                16,
+                120,
+                361,
+                30
+              ],
+              "name": "data-rename-input",
+              "rect": [
+                16,
+                120,
+                361,
+                40
+              ]
+            },
+            "file_kind": "tex",
+            "header": [
+              0,
+              0,
+              393,
+              48
+            ],
+            "kind": "layout",
+            "layout_h": 793,
+            "layout_w": 393,
+            "moment": "settled",
+            "screen": "file-edit",
+            "scroll_y": 0,
+            "sheet": [
+              0,
+              -4,
+              393,
+              400
+            ],
+            "t": 4000,
+            "vv_h": 396,
+            "vv_scale_pct": 100,
+            "vv_top": 0
+          },
+          {
+            "column_scroll": 0,
+            "kind": "layout",
+            "layout_h": 793,
+            "layout_w": 393,
+            "moment": "start",
+            "screen": "workspaces",
+            "scroll_y": 0,
+            "t": 4010,
+            "vv_h": 0,
+            "vv_scale_pct": 100,
+            "vv_top": 0
+          },
+          {
+            "control": "data-file-back",
+            "gesture": 7,
+            "hit": false,
+            "kind": "touch-sample",
+            "rect": [
+              8,
+              4,
+              60,
+              40
+            ],
+            "t": 4020
           },
           {
             "category": "pdf",
@@ -284,11 +568,37 @@
         "phase": "end",
         "t": 3100
       },
+      "touch-sample": {
+        "control": "data-file-back",
+        "gesture": 7,
+        "hit": false,
+        "kind": "touch-sample",
+        "rect": [
+          8,
+          4,
+          60,
+          40
+        ],
+        "t": 4020
+      },
+      "touch-start": {
+        "at": "m1",
+        "control": "data-send",
+        "gesture": 7,
+        "kind": "touch",
+        "phase": "start",
+        "t": 3050,
+        "x": 38,
+        "y": 85
+      },
       "viewport": {
         "height": 520,
         "kind": "viewport",
+        "layout_h": 793,
         "offset_top": 0,
+        "page_top": 59,
         "scale_pct": 100,
+        "scroll_y": 0,
         "t": 3300,
         "trigger": "resize"
       }
@@ -301,9 +611,26 @@
     "piece_frame_bytes": 49152,
     "schema": 1,
     "words": {
+      "action": [
+        "back",
+        "new-resident",
+        "send",
+        "stop",
+        "approval",
+        "deploy-submit",
+        "deploy-decline",
+        "root-submit"
+      ],
       "activity": [
         "scrolling",
         "drawing"
+      ],
+      "back_outcome": [
+        "leave",
+        "save-then-leave",
+        "ignored-saving",
+        "conflict",
+        "guarded"
       ],
       "browser": [
         "safari",
@@ -348,6 +675,12 @@
         "pdf",
         "unknown"
       ],
+      "file_kind": [
+        "md",
+        "tex",
+        "pdf",
+        "code"
+      ],
       "focus_cause": [
         "rebuild",
         "navigation"
@@ -365,6 +698,14 @@
         "edge",
         "failed"
       ],
+      "layout_moment": [
+        "start",
+        "screen",
+        "focus",
+        "settled",
+        "reveal",
+        "revealed"
+      ],
       "lifecycle_change": [
         "visible",
         "hidden",
@@ -376,6 +717,8 @@
         "reload"
       ],
       "link_change": [
+        "attempt",
+        "timeout",
         "opened",
         "closed",
         "resumed",
@@ -386,6 +729,11 @@
         "subagent",
         "found",
         "file"
+      ],
+      "pdf_change": [
+        "zoom",
+        "resize",
+        "drawn"
       ],
       "pdf_stage": [
         "ready",
@@ -398,6 +746,20 @@
         "navigation",
         "preference",
         "resize",
+        "other"
+      ],
+      "screen": [
+        "conversation",
+        "found",
+        "settings",
+        "launch",
+        "workspaces",
+        "explorer",
+        "reader",
+        "file-rendered",
+        "file-edit",
+        "pdf",
+        "app",
         "other"
       ],
       "touch_phase": [

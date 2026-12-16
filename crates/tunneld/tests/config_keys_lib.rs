@@ -10,7 +10,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn fixture() -> tempfile::TempDir {
-    let scratch = repo_root().join("tmp/step4-task1");
+    let scratch = repo_root().join("tmp/t/step4-task1");
     std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::Builder::new()
         .prefix("config-keys-")

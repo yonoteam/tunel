@@ -875,8 +875,8 @@ mod tests {
     #[test]
     fn a_writer_that_exited_before_enqueue_is_service_loss_not_capacity_pressure() {
         for finish in [false, true] {
-            std::fs::create_dir_all("tmp").unwrap();
-            let dir = tempfile::tempdir_in("tmp").unwrap();
+            std::fs::create_dir_all("../../tmp/t").unwrap();
+            let dir = tempfile::tempdir_in("../../tmp/t").unwrap();
             let cp = crate::testing::CpBuilder::new(dir.path()).open();
             let (stream, mut service) = UnixStream::pair().unwrap();
             service

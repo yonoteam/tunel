@@ -8,7 +8,7 @@
  *
  * Keep the deploy approval card on the landing. Installing software as root
  * must remain directly visible rather than behind Settings. */
-import { backLabel, dismissible, el, helpButton, helpRow, LOADING, helpSlot, message, NO_DEPLOY_KEY, unfold, type Help } from './parts.js';
+import { dismissible, el, helpButton, helpRow, LOADING, helpSlot, message, NO_DEPLOY_KEY, topBar, unfold, type Help } from './parts.js';
 import { RENAME_SENTENCE } from '../model/devices.js';
 import { EXPLAIN_LEAD } from '../model/trace-words.js';
 import { renderDeployEnrollControl, keyStageOf, type DeployEnrollView } from './deploy-enroll.js';
@@ -453,18 +453,16 @@ function applyLimitRow(row: HTMLElement, name: string, harness: 'Claude' | 'Code
 /** Build enrolment and all persistent slots once for `applySettings` to
  * patch. */
 function buildShell(h: SettingsHandlers): HTMLElement {
-  const shell = el('div', { className: 'settings-screen' });
-  shell.setAttribute('data-settings', '');
-
-  const top = el('div', { className: 'session-top' });
-  const back = el('button', { className: 'back-btn' });
-  back.replaceChildren(backLabel('Workspaces'));
-  back.setAttribute('data-settings-back', '');
-  back.addEventListener('click', () => h.onCloseSettings?.());
-  top.appendChild(back);
-  const title = el('h2', {}, 'Settings');
-  top.appendChild(title);
-  shell.appendChild(top);
+  // The conversation's fixed column: the bar stays at the top while the
+  // groups scroll in the one body below it.
+  const screen = el('div', { className: 'session-column settings-screen' });
+  screen.setAttribute('data-settings', '');
+  screen.appendChild(topBar({
+    back: { label: 'Workspaces', marker: 'data-settings-back', onClick: () => h.onCloseSettings?.() },
+    title: 'Settings',
+  }));
+  const shell = el('div', { className: 'screen-body' });
+  screen.appendChild(shell);
 
   const conversation = group('Conversation');
   for (const spec of DISPLAY_SWITCHES) {
@@ -539,7 +537,7 @@ function buildShell(h: SettingsHandlers): HTMLElement {
   devices.appendChild(devSlot);
   shell.appendChild(devices);
 
-  return shell;
+  return screen;
 }
 
 /** A new check clears both rings. Old numbers would look like the

@@ -7,7 +7,7 @@ const root = path.resolve(import.meta.dirname, '../..');
 let serial = 0;
 const clean = () => ({ vulnerabilities: { found: false, count: 0, list: [] }, warnings: {} });
 function adapter({ report = clean(), status = 0, raw, db } = {}) {
-  const dir = path.join(root, 'tmp', `audit-adapter-${process.pid}-${++serial}`);
+  const dir = path.join(root, 'tmp', 't', `audit-adapter-${process.pid}-${++serial}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, 'report.json'), raw ?? JSON.stringify(report));
   const command = path.join(dir, 'cargo');

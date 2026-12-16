@@ -565,3 +565,40 @@ runIf('Settings keeps the device version line short and unknown revoke detail re
       .toBe('The device could not be removed.\n\nreason: fixture-unknown');
   }, {}, { device: IPHONE, initScript: unknownRevokeInput });
 }, 120_000);
+
+// Launch's two text boxes are the shared `.field`: the box Settings draws for
+// a rename, with its focus ring around the whole box rather than the input.
+runIf('launch text boxes are the same box as the Settings rename box, ringed on the box', async () => {
+  await deviceStory('ui-consistency-launch-fields', async (_stack, screen) => {
+    await openPhone(screen);
+    const page = screen.page;
+    const boxOf = (input: string) => page.locator(input).evaluate((e) => {
+      const field = e.closest('.field');
+      const r = field?.getBoundingClientRect();
+      const font = getComputedStyle(e);
+      return r === undefined ? null : { height: r.height, radius: getComputedStyle(field!).borderTopLeftRadius,
+        font: [font.fontFamily, font.fontSize, font.fontWeight] };
+    });
+    await page.locator('[data-open-settings]').tap();
+    await page.locator('[data-rename]').scrollIntoViewIfNeeded();
+    await page.locator('[data-rename]').tap();
+    await page.locator('[data-rename-input]').waitFor();
+    const rename = await boxOf('[data-rename-input]');
+    expect(rename, 'the rename box is a .field').not.toBeNull();
+    await page.locator('[data-settings-back]').tap();
+    await page.locator('[data-new-resident]').first().tap();
+    await page.locator('[data-launch-here]').waitFor();
+    for (const input of ['[data-resident-name]', '[data-new-dir]']) {
+      expect(await boxOf(input), `${input} is the rename box`).toEqual(rename);
+    }
+    await page.locator('[data-resident-name]').tap();
+    await screen.nextFrame();
+    const ring = await page.locator('[data-resident-name]').evaluate((e) => ({
+      field: getComputedStyle(e.closest('.field') ?? e).outlineStyle,
+      input: getComputedStyle(e).outlineStyle,
+    }));
+    expect(ring).toEqual({ field: 'solid', input: 'none' });
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await shot(screen, 'launch-fields', '[data-launch-here]');
+  }, {}, { device: IPHONE });
+}, 120_000);

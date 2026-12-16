@@ -5,6 +5,7 @@ import {
   deviceReady, deviceStory, HOME_SCREEN, linkHoldInit, teardownLiveDeviceStory,
 } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { killFound } from '../helpers/found-process.js';
 import { DIAGNOSTICS_FIXTURE_ROWS, seedDiagnosticsHistory } from './diagnostics-fixture.js';
 import type { DiagEvent } from '../../src/diagnostics/schema.js';
 
@@ -12,6 +13,15 @@ afterEach(teardownLiveDeviceStory);
 
 const run = test.runIf(deviceCanRun(deviceReady(), process.env.TUNEL_REQUIRE_DEVICE === '1'));
 const session = '3b9f2c1e-7a4d-4e8b-9c0f-5a6b7c8d9e01';
+
+type Stored = { recording?: string; segment?: number; last?: boolean; events?: DiagEvent[] };
+/** Every stored segment in `dir`, each as its pieces in order. */
+function storedSegments(dir: string): Stored[][] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((file) => file.endsWith('.jsonl')).map((file) =>
+    readFileSync(join(dir, file), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line) as Stored));
+}
+const events = (rows: Stored[]) => rows.flatMap((row) => row.events ?? []);
 
 run('diagnostics indication follows the link in workspaces and conversation headers', async () => {
   await deviceStory('diagnostics-link', async (stack, screen) => {
@@ -83,19 +93,7 @@ run('diagnostics indication follows the link in workspaces and conversation head
       await screen.assertNoOverflow();
       await screen.shot('resident-recording-off', { fullPage: false });
     } finally {
-      if (existsSync(pidFile)) {
-        const pid = Number(readFileSync(pidFile, 'utf8'));
-        if (Number.isSafeInteger(pid) && pid > 0) {
-          let children: number[] = [];
-          try {
-            children = readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim()
-              .split(/\s+/).filter(Boolean).map(Number);
-          } catch { /* The fixture exited. */ }
-          for (const processId of [...children, pid]) {
-            try { process.kill(processId, 'SIGKILL'); } catch { /* The fixture exited. */ }
-          }
-        }
-      }
+      killFound(pidFile);
     }
   }, { foundScan: true }, { ...HOME_SCREEN, initScript: linkHoldInit });
 }, 180_000);
@@ -129,14 +127,7 @@ run('a recorded history scroll reaches the start and a reload opens the next seg
     await atStart.waitFor();
     await screen.waitForText('history row 1');
 
-    type Stored = { recording?: string; segment?: number; last?: boolean; events?: DiagEvent[] };
-    const segments = () => {
-      const dir = stack.diagnosticsDir();
-      if (!existsSync(dir)) return [];
-      return readdirSync(dir).filter((file) => file.endsWith('.jsonl')).map((file) =>
-        readFileSync(join(dir, file), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line) as Stored));
-    };
-    const events = (rows: Stored[]) => rows.flatMap((row) => row.events ?? []);
+    const segments = () => storedSegments(stack.diagnosticsDir());
     const phases = (rows: Stored[]) => events(rows).flatMap((event) => event.kind === 'history' ? [event.phase] : []);
     await screen.waitFor(async () => segments().some((rows) => phases(rows).includes('committed')), 'a committed history batch reaches disk');
     const before = segments()[0]!;
@@ -156,3 +147,34 @@ run('a recorded history scroll reaches the start and a reload opens the next seg
     expect(events(after)).toContainEqual(expect.objectContaining({ kind: 'lifecycle', change: 'reload' }));
   }, {}, HOME_SCREEN);
 }, 150_000);
+
+// Mutation: add the acted flag to an ended touch again.
+run('a tapped Back is recorded with an action and where the finger was', async () => {
+  await deviceStory('diagnostics-back', async (stack, screen) => {
+    const owner = await stack.startResident('worker');
+    await stack.waitForResidentSession(owner);
+    await screen.open();
+    const page = screen.page;
+    const toggle = () => page.locator('[data-diagnostics-switch]');
+    await page.locator('[data-open-settings]').tap();
+    await toggle().tap();
+    await expect.poll(() => toggle().isChecked()).toBe(true);
+    await page.locator('[data-settings-back]').tap();
+    await page.locator('[data-open-settings]').tap();
+    await toggle().tap();
+    await expect.poll(() => toggle().isChecked()).toBe(false);
+    await screen.waitFor(async () => storedSegments(stack.diagnosticsDir()).some((rows) => rows.at(-1)?.last === true),
+      'the segment ends after switching off');
+    const recorded = storedSegments(stack.diagnosticsDir()).find((rows) => rows.at(-1)?.last === true)!;
+    const all = events(recorded);
+    const touches = all.flatMap((event) => event.kind === 'touch' ? [event] : []);
+    const start = touches.find((event) => event.control === 'data-settings-back' && event.phase === 'start')!;
+    expect(start).toBeDefined();
+    const end = touches.find((event) => event.gesture === start.gesture && event.phase === 'end')!;
+    expect(end).toBeDefined();
+    expect(Object.keys(end)).not.toContain('acted');
+    expect(start.x).toBeGreaterThan(0);
+    expect(start.y).toBeGreaterThan(0);
+    expect(all.some((event) => event.kind === 'action' && event.name === 'back')).toBe(true);
+  }, {}, HOME_SCREEN);
+}, 180_000);

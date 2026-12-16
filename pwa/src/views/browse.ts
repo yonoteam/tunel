@@ -1,4 +1,4 @@
-import { backLabel, dismissible, el, FOLDER_D, helpButton, LOADING, message, helpRow, helpSlot, pathIcon, relativeTime, unfold, type Unfolding } from './parts.js';
+import { dismissible, el, FOLDER_D, helpButton, LOADING, message, helpRow, helpSlot, pathIcon, relativeTime, topBar, unfold, type Unfolding } from './parts.js';
 import { EXPLAIN_LEAD } from '../model/trace-words.js';
 import type { Handlers, BrowseView, Harness, LaunchModelsView, LaunchOn, LaunchRow, Provider } from './types.js';
 import { mountWheel, type Wheel } from './model-wheel.js';
@@ -249,9 +249,11 @@ function launchComposition(asks: boolean): LaunchComposition {
   residentInput.setAttribute('data-resident-name', '');
   residentInput.setAttribute('aria-label', 'Name (optional)');
   residentInput.maxLength = 2 * MAX_RESIDENT_NAME_LENGTH;
+  const residentBox = el('div', { className: 'field' });
+  residentBox.appendChild(residentInput);
   // The ? beside the field is there while the name is too long.
   const nameLimit = helpButton({ about: 'Name', text: NAME_LIMIT });
-  residentField.appendChild(helpRow(residentInput, nameLimit));
+  residentField.appendChild(helpRow(residentBox, nameLimit));
   helpSlot(nameLimit).hidden = true;
   dock.append(residentField, nameLimit.text);
   const residentHint = el('div', { className: 'hint' });
@@ -312,7 +314,9 @@ function launchComposition(asks: boolean): LaunchComposition {
   folderInput.setAttribute('data-new-dir', '');
   folderInput.setAttribute('aria-label', LAUNCH_WORDS.folderLabel);
   folderInput.placeholder = 'New folder';
-  folderField.appendChild(folderInput);
+  const folderBox = el('div', { className: 'field' });
+  folderBox.appendChild(folderInput);
+  folderField.appendChild(folderBox);
   dock.appendChild(folderField);
   const folderHint = el('div', { className: 'hint' });
   folderHint.setAttribute('data-new-dir-hint', '');
@@ -352,33 +356,31 @@ export function renderBrowser(root: HTMLElement, view: BrowseView, h: Handlers, 
 
   if (fresh) {
     root.replaceChildren();
-    shell = el('div');
+    // The conversation's fixed column: the bar stays at the top while the
+    // listing and the launch controls scroll in the one body below it.
+    shell = el('div', { className: 'session-column' });
     shell.setAttribute('data-browser-shell', '');
     shell.setAttribute('data-loading', String(loading));
-
-    const top = el('div', { className: 'session-top' });
-    const back = el('button', { className: 'back-btn' });
-    back.replaceChildren(backLabel('Workspaces'));
-    back.setAttribute('data-close-browser', '');
-    top.appendChild(back);
-    const title = el('h2', {}, LAUNCH_WORDS.title);
-    title.style.fontWeight = '600';
-    top.appendChild(title);
-    shell.appendChild(top);
+    shell.appendChild(topBar({
+      back: { label: 'Workspaces', marker: 'data-close-browser', onClick: () => h.onCloseBrowser() },
+      title: LAUNCH_WORDS.title,
+    }));
+    const body = el('div', { className: 'screen-body' });
+    shell.appendChild(body);
 
     // Refresh crumbs separately so listing changes preserve inputs.
-    shell.appendChild(el('div', { className: 'crumbs-slot' }));
+    body.appendChild(el('div', { className: 'crumbs-slot' }));
 
-    shell.appendChild(el('div', { className: 'error-slot' }));
-    shell.appendChild(el('div', { className: 'notice-slot' }));
-    shell.appendChild(el('div', { className: 'entries-slot' }));
+    body.appendChild(el('div', { className: 'error-slot' }));
+    body.appendChild(el('div', { className: 'notice-slot' }));
+    body.appendChild(el('div', { className: 'entries-slot' }));
 
     if (loading) {
       const wait = el('div', { className: 'browse-loading' }, LOADING);
       wait.setAttribute('role', 'status');
-      shell.appendChild(wait);
+      body.appendChild(wait);
     } else {
-      shell.appendChild(launchComposition(h.onAskLaunchModels !== undefined).dock);
+      body.appendChild(launchComposition(h.onAskLaunchModels !== undefined).dock);
     }
     root.appendChild(shell);
   }

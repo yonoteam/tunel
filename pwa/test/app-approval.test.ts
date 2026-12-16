@@ -12,6 +12,7 @@ import type { Frame } from '../src/wire.js';
 import { modelsFrame } from './helpers/app-frames.js';
 import type { ApprovalDecision, Handlers } from '../src/views/types.js';
 import type { SessionState } from '../src/views/session.js';
+import type { ActionName } from '../src/diagnostics/schema.js';
 
 document.body.innerHTML = '<div id="app"></div>';
 
@@ -21,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   renderSession: vi.fn(),
   sent: [] as { modelId: string; requestId: string; decision: ApprovalDecision; nonce: string }[],
   nonceCounter: 0,
+  noted: [] as string[],
 }));
 
 vi.mock('../src/conn.js', () => ({
@@ -47,12 +49,25 @@ vi.mock('../src/conn.js', () => ({
   },
 }));
 
+// Record each diagnostics note's name, keeping the real hook behind it.
+vi.mock('../src/diagnostics/sources.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/diagnostics/sources.js')>();
+  return {
+    ...actual,
+    noteDiagnosticAction: (doc: Document, name: ActionName) => {
+      mocks.noted.push(name);
+      actual.noteDiagnosticAction(doc, name);
+    },
+  };
+});
+
 vi.mock('../src/views/workspaces.js', () => ({ renderWorkspaces: mocks.renderWorkspaces }));
 vi.mock('../src/views/session.js', () => ({ renderSession: mocks.renderSession }));
 
 beforeEach(() => {
   mocks.onCb = undefined;
   mocks.sent = [];
+  mocks.noted = [];
   mocks.nonceCounter = 0;
   mocks.renderWorkspaces.mockClear();
   mocks.renderSession.mockClear();
@@ -107,6 +122,15 @@ test('a tap on a card sends that decision for that request', async () => {
   // only a suggestion equal to a harness offer, so reconstructing it incorrectly could
   // allow once without adding the rule.
   expect(mocks.sent[0]!.decision.suggestion).toBe(offer);
+});
+
+// Mutation: the approval handler without its note's name.
+test('an answered card names the approval handler, and a decline records nothing', async () => {
+  const { h } = await openOnModel('m1');
+  h.onApproval('m1', 'r1', { decision: 'decline' });
+  expect(mocks.noted, 'a decline is not instrumented').toEqual([]);
+  h.onApproval('m1', 'r2', { decision: 'allow' });
+  expect(mocks.noted).toEqual(['approval']);
 });
 
 test('the card shows a decision in flight, and then what the server answered', async () => {

@@ -476,7 +476,7 @@ fn a_native_child_resolves_against_its_owner_file_root() {
     // Use a relative socket path to stay within Unix socket path limits
     // in deep worktrees.
     let relative =
-        Path::new("../../tmp/multi-resident-workspaces").join(temp.path().file_name().unwrap());
+        Path::new("../../tmp/t/multi-resident-workspaces").join(temp.path().file_name().unwrap());
     let builder = CpBuilder::new(&relative);
     let cfg = builder.config();
     let owner = temp.path().join("owner");

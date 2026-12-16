@@ -37,6 +37,19 @@ pub fn events() -> Vec<(&'static str, Value)> {
             "at": "m1", "gesture": 7, "acted": true}),
         ),
         (
+            "touch-start",
+            json!({"kind": "touch", "t": 3050, "phase": "start", "control": "data-send",
+            "at": "m1", "gesture": 7, "x": 38, "y": 85}),
+        ),
+        (
+            "action",
+            json!({"kind": "action", "t": 3120, "name": "back"}),
+        ),
+        (
+            "action-back-outcome",
+            json!({"kind": "action", "t": 3125, "name": "back", "outcome": "save-then-leave"}),
+        ),
+        (
             "pinch",
             json!({"kind": "pinch", "t": 3150, "phase": "cancel",
             "at": "notes.md", "moves": 1, "ratio_pct": 104}),
@@ -47,9 +60,22 @@ pub fn events() -> Vec<(&'static str, Value)> {
             "cause": "rebuild", "text": "hello"}),
         ),
         (
+            "focus-editor",
+            json!({"kind": "focus", "t": 3250, "field": "data-editor-host", "change": "gained"}),
+        ),
+        (
+            "layout-editor-no-caret",
+            json!({"kind": "layout", "t": 4015, "moment": "focus", "layout_w": 393,
+            "layout_h": 793, "vv_h": 396, "vv_top": 0, "vv_scale_pct": 100,
+            "screen": "file-edit", "file_kind": "md",
+            "field": {"name": "data-editor-host", "clip": [0, 48, 393, 300]},
+            "column_scroll": 0, "scroll_y": 0}),
+        ),
+        (
             "viewport",
             json!({"kind": "viewport", "t": 3300, "height": 520, "offset_top": 0,
-            "scale_pct": 100, "trigger": "resize"}),
+            "scale_pct": 100, "trigger": "resize", "page_top": 59, "scroll_y": 0,
+            "layout_h": 793}),
         ),
         (
             "lifecycle",
@@ -69,6 +95,20 @@ pub fn events() -> Vec<(&'static str, Value)> {
             json!({"kind": "link", "t": 3550, "change": "ack", "rtt_ms": 38}),
         ),
         (
+            "link-timeout",
+            json!({"kind": "link", "t": 3560, "change": "timeout"}),
+        ),
+        (
+            "pdf",
+            json!({"kind": "pdf", "t": 3570, "change": "drawn", "zoom_pct": 250,
+            "page": 3, "ms": 412, "canvas_mib": 96}),
+        ),
+        (
+            "pdf-resize",
+            json!({"kind": "pdf", "t": 3580, "change": "resize", "zoom_pct": 100,
+            "width": 393, "height": 640}),
+        ),
+        (
             "scroll-minimal",
             json!({"kind": "scroll", "t": 1300, "pane": "file", "pane_no": 2,
             "top": 0, "height": 900, "viewport": 700}),
@@ -82,6 +122,27 @@ pub fn events() -> Vec<(&'static str, Value)> {
             "error",
             json!({"kind": "error", "t": 3800, "category": "type-error",
             "bundle": "app.js", "line": 10, "column": 4}),
+        ),
+        (
+            "layout",
+            json!({"kind": "layout", "t": 4000, "moment": "settled", "layout_w": 393,
+            "layout_h": 793, "vv_h": 396, "vv_top": 0, "vv_scale_pct": 100,
+            "screen": "file-edit", "file_kind": "tex", "column": [0, 0, 393, 396],
+            "header": [0, 0, 393, 48], "back": [8, 4, 60, 40], "back_hit": true,
+            "field": {"name": "data-rename-input", "rect": [16, 120, 361, 40],
+            "clip": [16, 120, 361, 30]}, "sheet": [0, -4, 393, 400],
+            "column_scroll": 0, "scroll_y": 0}),
+        ),
+        (
+            "layout-minimal",
+            json!({"kind": "layout", "t": 4010, "moment": "start", "layout_w": 393,
+            "layout_h": 793, "vv_h": 0, "vv_top": 0, "vv_scale_pct": 100,
+            "screen": "workspaces", "column_scroll": 0, "scroll_y": 0}),
+        ),
+        (
+            "touch-sample",
+            json!({"kind": "touch-sample", "t": 4020, "gesture": 7,
+            "control": "data-file-back", "rect": [8, 4, 60, 40], "hit": false}),
         ),
         (
             "error-pdf",

@@ -106,9 +106,25 @@ async function askAndMeasure(
   // Distinguish a missing card from a card rendered without its controls.
   await screen.waitForSelector(field);
   await screen.waitForSelector(send);
+  // The conversation follows its newest message, the card included, once the
+  // card is drawn. Measure the card there, not on the way.
+  await screen.waitForNewest();
 
   // Capture before assertions so a failure retains a screenshot.
   await screen.shot(shot);
+
+  if (!secret) {
+    // The title and the time share the first line, and the preview takes the
+    // line below, whole.
+    const row = `[data-approval="${id}"] .toolrow`;
+    const [title, when, preview] = [`${row} .toolname`, `${row} .approval-when`, `${row} .toolline`];
+    const [t, w, p] = [await screen.box(title), await screen.box(when), await screen.box(preview)];
+    expect(t.height, 'the title is one line').toBeLessThan(24);
+    expect(w.y, 'the time is on the title line').toBeLessThan(t.y + t.height);
+    expect(p.y, 'the preview is on the line below the title').toBeGreaterThanOrEqual(t.y + t.height - 0.5);
+    expect(await screen.page.locator(preview).first().innerText())
+      .toMatch(/^: What should the release note say\?/);
+  }
 
   await screen.assertNoOverflow();
   await assertFingerTarget(screen, field);
@@ -134,6 +150,13 @@ async function askAndMeasure(
 
   // Geometry alone cannot detect inert controls. Type, tap and wait for the
   // harness to acknowledge the answer.
+  if (!secret) {
+    // The folded card: the same title and preview, closed.
+    await screen.page.locator(`[data-approval="${id}"] summary`).first().tap();
+    await screen.shot(`${shot}-folded`);
+    await screen.page.locator(`[data-approval="${id}"] summary`).first().tap();
+  }
+
   await screen.type(field, answer);
   await screen.page.locator(send).first().tap();
   await screen.waitForText(acknowledgement, 30_000);
@@ -145,6 +168,15 @@ runIf('a question with nothing to tap is answerable with a thumb, in both of its
   await deviceStory('question-card', async (_stack, screen) => {
     await screen.open();
     await launchCodex(screen, 'codex-question');
+
+    // The context line starts 14px in, as the rest of the header does.
+    const contextX = await screen.page.evaluate(() => {
+      const line = document.querySelector('[data-session-context]')!;
+      const range = document.createRange();
+      range.selectNodeContents(line);
+      return range.getClientRects()[0]!.left;
+    });
+    expect(contextX, 'the context line text starts 14px from the left').toBeCloseTo(14, 0);
 
     const plain = await askAndMeasure(
       screen, 'ask-text', 'ship it, but hold the announcement',

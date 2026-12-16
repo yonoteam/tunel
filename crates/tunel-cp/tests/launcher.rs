@@ -1994,7 +1994,7 @@ fn a_unit_name_cannot_carry_systemds_template_separator() {
 /// the sandbox refuses policy paths there. Use short random names without the label so socket
 /// paths fit `SUN_LEN`.
 fn scratch(_label: &str) -> tempfile::TempDir {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/lt");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/lt");
     std::fs::create_dir_all(&root).unwrap();
     let root = root.canonicalize().unwrap();
     tempfile::Builder::new()
@@ -3365,7 +3365,7 @@ fn protected_private_tmp() -> anyhow::Result<String> {
 
 fn private_tmp_base() -> std::path::PathBuf {
     let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/private-tmp-launcher");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/private-tmp-launcher");
     std::fs::create_dir_all(&path).unwrap();
     path.canonicalize().unwrap()
 }

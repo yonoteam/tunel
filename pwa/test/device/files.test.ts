@@ -135,6 +135,9 @@ async function dragBall(screen: Screen, dy: number): Promise<ReaderState> {
 const offsetOf = (firstLine: number): number => (firstLine - 1) * LINE_BYTES;
 
 
+// A name from the operator's references folder that ran 117 px off the screen.
+const LONG_NAME = 'sweller_vanmerrienboer_paas2019_cognitive_architecture.pdf';
+
 runIf('the folder button opens an explorer that fits the phone', async () => {
   await deviceStory('files-explorer', async (stack, screen) => {
     await stack.startResident('alpha');
@@ -142,6 +145,7 @@ runIf('the folder button opens an explorer that fits the phone', async () => {
       'README.md': '# alpha\n\nwhat this resident is for.\n',
       'notes/monday.md': 'a short note\n',
       'notes/tuesday.md': 'another short note\n',
+      [`notes/${LONG_NAME}`]: '',
     });
 
     await screen.open();
@@ -171,6 +175,22 @@ runIf('the folder button opens an explorer that fits the phone', async () => {
     await screen.waitForText('tuesday.md');
     await screen.assertNoOverflow();
     expect(await screen.text()).toContain('monday.md');
+    // A name longer than its row ends in an ellipsis before the chevron,
+    // rather than running under it and off the screen.
+    const row = await screen.page.evaluate((name) => {
+      const r = document.querySelector(`[data-entry="${name}"]`)!;
+      const box = (r.querySelector('.name') as HTMLElement).getBoundingClientRect();
+      return {
+        nameRight: box.right, chevLeft: r.querySelector('.chev')!.getBoundingClientRect().left,
+        clipped: (r.querySelector('.name') as HTMLElement).scrollWidth > (r.querySelector('.name') as HTMLElement).clientWidth,
+        ellipsis: getComputedStyle(r.querySelector('.name')!).textOverflow,
+        label: r.querySelector('.rowhit')!.getAttribute('aria-label'),
+      };
+    }, LONG_NAME);
+    expect(row.clipped, 'the long name is cut').toBe(true);
+    expect(row.ellipsis).toBe('ellipsis');
+    expect(row.nameRight, 'the name stops before the chevron').toBeLessThanOrEqual(row.chevLeft);
+    expect(row.label, 'the full name is still the row\u2019s label').toContain(LONG_NAME);
     await screen.shot('explorer-subfolder');
   });
 }, 180_000);
@@ -357,7 +377,7 @@ runIf('a long id, a long path and a long file name leave both headers intact', a
     await screen.waitForSelector('[data-file-rendered]');
     await screen.assertNoOverflow();
 
-    // The `.filestitle` rule uses `min-width:0` and ellipsis so a long name
+    // The `.session-top h2` rule uses `min-width:0` and ellipsis so a long name
     // shrinks the title without displacing Back or the App switch.
     const title = await screen.box('[data-file-title]');
     expect(title.x + title.width).toBeLessThanOrEqual(viewport.width + 0.5);
@@ -371,7 +391,7 @@ runIf('a long id, a long path and a long file name leave both headers intact', a
     expect(back.x + back.width).toBeLessThanOrEqual(viewport.width + 0.5);
     // The bar can fit horizontally while reflowing to two rows. Check height
     // separately.
-    const nav = await screen.box('.filesnav');
+    const nav = await screen.box('[data-editor-screen] > [data-session-top]');
     expect(nav.height, 'the explorer bar is still one row').toBeLessThan(80);
     await screen.shot('file-long-name');
   });

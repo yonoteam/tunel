@@ -481,3 +481,23 @@ test('Undo does nothing while a recording is going into the editor, and the word
     vi.useRealTimers();
   }
 });
+
+test('an edited .tex with its PDF keeps App beside Undo', () => {
+  const { root, h } = mount(texView({ pdf: { token: 'tok' } }, { rendered: false }));
+  const handle = editorIn(root, 'weekly-1', 'paper/intro.tex')!;
+  handle.insertAtCursor('x');
+  renderEditorScreen(root, texView({ pdf: { token: 'tok' }, dirty: true }, { rendered: false }), h);
+  expect(shown(undo(root))).toBe(true);
+  expect(shown(switchLabel(root))).toBe(true);
+  expect(undo(root)!.nextElementSibling).toBe(switchLabel(root));
+});
+
+test('the editor offers suggestions for prose and none for code', () => {
+  const content = (path: string) => {
+    const { root } = mount(view({ path, doc: doc({ path }), switchable: false }));
+    return root.querySelector('.cm-content')!.getAttribute('autocorrect');
+  };
+  expect(content('notes/ideas.md')).toBe('on');
+  expect(content('paper/intro.tex')).toBe('on');
+  expect(content('src/main.py')).toBe('off');
+});

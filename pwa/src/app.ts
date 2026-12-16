@@ -15,10 +15,11 @@ import { versionLabel } from './model/version.js';
 import { Recorder } from './diagnostics/recorder.js';
 import { DIAG } from './diagnostics/schema.js';
 import { installHistoryDiagnostics } from './diagnostics/history.js';
-import { attachActivity, attachInteractions, browserVersion, noteDiagnosticAction } from './diagnostics/sources.js';
+import { attachActivity, attachInteractions, browserVersion, noteDiagnosticAction, shownScreen } from './diagnostics/sources.js';
 import { isStandalone, renderPairing } from './views/pairing.js';
 import { renameAsked } from './model/devices.js';
-import { DOCUMENT_NUDGES, renderSession, WINDOW_NUDGES } from './views/session.js';
+import { renderSession } from './views/session.js';
+import { attachViewportLock, DOCUMENT_NUDGES, lockScreen, WINDOW_NUDGES } from './views/viewport-lock.js';
 import { ResidentHistoryWindow } from './views/session-tail.js';
 import { renderBrowser } from './views/browse.js';
 import { renderWorkspaces } from './views/workspaces.js';
@@ -64,7 +65,7 @@ import {
 import {
   closeBrowser, clearBrowseError, openFiles, closeFiles, listDir, openPath, readerIdle,
   openCompact, closeCompact, openModelPicker, closeModelPicker,
-  reopenApp, pageZoomAllowed, NOT_EDITED, chatOnScreen, arrivedAtChat, type EditedReport,
+  reopenApp, pageZoomAllowed, NOT_EDITED, backOutcome, fileBackTarget, chatOnScreen, arrivedAtChat, screenRoute, type EditedReport,
 } from './model/navigation.js';
 import { applyViewport } from './viewport.js';
 import { send as sendChat, recordSent, notSent, draftChanged } from './model/chat.js';
@@ -84,7 +85,7 @@ import {
 } from './model/tree-removal.js';
 import { predictLaunchName, registeredNames } from './model/default-name.js';
 import type { BulkRemovalScope } from './model/bulk-removal.js';
-import { setNotify, pushResult } from './model/alerts.js';
+import { setNotify, pushResult, canReceiveAlerts } from './model/alerts.js';
 import {
   approving, approved, pinFailed, deployDeclining, deployDeclineFailed,
   installedExpired, deployCardExpired, installedDrawn, visibleResult, deployKeyRestored, deployKeyDone,
@@ -233,6 +234,10 @@ function reloadWhenTheWorkerChanges(): void {
 async function main(): Promise<void> {
   reloadWhenTheWorkerChanges();
   const root = document.getElementById('app')!;
+  // The page's viewport lock, before anything is drawn, so pairing is sized
+  // and placed like every later screen. `run()` attaches its own, which
+  // replaces this one.
+  attachViewportLock(window);
   try { assertCrypto(); } catch (e) {
     if (e instanceof CryptoUnsupportedError) { root.textContent = 'This browser can’t run Tunel. Open it from the Home Screen in Safari.'; return; }
     throw e;
@@ -281,6 +286,7 @@ async function main(): Promise<void> {
       onPaired: (paired) => enter(paired, lastConn),
       abandon: () => { codeConn?.dispose(); codeConn = null; },
     }, { fragment: fromFrag });
+    lockScreen(root);
     return;
   }
   await run(state, keys, cache, root);
@@ -323,6 +329,10 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   // requiring a second tap to activate a control. Registration is sufficient:
   // the empty passive capture handler preserves scrolling and other listeners.
   document.addEventListener('touchstart', () => {}, { capture: true, passive: true });
+  // One viewport lock for the page. It sizes the root of whichever screen
+  // is drawn (see `lockScreen` after each draw); its listeners last as long
+  // as the page.
+  const viewportLock = attachViewportLock(window);
   // Each model module updates its own state slice. The `apply` function
   // in model/app-model.ts coordinates rules across slices, such as link
   // loss closing removal mode and launch updates across navigation, trace,
@@ -402,7 +412,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         document, (event) => recording.record(event), diagnosticsActivity.paneNumber, () => performance.now(),
       );
       diagnosticsRouteKey = shownRouteKey();
-      diagnosticsInteractions = attachInteractions(root, window, (event) => recording.record(event), DOCUMENT_NUDGES, WINDOW_NUDGES);
+      diagnosticsInteractions = attachInteractions(root, window, (event) => recording.record(event), DOCUMENT_NUDGES, WINDOW_NUDGES,
+        shownScreen(appState.navigation));
       return () => {
         uninstallHistoryDiagnostics();
         diagnosticsActivity?.close();
@@ -570,6 +581,24 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     // waiting on it for its PDF and is now shown in the editor (once).
     if (changed || appState.navigation !== shown) rerender();
   };
+
+  // Push setup completes locally, without a `ConnEvent`. One setup runs at a
+  // time: a live link and a bell tap that both ask while it runs share it, so
+  // the browser is asked once. Its answer goes through `pushResult` onto the
+  // state current when it answers. Spreading a state captured at the start
+  // would overwrite `models` and `notify_state` frames that arrived during
+  // worker registration, subscription and the VAPID fetch. Redraw even when a
+  // failed retry leaves `push` unchanged.
+  let pushSetup: Promise<void> | null = null;
+  function setUpPush(): Promise<void> {
+    pushSetup ??= perform({ kind: 'subscribe-push' }).then((ok) => {
+      pushSetup = null;
+      if (stopped) return;
+      appState = { ...appState, alerts: pushResult(appState.alerts, ok) };
+      rerender();
+    });
+    return pushSetup;
+  }
 
   // Keep effect execution in the shell and transition decisions in
   // model/app-model.ts. The default `never` assignment makes a missing
@@ -944,7 +973,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       // another resident must not display that tree's count.
       finishedRemovalCount: removal.tree.tree?.roots[0] === removal.confirming
         ? removal.tree.finishedCount : undefined,
-      canReceiveAlerts: alerts.pushed, forget: removal.forget, frameError: errors.frameError,
+      canReceiveAlerts: canReceiveAlerts(alerts), forget: removal.forget, frameError: errors.frameError,
       refusals: refusals.refused,
     };
     const deployView: DeployOverlayView | undefined = deploy.card
@@ -978,22 +1007,22 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     // Draw the file's selected view over its retained origin. The one Back
     // route returns there without requesting the source screen again.
     const ed = navigation.editor;
-    const appSource = ed !== undefined && navigation.app !== undefined && ed.from.kind === 'app';
-    const editorScreen = ed !== undefined && !navigation.app && ed.from.kind !== 'app';
-    if (!appSource && !editorScreen) clearEditor(root);
-    if (navigation.app) {
-      renderAppFrame(root, navigation.app, handlers, location.href,
+    const route = screenRoute(navigation);
+    const appSource = route.kind === 'app' && route.source;
+    if (!appSource && route.kind !== 'editor') clearEditor(root);
+    if (route.kind === 'app') {
+      renderAppFrame(root, navigation.app!, handlers, location.href,
         appSource && !navigation.rendered ? editorView(ed!) : undefined);
     }
-    else if (editorScreen) {
+    else if (route.kind === 'editor') {
       renderEditorScreen(root, editorView(ed!), handlers);
     }
-    else if (preview) {
-      renderPreview(root, preview, handlers);
+    else if (route.kind === 'preview') {
+      renderPreview(root, preview!, handlers);
     }
     // Keep the conversation route open beneath its explorer, preserving
     // the trace for return when Files closes.
-    else if (files) {
+    else if (route.kind === 'files' && files) {
       // Back from a file the editor would not take says where it goes.
       const ret = files.file ? files.readerReturn?.from : undefined;
       const readerBack = ret === undefined ? undefined : originLabel(ret);
@@ -1002,7 +1031,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     // Keep the owner's Spawned pane open for Back. If the found process
     // leaves the activity map, preserve its displayed transcript and mark
     // the process as exited.
-    else if (navigation.found && found) {
+    else if (route.kind === 'found' && navigation.found && found) {
       const row = rows.find((m) => m.id === navigation.found!.foundId);
       if (!row) found.rowGone();
       else found.rowBack();
@@ -1013,7 +1042,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     }
     // Settings opens only from the list and other openers clear it. Give
     // conversation routes priority while retaining Settings above the list.
-    else if (navigation.settings) {
+    else if (route.kind === 'settings') {
       renderSettings(root, {
         ...(buildId !== undefined && buildId !== '' ? { buildId: settingsBuildLabel } : {}),
         // Show this page's origin so the displayed host agrees with the
@@ -1035,7 +1064,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         armLimitsTick(60_000 - (age % 60_000) + 50);
       }
     }
-    else if (browsing) {
+    else if (route.kind === 'browsing' && browsing) {
       // The listing reports only an occupied-session count. Link to an
       // occupying live independent resident only on an exact directory match.
       // If path spellings differ, omit the link rather than open the wrong session.
@@ -1051,7 +1080,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         ...(occupant ? { occupant } : {}),
       }, handlers);
     }
-    else if (openModel) {
+    else if (route.kind === 'conversation' && openModel) {
       const channel = conversationChannel(openModel);
       // Read cache frames once and preserve their object identities through
       // the pure session projection.
@@ -1101,6 +1130,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         for (const eff of t.effects) perform(eff);
       }
     }
+    // Every screen is sized and placed by the conversation's viewport lock.
+    lockScreen(root);
     // A screen replaced by this draw took its PDF frame off the page
     // without disposing it.
     releaseDetachedPdfFrames();
@@ -1117,7 +1148,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     diagnosticsActivity?.drawn();
     if (diagnosticsInteractions) {
       const key = shownRouteKey();
-      diagnosticsInteractions.drawn(key !== diagnosticsRouteKey);
+      diagnosticsInteractions.drawn(key !== diagnosticsRouteKey, shownScreen(appState.navigation));
       diagnosticsInteractions.cards();
       diagnosticsRouteKey = key;
     }
@@ -1192,7 +1223,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       dispatch({ kind: 'ui-open-found', ownerId, foundId });
       rerender();
     },
-    onBack: () => { dispatch({ kind: 'ui-back' }); rerender(); noteDiagnosticAction(document); },
+    onBack: () => { dispatch({ kind: 'ui-back' }); rerender(); noteDiagnosticAction(document, 'back', 'leave'); },
     onSend: (modelId: string, text: string, nativeGeneration?: number) => {
       if (residentHistory?.modelId === modelId) residentHistory.window.jumpToNewest();
       const t = sendChat(appState.chat, modelId, text, nativeGeneration);
@@ -1249,7 +1280,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       const t = requestStop(appState.lifecycle, modelId);
       appState = { ...appState, lifecycle: t.state };
       for (const eff of t.effects) perform(eff);
-      if (t.effects.length > 0) noteDiagnosticAction(document);
+      if (t.effects.length > 0) noteDiagnosticAction(document, 'stop');
     },
     onCancelNative: (modelId: string, nativeGeneration: number) => {
       const rows = currentRows();
@@ -1375,14 +1406,8 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       appState = { ...appState, alerts: t.state };
       for (const eff of t.effects) {
         if (eff.kind === 'subscribe-push') {
-          // Push subscription completes locally, without a `ConnEvent`. Await
-          // its result here and apply `pushResult` through the model rather than
-          // letting the effect write `pushed`. Redraw even if a failed retry leaves
-          // that flag unchanged.
-          void perform(eff).then((ok) => {
-            appState = { ...appState, alerts: pushResult(appState.alerts, ok) };
-            rerender();
-          });
+          // The tap is the user gesture iOS needs to grant permission.
+          void setUpPush();
         } else {
           perform(eff);
         }
@@ -1395,13 +1420,13 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       appState = { ...appState, approvals: t.state };
       for (const eff of t.effects) perform(eff);
       if (t.effects.length > 0 && decision.decision !== 'decline') {
-        noteDiagnosticAction(document);
+        noteDiagnosticAction(document, 'approval');
         diagnosticsInteractions?.answered(requestId);
       }
     },
     // Opening the browser clears the launch notice and removal feedback
     // for the previous list visit.
-    onOpenBrowser: () => { dispatch({ kind: 'ui-open-browser' }); rerender(); noteDiagnosticAction(document); },
+    onOpenBrowser: () => { dispatch({ kind: 'ui-open-browser' }); rerender(); noteDiagnosticAction(document, 'new-resident'); },
     onBrowse: (path: string) => { perform({ kind: 'send-browse', path }); },
     onLaunch: (path: string, create: boolean, harness: Harness, name: string, coordinator: boolean, on?: LaunchOn) => {
       appState = { ...appState, navigation: clearBrowseError(appState.navigation).state };
@@ -1426,6 +1451,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     onCloseBrowser: () => {
       appState = { ...appState, navigation: closeBrowser(appState.navigation).state };
       rerender();
+      noteDiagnosticAction(document, 'back', 'leave');
     },
     // Fetch devices and weekly limits each time Settings opens. Neither
     // answer is published or retained as current between visits, so refresh
@@ -1470,6 +1496,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     onCloseSettings: () => {
       dispatch({ kind: 'ui-close-settings' });
       rerender();
+      noteDiagnosticAction(document, 'back', 'leave');
     },
     onOpenContext: (modelId: string) => {
       appState = { ...appState, navigation: openCompact(appState.navigation, modelId).state };
@@ -1535,8 +1562,12 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       rerender();
     },
     onFileBack: () => {
-      dispatch({ kind: 'ui-file-back', edited: editorReport() });
+      // One report, read once, decides both the leave and its recorded name.
+      const edited = editorReport();
+      const outcome = backOutcome(appState.navigation, fileBackTarget(appState.navigation), edited);
+      dispatch({ kind: 'ui-file-back', edited });
       rerender();
+      noteDiagnosticAction(document, 'back', outcome);
     },
     onEditorSwitch: (on: boolean) => {
       dispatch(on ? { kind: 'ui-show-rendered', on: true, edited: editorReport() } : { kind: 'ui-show-rendered', on: false });
@@ -1599,6 +1630,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     onCloseFiles: () => {
       appState = { ...appState, navigation: closeFiles(appState.navigation).state };
       rerender();
+      noteDiagnosticAction(document, 'back', 'leave');
     },
     // Called from the viewer's message, outside any handler that draws.
     onPdfFailed: (token: string) => drawIfChanged({ kind: 'ui-pdf-failed', token }),
@@ -1618,7 +1650,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         appState = { ...appState, deploy: (nonce !== null ? approved : pinFailed)(appState.deploy) };
         rerender();
       });
-      noteDiagnosticAction(document);
+      noteDiagnosticAction(document, 'deploy-submit');
     },
     // A decline is unsigned and carries no PIN. The card waits for the
     // updater's `withdrawn`; a link that could not send it, like a refusal,
@@ -1634,7 +1666,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         appState = { ...appState, deploy: deployDeclineFailed(appState.deploy) };
         rerender();
       });
-      noteDiagnosticAction(document);
+      noteDiagnosticAction(document, 'deploy-decline');
     },
     // Root approval also brackets a slow local unwrap. A wrong PIN sends
     // nothing, so completion must be applied locally.
@@ -1654,7 +1686,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
         appState = { ...appState, root: next(appState.root) };
         rerender();
       });
-      noteDiagnosticAction(document);
+      noteDiagnosticAction(document, 'root-submit');
     },
     onRootResultDismissed: (requestId: string) => {
       settleRoot(rootResultDismissed(appState.root, requestId));
@@ -1750,6 +1782,9 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
     // Evaluate deploy confirmation before model transitions, based on this
     // connection's received frames without waiting for screen work.
     if (e.kind === 'status' && e.state === 'live') commitWatch = commitConnected(commitWatch);
+    // Push setup sends the subscription over the link, so it runs once the
+    // link is live, and again on each later live link until it has taken.
+    if (e.kind === 'status' && e.state === 'live' && appState.alerts.push !== 'on') void setUpPush();
     if (e.kind === 'frame') {
       const t = commitSaw(commitWatch, e.frame, buildId);
       commitWatch = t.watch;
@@ -1816,7 +1851,10 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   // takes a recording's unchecked words out before the recording stops.
   const onVisible = (): void => {
     if (document.visibilityState === 'hidden') { void saveInPlace(); return; }
-    recorder.resumed();
+    void recorder.resumed();
+    // Back on screen without a live link: connect again now, rather than
+    // wait on a socket the phone may have held without an answer.
+    if (document.visibilityState === 'visible') conn.retryNow();
     if (document.visibilityState === 'visible' && (appState.deploy.installedPending !== null
       || hasUntimedLine())) rerender();
     if (document.visibilityState !== 'visible' || !appState.navigation.app) return;
@@ -1830,7 +1868,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   };
   document.addEventListener('visibilitychange', onVisible);
 
-  const onDiagnosticsPageShow = () => recorder.resumed();
+  const onDiagnosticsPageShow = () => { void recorder.resumed(); };
   window.addEventListener('pageshow', onDiagnosticsPageShow);
   void recorder.boot();
   await conn.resume(state);
@@ -1840,14 +1878,6 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
   // uses `after_seq: 0, tail: 0` and replays `tunneld`'s ring, since the
   // deploy loop does not write to the control plane trace store.
   conn.subscribe('update', 'backlog');
-  // Await push setup before spreading current `appState`. Awaiting inside
-  // the object literal would capture old slices, then suspend across worker
-  // registration, subscription and VAPID fetch. Initial `models` and
-  // `notify_state` frames can arrive during that delay. A stale spread
-  // would overwrite them and leave an empty list indefinitely, because
-  // the server publishes activity only when it changes.
-  const pushed = await perform({ kind: 'subscribe-push' });
-  appState = { ...appState, alerts: pushResult(appState.alerts, pushed) };
   rerender();
 
   // Load the wrapped deploy key without delaying first paint or `run`
@@ -1899,6 +1929,7 @@ export async function run(state: NonNullable<Awaited<ReturnType<typeof loadPaire
       dictation.dispose();
       clearEditor(root);
       conn.dispose();
+      viewportLock.close();
     },
   };
 }

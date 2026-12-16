@@ -536,12 +536,13 @@ export interface RemovalState {
 
 /** Replace `notify` on every valid `notify_state`: each frame contains the
  * complete device subscription set. Merging would retain removed alerts.
- * Readonly sets reject in-place changes by transitions. The `pushed` flag
- * records device-level transport independently from session routing. See
- * `setNotify` and `pushResult` in `model/alerts.ts`. */
+ * Readonly sets reject in-place changes by transitions. `push` records
+ * device-level transport independently from session routing: `'unknown'`
+ * until a setup has answered, then `'on'` or `'failed'`. See `setNotify`,
+ * `pushResult` and `canReceiveAlerts` in `model/alerts.ts`. */
 export interface AlertsState {
   readonly notify: ReadonlySet<string>;
-  readonly pushed: boolean;
+  readonly push: 'unknown' | 'on' | 'failed';
 }
 
 export interface AppState {
@@ -686,7 +687,7 @@ export type Effect =
   | { kind: 'send-notify'; modelId: string; on: boolean }
   // Push registration returns a promise without a corresponding wire frame.
   // The composition point awaits `perform` and applies `pushResult` rather
-  // than allowing effect execution to assign `pushed` directly.
+  // than allowing effect execution to assign `push` directly.
   | { kind: 'subscribe-push' }
   // Return the launch nonce synchronously so the shell records it before
   // any acknowledgement can match. Pass the harness explicitly: defaulting

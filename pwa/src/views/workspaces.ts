@@ -2,7 +2,7 @@ import { linkIndicator } from './link-indicator.js';
 import { groupWorkspaces, workspaceRoute } from '../model/workspaces.js';
 import type { ActivityRow, DiskWarning, WorkspaceGroup } from '../model/types.js';
 import type { BulkRemovalState } from '../model/bulk-removal.js';
-import { dismissible, el, metaLine, stateWord, unfold } from './parts.js';
+import { dismissible, el, metaLine, stateWord, topBar, unfold } from './parts.js';
 import { rowReasonSentence } from '../model/server-words.js';
 import { EXPLAIN_LEAD } from '../model/trace-words.js';
 import { gearIcon, notificationButton, renderHomeFeedback, warnIcon } from './list.js';
@@ -34,6 +34,8 @@ export interface WorkspacesViewOptions {
 
 interface HomeShellSlots {
   readonly shell: HTMLElement;
+  /** The bar's trailing controls: the link indicator, Edit and Settings. */
+  readonly actions: HTMLElement;
   readonly top: HTMLElement;
   readonly deploy: HTMLElement;
   readonly root: HTMLElement;
@@ -46,8 +48,14 @@ interface HomeShellSlots {
 function ensureHomeShell(root: HTMLElement): HomeShellSlots {
   let shell = root.querySelector('[data-home-shell]') as HTMLElement | null;
   if (!shell) {
-    shell = el('main', { className: 'workspaces-shell' });
+    // The conversation's fixed column: "Tunel" and its actions in the bar,
+    // the rest in the one body that scrolls below it.
+    shell = el('main', { className: 'session-column workspaces-shell' });
     shell.setAttribute('data-home-shell', '');
+    const actions = el('div', { className: 'workspaces-top-actions' });
+    actions.setAttribute('data-home-actions', '');
+    shell.appendChild(topBar({ title: el('div', { className: 'workspaces-brand' }, 'Tunel'), trailing: [actions] }));
+    const body = el('div', { className: 'screen-body workspaces-body' });
     const top = el('div', { className: 'home-slot home-top-slot' });
     top.setAttribute('data-home-top', '');
     const deploy = el('div', { className: 'home-slot home-deploy-slot' });
@@ -61,13 +69,15 @@ function ensureHomeShell(root: HTMLElement): HomeShellSlots {
     feedback.setAttribute('data-home-feedback', '');
     const content = el('div', { className: 'home-slot home-content-slot' });
     content.setAttribute('data-home-content', '');
-    shell.append(top, deploy, rootSlot, feedback, content);
+    body.append(top, deploy, rootSlot, feedback, content);
+    shell.appendChild(body);
     root.replaceChildren(shell);
   }
   shell.setAttribute('data-workspaces-shell', '');
   shell.setAttribute('data-compact', 'true');
   return {
     shell,
+    actions: shell.querySelector('[data-home-actions]') as HTMLElement,
     top: shell.querySelector('[data-home-top]') as HTMLElement,
     deploy: shell.querySelector('[data-home-deploy]') as HTMLElement,
     root: shell.querySelector('[data-home-root]') as HTMLElement,
@@ -401,16 +411,14 @@ export function renderWorkspaces(
   const slots = ensureHomeShell(root);
   const restoreBulkFocus = captureBulkSelectionFocus(slots.content);
 
-  const top = el('header', { className: 'workspaces-top' });
-  top.appendChild(el('div', { className: 'workspaces-brand' }, 'Tunel'));
-  const right = el('div', { className: 'workspaces-top-actions' });
+  const right: HTMLElement[] = [];
   const linkLost = options.connState !== undefined && options.connState !== 'live';
-  const linkSlot = slots.top.querySelector<HTMLElement>('[data-link-slot]') ?? el('span');
+  const linkSlot = slots.actions.querySelector<HTMLElement>('[data-link-slot]') ?? el('span');
   linkSlot.setAttribute('data-link-slot', '');
   linkIndicator(linkSlot, options.connState, options.recording ?? false);
-  right.appendChild(linkSlot);
+  right.push(linkSlot);
   const edit = homeEditButton(handlers, options.bulkRemoval, groups.length > 0);
-  if (edit) right.appendChild(edit);
+  if (edit) right.push(edit);
   if (handlers.onOpenSettings) {
     const settings = el('button', { className: 'icon-btn workspace-settings' }) as HTMLButtonElement;
     settings.setAttribute('data-open-settings', '');
@@ -418,9 +426,9 @@ export function renderWorkspaces(
     settings.title = 'Settings';
     settings.appendChild(gearIcon());
     settings.addEventListener('click', () => handlers.onOpenSettings!());
-    right.appendChild(settings);
+    right.push(settings);
   }
-  top.appendChild(right);
+  slots.actions.replaceChildren(...right);
   const toolbar = el('div', { className: 'workspaces-toolbar' });
   toolbar.appendChild(el('h1', {}, 'Workspaces'));
   // Show a plus symbol instead of New resident text, with an accessible name. Let
@@ -434,7 +442,7 @@ export function renderWorkspaces(
   launch.disabled = linkLost;
   launch.addEventListener('click', () => handlers.onOpenBrowser());
   toolbar.appendChild(launch);
-  const topNodes: HTMLElement[] = [top, toolbar];
+  const topNodes: HTMLElement[] = [toolbar];
   for (const warning of options.warnings ?? []) {
     const line = diskWarning(warning);
     if (line) topNodes.push(line);

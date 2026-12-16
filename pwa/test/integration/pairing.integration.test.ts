@@ -35,8 +35,8 @@ beforeAll(async () => {
   try {
     // Keep scratch in the checkout. Unique per-run directories prevent
     // concurrent runs from sharing a socket.
-    mkdirSync(path.join(REPO, 'tmp'), { recursive: true });
-    dir = mkdtempSync(path.join(REPO, 'tmp', 'pairing-'));
+    mkdirSync(path.join(REPO, 'tmp', 't'), { recursive: true });
+    dir = mkdtempSync(path.join(REPO, 'tmp', 't', 'pairing-'));
     // Keep diagnostics beside the disposable fixture, including on setup failure.
     diagnosticPath = `${dir}.log`;
     diagnosticFd = openSync(diagnosticPath, 'a');

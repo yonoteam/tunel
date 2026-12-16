@@ -920,7 +920,7 @@ mod tests {
     /// it on and off within one running daemon.
     #[test]
     fn the_refusal_switch_follows_its_file_on_every_launch() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/sbx-switch");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/sbx-switch");
         std::fs::create_dir_all(&root).unwrap();
         let dir = tempfile::tempdir_in(&root).unwrap();
         let switch = dir.path().join("refuse");

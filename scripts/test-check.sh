@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-test_root="$repo_root/tmp/check-gate-test"
+test_root="$repo_root/tmp/t/check-gate-test"
 fake_bin="$test_root/bin"
 command_log="$test_root/commands.log"
 real_node=$(command -v node)

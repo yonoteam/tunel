@@ -129,6 +129,11 @@ export const TEST_TUNNEL_ADDRESS_BASE = '10.99.0.';
  * test does, unless the caller requires walkthrough prerequisites. */
 export const binariesBuilt = existsSync(TUNNELD) && existsSync(CP) && existsSync(RESIDENT);
 
+/** The built app every stack serves as `pwa_dir`, and whose presence
+ * `deviceReady()` checks. `TUNEL_DEVICE_DIST` names another build's `dist`
+ * directory, so a replay can serve the build a recording was made on. */
+export const DEVICE_DIST = path.resolve(process.env.TUNEL_DEVICE_DIST ?? path.join(REPO, 'pwa', 'dist'));
+
 /** The store's file for `channel`, by the injective channel-to-filename
  * mapping of `file_for` in `crates/tunel-cp/src/store.rs`. */
 export function channelFile(traceDir: string, channel: string): string {
@@ -172,7 +177,7 @@ export function scratchRootForRun(
       .digest('hex')
       .slice(0, 8);
     const gate = deviceRun ? 'device' : 'walkthrough';
-    return path.join(commonRepoRoot, 'tmp', `${gate}-${invocation}`);
+    return path.join(commonRepoRoot, 'tmp', 't', `${gate}-${invocation}`);
   }
 
   const base = path.resolve(repoRoot, configured);
@@ -966,8 +971,6 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
     // Choose HTTPS ports before startup because `tunneld run` does not print
     // the bound HTTPS address. An ephemeral `:0` would leave it unknown.
     let httpsUrl = `https://127.0.0.1:${httpsPort}`;
-    // Device stories require the real built bundle, as walkthroughs require built daemons.
-    const distDir = path.resolve(REPO, 'pwa', 'dist');
     // Configure `cardSocket` for the real `cardlink.rs` protocol. The separate
     // `stageSocket` is test-only JSON control used by staging helpers, not
     // by either daemon. Protocol details are in `fixtures/fake-updater.mjs`.
@@ -1056,7 +1059,7 @@ export async function startStack(name: string, opts: StackOptions = {}): Promise
       `tls_cert_path = "${dir}/tls.crt"`,
       `tls_key_path = "${dir}/tls.key"`,
       `https_listen = "127.0.0.1:${httpsPort}"`,
-      `pwa_dir = ${JSON.stringify(distDir)}`,
+      `pwa_dir = ${JSON.stringify(DEVICE_DIST)}`,
       '[wg]',
       'server_pub = "AAAA"',
       'endpoint = "127.0.0.1:51820"',

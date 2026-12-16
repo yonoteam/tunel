@@ -19,6 +19,7 @@ vi.mock('../src/conn.js', () => ({
   Conn: class {
     on(cb: (event: ConnEvent) => void): void { mocks.onEvent = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
+    retryNow(): void {}
     subscribe(): void {}
     historyBounds(): undefined { return undefined; }
     setPushSubscription(): void {}

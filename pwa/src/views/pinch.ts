@@ -1,6 +1,7 @@
 /** Dispatched on the target, bubbling, as a pinch starts and as it ends,
  *  for the diagnostics recorder. `cancel` is the browser taking the fingers
- *  away; `moves` counts the finger movements that reached the target. */
+ *  away, or a new touch beginning before the pinch's lifts arrived; `moves`
+ *  counts the finger movements that reached the target. */
 export const PINCH_EVENT = 'tunel-pinch';
 export interface PinchDetail { phase: 'start' | 'end' | 'cancel'; moves: number; ratio: number }
 
@@ -9,8 +10,11 @@ export interface PinchHandlers {
   begin(mid: { x: number; y: number }): void;
   /** The distance between the fingers over the distance when they landed. */
   move(ratio: number): void;
-  /** Fewer than two fingers remain. */
+  /** Fewer than two fingers remain, and the last one lifted. */
   end(): void;
+  /** The browser took the fingers away, or a new touch began while this
+   *  pinch was still going: undo what `move` showed and commit nothing. */
+  cancel(): void;
 }
 
 /** Follow a two-finger pinch on `target`. A third finger starts nothing.
@@ -30,6 +34,17 @@ export function trackPinch(target: HTMLElement, on: PinchHandlers): void {
     return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
   };
   target.addEventListener('pointerdown', (e: PointerEvent) => {
+    // The first finger of a new touch: any finger still held is one whose
+    // lift never reached the target (it went to a node a redraw had
+    // replaced, or the browser kept it), and a pinch still going is over.
+    if (e.isPrimary) {
+      if (d0 > 0) {
+        d0 = 0;
+        on.cancel();
+        report({ phase: 'cancel', moves, ratio });
+      }
+      pointers.clear();
+    }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.size !== 2) return;
     d0 = distance();
@@ -56,8 +71,9 @@ export function trackPinch(target: HTMLElement, on: PinchHandlers): void {
       return;
     }
     d0 = 0;
-    on.end();
-    report({ phase: e.type === 'pointercancel' ? 'cancel' : 'end', moves, ratio });
+    const cancelled = e.type === 'pointercancel';
+    if (cancelled) on.cancel(); else on.end();
+    report({ phase: cancelled ? 'cancel' : 'end', moves, ratio });
   };
   target.addEventListener('pointerup', lift);
   target.addEventListener('pointercancel', lift);

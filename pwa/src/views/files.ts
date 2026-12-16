@@ -4,7 +4,7 @@ import {
 } from './history-window.js';
 import type { HistoryRow } from '../model/history.js';
 import { installTextZoom } from './text-zoom.js';
-import { backLabel, dismissible, el, FOLDER_D, LOADING, message, pathIcon, relativeTime, unfold } from './parts.js';
+import { backLabel, dismissible, el, FOLDER_D, LOADING, message, pathField, pathGlyph, pathIcon, relativeTime, topBar, unfold } from './parts.js';
 import { documentFallback, pointerCapture } from './pointer.js';
 import {
   nextRefill, nextRequest, spanLo,
@@ -152,6 +152,7 @@ function entryRow(view: FilesView, e: FileEntry, now: number, h: FilesHandlers):
   const row = el('div', { className: `dirrow ${isDir ? 'is-dir' : 'is-file'}` });
   row.setAttribute('data-entry', e.name);
   row.setAttribute('data-kind', isDir ? 'dir' : 'file');
+  row.setAttribute('data-entry-path', path);
 
   // Every file uses the same open route. Keep the PDF row's existing label;
   // its filename is a display hint, and the server verifies its bytes.
@@ -826,32 +827,16 @@ export function renderFiles(
     shell.setAttribute('data-files-shell', '');
     shell.setAttribute('data-files-model', view.modelId);
 
-    const nav = el('div', { className: 'filesnav' });
     // Relabel the shared Back control without rebuilding the shell or path field.
-    const back = el('button', { className: 'back-btn' });
-    back.setAttribute('data-files-back', '');
-    nav.appendChild(back);
-    const title = el('div', { className: 'filestitle' });
+    const title = el('h2');
     title.setAttribute('data-files-title', '');
-    nav.appendChild(title);
-    shell.appendChild(nav);
+    shell.appendChild(topBar({
+      back: { label: 'Chat', marker: 'data-files-back', onClick: () => h.onCloseFiles() },
+      title,
+    }));
 
     // Update listing slots without rebuilding this input.
-    const field = el('div', { className: 'field pathfield' });
-    const glyph = el('span', { className: 'pathglyph' });
-    glyph.setAttribute('data-files-glyph', '');
-    glyph.setAttribute('aria-hidden', 'true');
-    field.appendChild(glyph);
-    const input = el('input') as HTMLInputElement;
-    input.setAttribute('data-files-path', '');
-    input.setAttribute('aria-label', 'Path');
-    // Disable text corrections that would change case-sensitive paths.
-    input.setAttribute('autocapitalize', 'off');
-    input.setAttribute('autocorrect', 'off');
-    input.setAttribute('autocomplete', 'off');
-    input.setAttribute('spellcheck', 'false');
-    field.appendChild(input);
-    shell.appendChild(field);
+    shell.appendChild(pathField({ value: '', marker: 'data-files-path' }));
 
     shell.appendChild(el('div', { className: 'hint-slot' }));
     shell.appendChild(el('div', { className: 'notice-slot' }));
@@ -862,7 +847,7 @@ export function renderFiles(
 
   const s = shell!;
   const input = s.querySelector('[data-files-path]') as HTMLInputElement;
-  const glyph = s.querySelector('[data-files-glyph]') as HTMLElement;
+  const glyph = input.previousElementSibling as HTMLElement;
   const hintSlot = s.querySelector('.hint-slot') as HTMLElement;
 
   // Write the displayed path only when it changes and the input is unfocused.
@@ -875,12 +860,7 @@ export function renderFiles(
   s.setAttribute('data-files-shown', here);
   s.setAttribute('data-files-mode', view.file !== undefined ? 'reader' : 'listing');
 
-  // Keep the session-root glyph outside the input so it is never sent as path
-  // text. Hide it for absolute paths, which are not spelled relative to `~`.
-  const refreshGlyph = () => {
-    const absolute = input.value.startsWith('/');
-    glyph.textContent = absolute ? '' : input.value === '' ? '~' : '~/';
-  };
+  const refreshGlyph = () => { glyph.textContent = pathGlyph(input.value); };
 
   // Show a server error until an update replaces it.
   const refreshHint = () => {

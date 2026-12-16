@@ -5,7 +5,7 @@ export function scrollInRange(pane: HTMLElement): boolean {
   return pane.scrollTop >= 0 && pane.scrollTop <= Math.max(0, pane.scrollHeight - pane.clientHeight);
 }
 
-export function observeScrollSettlement(pane: HTMLElement, changed: () => void, nativeEnd = 'onscrollend' in pane) {
+export function observeScrollSettlement(pane: HTMLElement, changed: (settled: boolean) => void, nativeEnd = 'onscrollend' in pane) {
   const life = new AbortController();
   const options = { passive: true, signal: life.signal };
   let previous = pane.scrollTop;
@@ -19,17 +19,23 @@ export function observeScrollSettlement(pane: HTMLElement, changed: () => void, 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const win = pane.ownerDocument.defaultView!;
 
-  function settled(): boolean {
+  function settledAt(now: number): boolean {
     return fingers === 0 && scrollInRange(pane)
       && (ended || (!nativeEnd && quietFrames >= QUIET_FRAMES))
-      && performance.now() - lastMotion >= QUIET_MS;
+      && now - lastMotion >= QUIET_MS;
   }
+  const settled = () => settledAt(performance.now());
 
+  // One reading of the clock decides both what `changed` is told and whether
+  // to wake again: two readings can straddle the quiet mark, and then the
+  // first says not yet while the second says no need to wake.
   function wake(): void {
     clearTimeout(timer);
     timer = undefined;
-    changed();
-    if (life.signal.aborted || fingers || settled()) return;
+    const now = performance.now();
+    const quiet = settledAt(now);
+    changed(quiet);
+    if (life.signal.aborted || fingers || quiet) return;
     if (!nativeEnd && quietFrames < QUIET_FRAMES && frame === undefined && win.requestAnimationFrame) {
       frame = win.requestAnimationFrame(() => {
         frame = undefined;
@@ -39,7 +45,7 @@ export function observeScrollSettlement(pane: HTMLElement, changed: () => void, 
         wake();
       });
     }
-    const remaining = QUIET_MS - (performance.now() - lastMotion);
+    const remaining = QUIET_MS - (now - lastMotion);
     if (remaining > 0) timer = setTimeout(wake, remaining);
   }
 

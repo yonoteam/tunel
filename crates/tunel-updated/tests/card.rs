@@ -35,7 +35,7 @@ fn card_scratch_in(parent: impl AsRef<Path>) -> tempfile::TempDir {
 
 #[test]
 fn card_fixture_creates_its_missing_scratch_parent() {
-    let outer = card_scratch_in("../../tmp");
+    let outer = card_scratch_in("../../tmp/t");
     let parent = outer.path().join("missing/scratch");
     assert!(
         !parent.exists(),
@@ -299,10 +299,10 @@ async fn spawn_server_with_gate_and_handle(
     config: CardConfig,
     cross_socket_gate: std::sync::Arc<std::sync::Mutex<()>>,
 ) -> (PathBuf, tokio::task::JoinHandle<()>) {
-    let dir = card_scratch_in("../../tmp").keep();
+    let dir = card_scratch_in("../../tmp/t").keep();
     // Integration tests run in the crate directory. The relative path keeps
     // the socket path within the `sun_path` length limit in deep worktrees.
-    let path = Path::new("../../tmp")
+    let path = Path::new("../../tmp/t")
         .join(dir.file_name().unwrap())
         .join("card.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -1403,15 +1403,15 @@ fn dropping_the_runtime_after_the_blocking_install_has_started_lets_it_finish() 
 /// assertion fails.
 #[tokio::test]
 async fn a_restart_that_fails_or_overruns_leads_straight_to_a_rollback() {
-    let dir = card_scratch_in("../../tmp");
+    let dir = card_scratch_in("../../tmp/t");
     let store_owned = Store::open(dir.path()).unwrap();
     let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "restart-fails");
     let store = std::sync::Arc::new(store_owned);
 
-    let bin_dir = card_scratch_in("../../tmp");
-    let pwa_dir = card_scratch_in("../../tmp");
+    let bin_dir = card_scratch_in("../../tmp/t");
+    let pwa_dir = card_scratch_in("../../tmp/t");
     std::fs::write(bin_dir.path().join("tunneld"), b"tunneld-live").unwrap();
     let restarter = std::sync::Arc::new(FakeRestarter::failing(&["tunneld"]));
     let mut config = config_with(
@@ -1930,14 +1930,14 @@ async fn the_card_carries_watchdog_and_the_failed_rollback_flag() {
 /// `installed` result arrives and the `expect` panics.
 #[tokio::test]
 async fn a_commit_over_card_sock_confirms_the_install() {
-    let dir = card_scratch_in("../../tmp");
+    let dir = card_scratch_in("../../tmp/t");
     let store_owned = Store::open(dir.path()).unwrap();
     let key = proto::identity::new_signing_key();
     pin_signer(&store_owned, &hex::encode(key.verifying_key().as_bytes()));
     let meta = stage_real_bundle(&store_owned, "commit");
     let store = std::sync::Arc::new(store_owned);
-    let bin_dir = card_scratch_in("../../tmp");
-    let pwa_dir = card_scratch_in("../../tmp");
+    let bin_dir = card_scratch_in("../../tmp/t");
+    let pwa_dir = card_scratch_in("../../tmp/t");
     let bin_path = bin_dir.path().to_path_buf();
     let pwa_path = pwa_dir.path().to_path_buf();
     let restarter = std::sync::Arc::new(FakeRestarter::default());

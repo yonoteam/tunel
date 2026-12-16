@@ -86,17 +86,17 @@ jobs:
             .git/tunel-run/logs/**/run.txt
             .git/tunel-run/logs/**/manifest
             target/nextest/default/junit.xml
-            tmp/pairing-*.log
-            tmp/device-*/**/*.log
-            tmp/device-*/**/*.png
-            tmp/device-*/**/*.html
-            tmp/device-*/**/trace.zip
+            tmp/t/pairing-*.log
+            tmp/t/device-*/**/*.log
+            tmp/t/device-*/**/*.png
+            tmp/t/device-*/**/*.html
+            tmp/t/device-*/**/trace.zip
             tmp/device/**/*.png
             tmp/device/**/trace.zip
-            tmp/walkthrough-*/**/*.log
-            tmp/walkthrough-*/**/*.png
-            tmp/walkthrough-*/**/*.html
-            tmp/walkthrough-*/**/trace.zip
+            tmp/t/walkthrough-*/**/*.log
+            tmp/t/walkthrough-*/**/*.png
+            tmp/t/walkthrough-*/**/*.html
+            tmp/t/walkthrough-*/**/trace.zip
             tmp/target-check/light/dump.html
             tmp/target-check/light/harness.html
             tmp/target-check/dark/dump.html

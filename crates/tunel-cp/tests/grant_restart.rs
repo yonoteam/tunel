@@ -425,7 +425,7 @@ fn grant_stop_deadlock_child() {
 
 #[test]
 fn failed_grant_outcome_append_does_not_reenter_the_held_lifecycle_claim() {
-    let scratch_root = std::path::Path::new("../../tmp/multi-resident-workspaces");
+    let scratch_root = std::path::Path::new("../../tmp/t/multi-resident-workspaces");
     std::fs::create_dir_all(scratch_root).unwrap();
     let tmp = tempfile::tempdir_in(scratch_root).unwrap();
     let policy_root = tmp.path().canonicalize().unwrap();

@@ -168,7 +168,7 @@ pub fn next_to_shim(stream: &UnixStream) -> CpToShim {
 }
 
 pub fn scratch_dir(prefix: &str) -> tempfile::TempDir {
-    let root = Path::new("../../tmp/multi-resident-workspaces");
+    let root = Path::new("../../tmp/t/multi-resident-workspaces");
     std::fs::create_dir_all(root).unwrap();
     tempfile::Builder::new()
         .prefix(prefix)

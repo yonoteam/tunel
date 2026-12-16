@@ -1,4 +1,5 @@
 import type { ConnEvent } from '../conn.js';
+import type { BackOutcome } from '../diagnostics/schema.js';
 import type { BrowseView } from '../views/types.js';
 // Share the reader's pure window arithmetic so model state and rendered
 // spans follow identical rules. The module has no DOM dependency despite
@@ -1092,9 +1093,15 @@ function backTo(s: NavigationState, modelId: string, from: Origin): Transition<N
   return openFiles(s, modelId, from.folder);
 }
 
+/** Where the file screen's Back leaves the editor for: an app's source
+ * closes the app, any other file goes back. */
+export function fileBackTarget(s: NavigationState): LeaveTarget {
+  return { kind: s.editor?.from.kind === 'app' ? 'close-app' : 'back' };
+}
+
 /** Leave the foremost file screen, saving an editor before navigating. */
 export function fileBack(s: NavigationState, edited?: EditedReport): Transition<NavigationState> {
-  if (s.editor) return leaveEditor(s, { kind: s.editor.from.kind === 'app' ? 'close-app' : 'back' }, edited);
+  if (s.editor) return leaveEditor(s, fileBackTarget(s), edited);
   if (s.app) return closeApp(s);
   if (s.preview) {
     const p = s.preview;
@@ -1345,46 +1352,83 @@ function partEffect(ed: EditorDoc, save: PreparedSave, part: number, base: strin
   };
 }
 
-/** Every way out of the editor. The decision comes from `edited.dirty`,
- * read from the editor at this moment, never from the throttled `dirty`
- * field. A clean leave goes at once. Edits to a file not yet whole, or
- * stuck, are kept as a partial draft and nothing is written. Otherwise the
- * save starts and the leave waits for its answer. While a save or a
- * conflict is open, a leave does nothing. A leave that stays on the file
- * (the app hidden, or about to reload) only starts a save that can start:
- * the editor keeps everything else, and the next real leave decides it. */
-export function leaveEditor(s: NavigationState, to: LeaveTarget, edited?: EditedReport): Transition<NavigationState> {
+/** A file the editor can save: whole, not stuck, and hashed. Edits to any
+ * other file are kept as a partial draft. */
+function saveable(ed: EditorDoc): ed is EditorDoc & { readonly baseSha256: string } {
+  return ed.complete && ed.stuck === undefined && ed.baseSha256 !== undefined;
+}
+
+/** What a leave from the editor does, decided from what `leaveEditor`
+ * decides from: `leave` goes now (a clean editor, an edit kept as a draft,
+ * or no editor at all), `save-then-leave` starts the save and waits for it,
+ * `ignored-saving` and `conflict` do nothing while a save or its conflict is
+ * open, and `guarded` does nothing for another reason. The diagnostics
+ * recorder names a Back with it, so the name is the decision itself.
+ *
+ * The decision comes from `edited.dirty`, read from the editor at this
+ * moment, never from the throttled `dirty` field. A clean leave goes at
+ * once. Edits to a file not yet whole, or stuck, or with no prepared save,
+ * are kept as a draft and nothing is written. Otherwise the save starts and
+ * the leave waits for its answer. While a save or a conflict is open, a
+ * leave does nothing. A leave that stays on the file (the app hidden, or
+ * about to reload) only starts a save that can start: the editor keeps
+ * everything else, and the next real leave decides it. */
+export function backOutcome(s: NavigationState, to: LeaveTarget, edited?: EditedReport): BackOutcome {
   const ed = s.editor;
-  if (!ed || ed.saving || ed.conflict) return unchanged(s);
-  if (to.kind === 'stay' && (s.rendered || edited?.dirty !== true || edited.save === null
-    || !ed.complete || ed.stuck !== undefined || ed.baseSha256 === undefined)) return unchanged(s);
-  const reported = edited !== undefined;
-  if (edited === undefined) {
-    if (!s.rendered) return unchanged(s);
-    edited = NOT_EDITED;
+  if (!ed) return 'leave';
+  if (ed.saving) return 'ignored-saving';
+  if (ed.conflict) return 'conflict';
+  const canSave = saveable(ed);
+  if (to.kind === 'stay' && (s.rendered || edited?.dirty !== true || edited.save === null || !canSave)) return 'guarded';
+  if (edited === undefined && !s.rendered) return 'guarded';
+  if (edited?.dirty !== true || !canSave || edited.save === null) return 'leave';
+  return 'save-then-leave';
+}
+
+/** Every way out of the editor, as `backOutcome` decides it. */
+export function leaveEditor(s: NavigationState, to: LeaveTarget, edited?: EditedReport): Transition<NavigationState> {
+  switch (backOutcome(s, to, edited)) {
+    case 'ignored-saving':
+    case 'conflict':
+    case 'guarded':
+      return unchanged(s);
+    case 'leave':
+      return leaveNow(s, to, edited);
+    case 'save-then-leave': {
+      // `backOutcome` chose this only for a whole, hashed file with a save.
+      const ed = s.editor!;
+      const save = edited!.save!;
+      const base = ed.writeBase ?? ed.baseSha256!;
+      return {
+        state: { ...s, editor: { ...ed, saving: { save, next: 0, leaveTo: to, base } } },
+        effects: [partEffect(ed, save, 0, base)],
+      };
+    }
   }
+}
+
+/** A leave with no save to wait for. Edits go into a draft. */
+function leaveNow(s: NavigationState, to: LeaveTarget, edited: EditedReport | undefined): Transition<NavigationState> {
+  const ed = s.editor;
+  if (!ed) return performLeave(s, to);
   const key = draftKey(ed.modelId, ed.path);
-  if (!edited.dirty) {
+  // No report comes only from the rendered view, where nothing was typed.
+  const report = edited ?? NOT_EDITED;
+  if (!report.dirty) {
     // A clean report from an editor that was given the kept draft means the
     // operator undid it. A draft never shown in an editor stays.
-    const undone = reported && ed.draftShown === true;
+    const undone = edited !== undefined && ed.draftShown === true;
     return performLeave(undone ? withDrafts(s, key, undefined) : s, to);
   }
-  if (!ed.complete || ed.stuck !== undefined || ed.baseSha256 === undefined) {
-    return performLeave(withDrafts(s, key, { kind: 'partial', text: edited.text, loadedText: ed.loaded }), to);
+  if (!saveable(ed)) {
+    return performLeave(withDrafts(s, key, { kind: 'partial', text: report.text, loadedText: ed.loaded }), to);
   }
+  // The app could not prepare a save, as for a text grown past the
+  // ceiling. Keep the edit against this file. No text hashes to the
+  // empty string, so the draft is never mistaken for a landed save.
   const base = ed.writeBase ?? ed.baseSha256;
-  if (edited.save === null) {
-    // The app could not prepare a save, as for a text grown past the
-    // ceiling. Keep the edit against this file. No text hashes to the
-    // empty string, so the draft is never mistaken for a landed save.
-    const draft: Draft = { kind: 'whole', text: edited.text, baseSha256: base, textSha256: '' };
-    return performLeave({ ...withDrafts(s, key, draft), editor: { ...ed, failed: true } }, to);
-  }
-  return {
-    state: { ...s, editor: { ...ed, saving: { save: edited.save, next: 0, leaveTo: to, base } } },
-    effects: [partEffect(ed, edited.save, 0, base)],
-  };
+  const draft: Draft = { kind: 'whole', text: report.text, baseSha256: base, textSha256: '' };
+  return performLeave({ ...withDrafts(s, key, draft), editor: { ...ed, failed: true } }, to);
 }
 
 /** Carry out a leave whose save, if any, has ended. */
@@ -1425,16 +1469,42 @@ function performLeave(s: NavigationState, to: LeaveTarget): Transition<Navigatio
   }
 }
 
+/** The screen the shell draws for this navigation. This is the one place
+ * that orders the screens: an app's frame (with the editor as its source
+ * when the open file came from the app), the file screen, a preview, the
+ * explorer, a found conversation, Settings, the folder browser, the
+ * conversation, and last the workspace list. The shell draws from it and the
+ * diagnostics recorder names the screen from it. */
+export type ScreenRoute =
+  | { readonly kind: 'app'; readonly source: boolean }
+  | { readonly kind: 'editor' }
+  | { readonly kind: 'preview' }
+  | { readonly kind: 'files' }
+  | { readonly kind: 'found' }
+  | { readonly kind: 'settings' }
+  | { readonly kind: 'browsing' }
+  | { readonly kind: 'conversation'; readonly modelId: string }
+  | { readonly kind: 'workspaces' };
+
+export function screenRoute(s: NavigationState): ScreenRoute {
+  const ed = s.editor;
+  if (s.app !== undefined) return { kind: 'app', source: ed !== undefined && ed.from.kind === 'app' };
+  if (ed !== undefined && ed.from.kind !== 'app') return { kind: 'editor' };
+  if (s.preview !== null) return { kind: 'preview' };
+  if (s.files !== null) return { kind: 'files' };
+  if (s.found !== null) return { kind: 'found' };
+  if (s.settings) return { kind: 'settings' };
+  if (s.browsing !== null) return { kind: 'browsing' };
+  if (s.openModel !== null) return { kind: 'conversation', modelId: s.openModel };
+  return { kind: 'workspaces' };
+}
+
 /** The resident whose conversation is the screen, or null when anything is
- * drawn over it or instead of it. Mirrors the order in which the shell picks
- * a screen: an app, a file, a preview, the explorer, a found conversation,
- * Settings and the folder browser all come before the conversation. The
+ * drawn instead of it (`screenRoute`) or its Spawned pane is shown. The
  * sheets (context, model) are drawn over the conversation and do not leave it. */
 export function chatOnScreen(s: NavigationState): string | null {
-  if (s.openModel === null || s.conversationPane !== 'conversation') return null;
-  if (s.app !== undefined || s.editor !== undefined || s.preview !== null || s.files !== null
-    || s.found !== null || s.settings || s.browsing !== null) return null;
-  return s.openModel;
+  const route = screenRoute(s);
+  return route.kind === 'conversation' && s.conversationPane === 'conversation' ? route.modelId : null;
 }
 
 /** Arriving at a conversation from anywhere else (Back from a file, the

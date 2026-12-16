@@ -16,7 +16,7 @@
 #
 # The --leftovers check runs while the test lock is held, when no stack of this
 # repository can legitimately be running. The walkthrough and device stacks
-# live under the common repository's tmp/ (walkthrough-<hash>, device-<hash>)
+# live under the common repository's tmp/t/ (walkthrough-<hash>, device-<hash>)
 # whichever worktree started them, so a process whose command line names
 # either is treated as a stack left by an interrupted run. Report its PID and
 # stop command, then exit 3 without killing it.
@@ -36,7 +36,7 @@ if [[ ${1:-} == --leftovers ]]; then
         cmdline=$(tr '\0' ' ' 2>/dev/null <"$proc/cmdline") || continue
         cmdline=${cmdline% }
         case $cmdline in
-            *"$common_root/tmp/walkthrough-"* | *"$common_root/tmp/device-"*)
+            *"$common_root/tmp/t/walkthrough-"* | *"$common_root/tmp/t/device-"*)
                 found+=("$pid")
                 printf 'preflight: leftover: %s %s\n' "$pid" "$cmdline" >&2 ;;
         esac

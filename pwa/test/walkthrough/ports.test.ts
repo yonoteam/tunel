@@ -78,7 +78,7 @@ describe.skipIf(!binariesBuilt)('a tunneld start that meets a taken port', () =>
 // `tunneld.toml`, and then collide at bind. A claim precedes each probe and
 // remains until stack teardown. Explicit candidates make these cases repeatable.
 describe('tunnel port claims', () => {
-  const claimDir = path.resolve(__dirname, '../../../tmp', `tunnel-claim-test-${process.pid}`);
+  const claimDir = path.resolve(__dirname, '../../../tmp/t', `tunnel-claim-test-${process.pid}`);
   const claimed = (port: number) => existsSync(path.join(claimDir, String(port)));
   beforeEach(() => {
     rmSync(claimDir, { recursive: true, force: true });
@@ -190,7 +190,7 @@ describe('tunnel port claims', () => {
 // refused a story's first app open with `port-unavailable`. Each picker claims
 // its own port first and then reads the other's claims.
 describe('tunnel and app port claims do not overlap', () => {
-  const root = path.resolve(__dirname, '../../../tmp', `cross-claim-test-${process.pid}`);
+  const root = path.resolve(__dirname, '../../../tmp/t', `cross-claim-test-${process.pid}`);
   const tunnelDir = path.join(root, 'tunnel');
   const appDir = path.join(root, 'app');
   beforeEach(() => {
@@ -258,7 +258,7 @@ describe.skipIf(!binariesBuilt)('a stack and its tunnel port claims', () => {
 
 describe('app port claims', () => {
   // Keep claims in project scratch rather than a system temporary directory.
-  const dir = path.resolve(__dirname, '../../../tmp', `claim-test-${process.pid}`);
+  const dir = path.resolve(__dirname, '../../../tmp/t', `claim-test-${process.pid}`);
   const port = 4242;
   const file = path.join(dir, String(port));
   beforeEach(() => {

@@ -48,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   resolves: [] as { modelId: string; candidates: readonly string[]; nonce: string }[],
   writes: [] as { modelId: string; path: string; uploadId: string; part: number; parts: number; baseSha256: string; text: string }[],
   resolveMode: 'sent' as 'sent' | 'false' | 'throw',
+  retries: 0,
 }));
 
 vi.mock('../src/conn.js', async () => {
@@ -57,6 +58,7 @@ vi.mock('../src/conn.js', async () => {
     Conn: class {
       on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
       resume(): Promise<void> { return Promise.resolve(); }
+      retryNow(): void { mocks.retries += 1; }
       subscribe(): void {}
       setPushSubscription(): void {}
       sendChat(): string { return ''; }
@@ -202,6 +204,7 @@ test('the app’s Back says where the page was opened from', () => {
 beforeEach(() => {
   mocks.onCb = undefined;
   mocks.opens = [];
+  mocks.retries = 0;
   mocks.closes = [];
   mocks.previews = [];
   mocks.reads = [];
@@ -735,6 +738,9 @@ describe('the app screen in the app', () => {
       window.removeEventListener('error', onError);
     }
     expect(errors).toEqual([]);
+    // The link is asked to connect again at once, rather than wait out a
+    // socket the phone held while away.
+    expect(mocks.retries).toBe(1);
     expect(mocks.opens).toHaveLength(1);
     mocks.onCb!({ kind: 'status', state: 'live' });
     expect(mocks.opens).toHaveLength(2);
@@ -846,7 +852,7 @@ describe('the App switch', () => {
     const label = sw.closest('label') as HTMLLabelElement;
     expect(label.textContent).toBe('App');
     expect(label.querySelector('.scripts-track .scripts-knob')).not.toBeNull();
-    const bar = sw.closest('.filesnav') as HTMLElement;
+    const bar = sw.closest('[data-session-top]') as HTMLElement;
     expect(bar.firstElementChild?.hasAttribute('data-app-back')).toBe(true);
     expect(bar.lastElementChild?.contains(sw)).toBe(true);
     expect(root.querySelector('[data-app-source]')).toBeNull();

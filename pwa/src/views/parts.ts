@@ -47,6 +47,31 @@ export function backLabel(text: string): DocumentFragment {
   return frag;
 }
 
+/** The one top bar every screen has: Back, when the screen has one, then the
+ * title and the trailing controls. A string title becomes the bar's `h2`; an
+ * element is placed as given. Back's handler is its `onclick`, so a screen
+ * that rebinds it per redraw assigns `onclick` again. Build it once per shell
+ * and keep the node: its identity protects a tap in progress. */
+export function topBar(opts: {
+  back?: { label: string; marker: string; onClick: () => void };
+  title: HTMLElement | string;
+  trailing?: readonly Node[];
+}): HTMLElement {
+  const bar = el('div', { className: 'session-top' });
+  bar.setAttribute('data-session-top', '');
+  if (opts.back) {
+    const back = el('button', { className: 'back-btn' }) as HTMLButtonElement;
+    back.type = 'button';
+    back.setAttribute(opts.back.marker, '');
+    back.replaceChildren(backLabel(opts.back.label));
+    back.onclick = opts.back.onClick;
+    bar.appendChild(back);
+  }
+  bar.appendChild(typeof opts.title === 'string' ? el('h2', {}, opts.title) : opts.title);
+  bar.append(...(opts.trailing ?? []));
+  return bar;
+}
+
 export function pinInputEl(): HTMLInputElement {
   const input = el('input') as HTMLInputElement;
   input.type = 'password';
@@ -473,6 +498,35 @@ export function helpRow(main: HTMLElement, help: Help): HTMLElement {
   main.classList.add('help-row-main');
   row.append(main, help.button);
   return row;
+}
+
+/** The session-root mark drawn before a path. It sits outside the input so it
+ *  is never sent as path text, and it is absent for an absolute path, which is
+ *  not spelled relative to `~`. */
+export function pathGlyph(path: string): string {
+  return path.startsWith('/') ? '' : path === '' ? '~' : '~/';
+}
+
+/** The one path box: the session-root glyph and a single-line input, with
+ *  text corrections off because paths are case-sensitive. The caller marks
+ *  the input with `marker` and wires its own keys. A read-only box shows a
+ *  path that is not a way to navigate: `readonly` keeps the value and raises
+ *  no keyboard. */
+export function pathField(opts: { value: string; readOnly?: boolean; marker: string }): HTMLElement {
+  const field = el('div', { className: 'field pathfield' });
+  const glyph = el('span', { className: 'pathglyph' }, pathGlyph(opts.value));
+  glyph.setAttribute('aria-hidden', 'true');
+  const input = el('input') as HTMLInputElement;
+  input.setAttribute(opts.marker, '');
+  input.setAttribute('aria-label', 'Path');
+  input.setAttribute('autocapitalize', 'off');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('autocomplete', 'off');
+  input.setAttribute('spellcheck', 'false');
+  input.value = opts.value;
+  input.readOnly = opts.readOnly === true;
+  field.append(glyph, input);
+  return field;
 }
 
 /** A native checkbox with switch semantics participates in target checks and

@@ -886,7 +886,7 @@ fn tail_keeps_following_a_channel_the_store_has_evicted_from() {
 /// Saying the resident "was not resumed" leaves the operator with a code to look up.
 #[test]
 fn a_desk_pick_up_on_a_server_without_its_sandbox_prints_the_sentence() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/cli-sandbox");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/cli-sandbox");
     std::fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(&root).unwrap();
     let cfg_path = start_config(dir.path());
@@ -931,7 +931,7 @@ fn a_desk_pick_up_on_a_server_without_its_sandbox_prints_the_sentence() {
 /// The CLI shows the phone's sandbox repair guidance before the technical cause on a desk start.
 #[test]
 fn a_desk_start_on_a_server_without_its_sandbox_prints_the_sentence() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/cli-sandbox");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/cli-sandbox");
     std::fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(&root).unwrap();
     let cfg_path = start_config(dir.path());

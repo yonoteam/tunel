@@ -69,7 +69,9 @@ const ALLOWED_ALWAYS = [
 // renderer or codec code at runtime. In particular, `../wire.js` exports wire
 // types alongside a codec that constructs a module-scope `TextEncoder`.
 // Model modules may describe received data without loading that codec.
-const ALLOWED_TYPE_ONLY = ['../views/types.js', '../conn.js', '../wire.js'];
+// The diagnostics schema declares the recorder's closed word lists once; the
+// model names its decisions with them without loading the recorder.
+const ALLOWED_TYPE_ONLY = ['../views/types.js', '../conn.js', '../wire.js', '../diagnostics/schema.js'];
 
 const allowedAlwaysPaths = new Set(ALLOWED_ALWAYS.map((s) => resolve(scanRoot, s)));
 const allowedTypeOnlyPaths = new Set(ALLOWED_TYPE_ONLY.map((s) => resolve(scanRoot, s)));

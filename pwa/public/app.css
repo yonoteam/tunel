@@ -137,7 +137,8 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
  * composer and sliders below the flexible trace. On iOS the keyboard shrinks
  * only the visual viewport, and scrolling to the focused composer moves an
  * in-flow column off screen. Fixed elements follow the layout viewport, so
- * `lockColumnToVisualViewport` in session.ts sets height and a translation
+ * the viewport lock in viewport-lock.ts, which `lockScreen` hands this column
+ * as the screen's root, sets height and a translation
  * from `visualViewport.offsetTop` to follow the pan. Use flex sizing rather
  * than manual subtraction for the trace's remaining height. Without
  * `visualViewport`, use `100dvh`, falling back to `100vh` on older engines. */
@@ -152,7 +153,11 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
    the parent trace/composer visible and focusable under the Spawned pane. */
 .session-column > [hidden]{display:none;}
 .session-column > .trace-tail{flex:1 1 auto;min-height:0;}
-.session-column > .spawned-pane{flex:1 1 auto;min-height:0;overflow-y:auto;padding:12px 16px;}
+/* The one scrolling body of a screen on this column: the Spawned pane, and
+ * the bodies of Settings, launch and the workspace list. The bar above it
+ * stays put however far the body scrolls. */
+.session-column > .spawned-pane,.session-column > .screen-body{flex:1 1 auto;min-height:0;overflow-y:auto;}
+.session-column > .spawned-pane{padding:12px 16px;}
 .session-pane-switch{display:flex;gap:3px;margin:6px 12px 12px;padding:3px;border:1px solid var(--line);border-radius:12px;background:var(--surface-3);}
 .session-pane-tab{flex:1 1 50%;min-height:44px;border:0;border-radius:9px;background:transparent;color:var(--muted);font-size:14px;font-weight:600;}
 .session-pane-tab[aria-selected="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px #0001;}
@@ -207,15 +212,14 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 @media (max-width:340px){.session-top{gap:2px;}}
 /* Prevent the back button from shrinking to its min-content width, which
  * wrapped `‹` above `Sessions` while containment checks still passed.
- * The title must shrink instead. Scope this to the session bar: the explorer
- * uses a zero-basis `flex:1` title and does not shrink its back button. */
+ * The title must shrink instead. */
 .session-top .back-btn{flex:none;}
 .session-trailing-actions{display:flex;align-items:center;gap:0;flex:none;}
 .session-remove-slot{display:contents;}
 /* Shorten the session title before other header content. Wrapping it
  * would increase the fixed bar's height. */
 .session-top h2{
-  margin:0;font-size:16px;min-width:0;flex:1;
+  margin:0;font-size:16px;font-weight:600;min-width:0;flex:1;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 /* Keep the button inside the heading: an `h2` inside a button is invalid,
@@ -238,7 +242,7 @@ svg.i{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.75;strok
 /* The context path is shortened to two components by `shortDir`, but an
  * unbroken folder name can still overflow. Wrap anywhere to preserve the
  * end of the path, which identifies the folder, rather than clipping it. */
-.session-context{overflow-wrap:anywhere;}
+.session-context{overflow-wrap:anywhere;padding:0 14px;}
 
 .brand{font-family:var(--sans);font-size:20px;font-weight:700;letter-spacing:.01em;flex:1;}
 .pad{padding:16px;}
@@ -347,18 +351,18 @@ svg.i.is-filled{fill:currentColor;}
 .dirrow > .fold,.dirrow > .main,.dirrow > .chev{position:relative;z-index:1;pointer-events:none;}
 .dirrow .fold{color:var(--accent);font-size:20px;flex:none;}
 .dirrow .main{flex:1;min-width:0;}
-.dirrow .name{font-size:16px;font-weight:500;}
+.dirrow .name{font-size:16px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .dirrow .meta{font-size:12.5px;color:var(--muted);display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:1px;}
 .dirrow .chev{color:var(--line-2);}
-.workspaces-shell{width:min(760px,100%);margin:0 auto;padding:8px 14px 28px;}
 .home-slot{display:contents;}
 .home-deploy-slot .deploycard{margin:0 0 2px;}
 .home-root-slot .deploycard{margin:0 0 2px;}
 .home-root-slot > .statusbanner{margin:0;}
 .home-feedback-slot [data-alerts-blocked]{margin:10px 0 2px;}
-.workspaces-shell{display:flex;flex-direction:column;gap:12px;}
-.workspaces-top{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px;}
-.workspaces-brand{font-size:18px;font-weight:750;letter-spacing:-.03em;}
+.workspaces-body{display:flex;flex-direction:column;gap:12px;padding:8px 14px 28px;}
+/* The bar has no Back here, so the name takes the content's 14px gutter and
+ * pushes the actions to the bar's end. */
+.workspaces-brand{flex:1;padding-left:14px;font-size:18px;font-weight:750;letter-spacing:-.03em;}
 .workspaces-top-actions{display:flex;align-items:center;gap:8px;}
 .workspaces-link{display:inline-flex;align-items:center;min-height:30px;padding:0 10px;border:1px solid var(--line-2);border-radius:999px;background:var(--surface);font-size:12px;color:var(--ink-2);}
 .workspaces-link.is-lost{border-color:var(--halt);background:var(--halt-soft);color:var(--halt);}
@@ -483,8 +487,8 @@ svg.i.is-filled{fill:currentColor;}
 .launch-heading{display:flex;align-items:center;gap:8px;min-height:44px;}
 .launch-heading h3{flex:1;margin:0;font-size:14px;}
 .launch-field-label{display:flex;flex-direction:column;gap:3px;color:var(--ink-2);font-size:12px;font-weight:600;}
-.launch-field-label input{box-sizing:border-box;width:100%;min-width:0;min-height:44px;padding:8px 12px;border:1.5px solid var(--line-2);border-radius:11px;background:var(--surface-2);font:16px var(--mono);color:var(--ink);}
-.launch-field-label input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+/* The label's bold is for its words. The shared box inside keeps body weight. */
+.launch-field-label .field{font-weight:400;}
 .launch-harness{display:grid;grid-template-columns:1fr 1fr;gap:5px;min-width:0;margin:0;padding:0;border:0;}
 .launch-harness legend{padding:0 0 3px;color:var(--ink-2);font-size:12px;font-weight:600;}
 .launch-harness-choice{display:flex;align-items:center;gap:5px;min-width:0;min-height:44px;padding:0 7px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);font-size:12px;}
@@ -513,12 +517,15 @@ svg.i.is-filled{fill:currentColor;}
  * otherwise surrounds only the one-line input inside the rounded box.
  * Clear that input outline and draw the field outline here. */
 .field:focus-within{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:2px;}
+/* A read-only box raises no keyboard, so a tap must not draw the ring that
+ * promises typing. It keeps its resting look. */
+.field:has(input[readonly]):focus-within{border-color:var(--line-2);outline:none;}
 /* Keep input text at least 16px. iOS Safari zooms smaller focused inputs
  * and does not zoom out on blur, causing the next tap to operate the
  * browser's zoom handling instead of the intended control. */
 .field input{
   flex:1;border:0;background:none;font:inherit;font-family:var(--mono);font-size:16px;
-  color:var(--ink);min-width:0;padding:12px 0;
+  color:var(--ink);min-width:0;padding:12px 0;text-overflow:ellipsis;
 }
 .field input:focus-visible{outline:none;}
 .field input::placeholder{color:var(--muted);font-family:var(--sans);}
@@ -693,6 +700,12 @@ details.tool.approval > summary .toolname{color:var(--accent);}
 /* Keep the full timestamp readable at the trailing edge. Let the input
  * summary shrink instead. */
 .approval-when{margin-left:auto;padding-left:8px;color:var(--muted);font-size:11.5px;flex:none;}
+/* The title and the time share the first line and the title wraps rather
+ * than being cut. The preview takes its own full-width line below, where its
+ * single-line ellipsis has the whole row to work in. */
+details.tool.approval > summary .toolrow{flex-wrap:wrap;}
+details.tool.approval > summary .toolname{flex:1 1 0;min-width:0;overflow-wrap:anywhere;}
+details.tool.approval > summary .toolline{flex:0 0 100%;order:1;}
 .approval-body{display:flex;flex-direction:column;gap:10px;padding:0 12px 12px;}
 .approval-why{font-size:14px;line-height:1.45;color:var(--ink);}
 .approval-ask{font-size:15px;line-height:1.4;color:var(--ink);font-weight:600;}
@@ -859,14 +872,16 @@ details.tool.approval > summary .toolname{color:var(--accent);}
 .dock, .stop-slot { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
 /* Remove bottom clearance when the keyboard covers the home indicator.
  * The static safe-area inset can otherwise reserve 34px as a grey band
- * above the keyboard. The `lockColumnToVisualViewport` function in
- * session.ts sets this attribute from the available visual viewport. */
+ * above the keyboard. The viewport lock in viewport-lock.ts sets this
+ * attribute from the available visual viewport. */
 .session-column[data-bottom-covered] .stop-slot { padding-bottom: 0; }
 .statusbar-pad { padding-top: env(safe-area-inset-top); }
 
 /* Bound the reader to the viewport so its text scrolls and its rail has
- * the reader box's height, rather than the full file's height. Use `100dvh`
- * when supported, with `100vh` as the older-engine fallback. */
+ * the reader box's height, rather than the full file's height. The viewport
+ * lock in viewport-lock.ts, which `lockScreen` hands this column as the
+ * screen's root, sizes and moves it as it does the session column. Without
+ * `visualViewport`, use `100dvh`, with `100vh` as the older-engine fallback. */
 .files-column{
   position:fixed;top:0;left:0;right:0;height:100vh;height:100dvh;
   display:flex;flex-direction:column;background:var(--ground);
@@ -874,15 +889,6 @@ details.tool.approval > summary .toolname{color:var(--accent);}
 /* Only the body should shrink and scroll. Without `flex:none` on the
  * other slots, long listings compress the navigation and path field. */
 .files-column > *{flex:none;}
-.filesnav{
-  display:flex;align-items:center;gap:9px;padding:4px 4px 4px 0;
-  background:var(--ground);border-bottom:1px solid var(--line);
-}
-/* Shorten the title first because the path field repeats the file name. */
-.filestitle{
-  flex:1;font-size:16px;font-weight:600;min-width:0;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-}
 .pathfield{margin:9px 12px;}
 /* Keep `~` outside the value so it need not be stripped before sending a
  * path. Match the input's font and size so both parts read as one path. */
@@ -1031,7 +1037,6 @@ details.tool.approval > summary .toolname{color:var(--accent);}
  * reaches past the group's padding to the common slider edge. */
 .settings-screen .setgrp .slider{margin-inline:calc(var(--slider-edge) - var(--setgrp-pad));}
 .settings-screen .setgrp:first-of-type{border-top:0;}
-.settings-screen .session-top h2{font-weight:600;}
 .setgrp-head,.help-text.setgrp-help{margin-bottom:8px;}
 .kv{display:flex;gap:12px;align-items:baseline;margin-bottom:3px;}
 .kv-key{flex:none;width:66px;font-size:13px;color:var(--muted);}
@@ -1049,7 +1054,6 @@ details.tool.approval > summary .toolname{color:var(--accent);}
 .deploy-key-status{font-size:15px;margin-bottom:6px;}
 .setting-note{font-size:13px;color:var(--muted);}
 .refusals{padding:0.25rem 1rem 0;}
-.settings-screen .session-top{padding:6px 8px 6px 10px;border-bottom:1px solid var(--line);}
 /* Keep white panels the full column width, as required by the operator. */
 .deployenroll-panel{
   box-sizing:border-box;width:100%;display:flex;flex-direction:column;gap:8px;
@@ -1072,22 +1076,10 @@ details.tool.approval > summary .toolname{color:var(--accent);}
 .deployenroll-hint{display:flex;flex-direction:column;gap:6px;margin-top:4px;font-size:12.5px;color:var(--muted);}
 .deployenroll-hint[hidden]{display:none;}
 
-/* Reuse the explorer and reader's `.files-column`, `.filesnav` and
+/* Reuse the explorer and reader's `.files-column`, `.session-top` and
  * `.pathfield` layout for previews opened from listing rows, substituting
  * the document for the listing. */
 
-/* A preview path is display text because previews open from tapped rows.
- * Keep the input field's shape so navigation between screens does not
- * shift the path's position. */
-.pathfield.is-static{
-  align-items:center;background:var(--surface-2);
-}
-/* The `previewPath` function shortens a path's middle, but character limits
- * cannot guarantee fit. Ellipsis clips any remaining overflow. */
-.pathtext{
-  flex:1 1 auto;min-width:0;font-family:var(--mono);font-size:14px;color:var(--ink-2);
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-}
 /* Keep room at the bar's end for App, whose `.word-switch` supplies a
  * 44px target. */
 .source-slot{display:flex;align-items:center;gap:8px;flex:none;padding-right:8px;}

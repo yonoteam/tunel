@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deviceReady, deviceStory, teardownLiveDeviceStory } from './screen.js';
 import { assertEarlierSpacerSwap } from './history-spacer-proof.js';
 import { deviceCanRun } from './prerequisites.js';
+import { killFound } from '../helpers/found-process.js';
 
 afterEach(teardownLiveDeviceStory);
 
@@ -76,19 +77,7 @@ runIf('a found window loads visible batches to the start and returns to live row
       await screen.waitForText('found row 460');
       expect(await rows.count()).toBeLessThanOrEqual(300);
     } finally {
-      if (existsSync(pidFile)) {
-        const pid = Number(readFileSync(pidFile, 'utf8').trim());
-        if (Number.isSafeInteger(pid) && pid > 0) {
-          let children: number[] = [];
-          try {
-            children = readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim()
-              .split(/\s+/).filter(Boolean).map(Number);
-          } catch { /* The fixture already exited. */ }
-          for (const processId of [...children, pid]) {
-            try { process.kill(processId, 'SIGKILL'); } catch { /* The fixture already exited. */ }
-          }
-        }
-      }
+      killFound(pidFile);
     }
   }, { foundScan: true }, { device: 'iPhone XR' });
 }, 180_000);

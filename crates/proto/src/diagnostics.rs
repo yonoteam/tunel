@@ -64,7 +64,10 @@ words!(LifecycleChange {
     PagehidePersisted => "pagehide-persisted", ControllerChanged => "controller-changed",
     Reload => "reload",
 });
-words!(LinkChange { Opened => "opened", Closed => "closed", Resumed => "resumed", Ack => "ack" });
+words!(LinkChange {
+    Attempt => "attempt", Timeout => "timeout", Opened => "opened", Closed => "closed",
+    Resumed => "resumed", Ack => "ack",
+});
 words!(CardKind {
     Approval => "approval", Question => "question", Deploy => "deploy", Root => "root",
     Enroll => "enroll", Other => "other",
@@ -83,6 +86,43 @@ words!(ErrorCategory {
 });
 words!(Bundle { App => "app.js", Editor => "editor.js" });
 words!(PdfStage { Ready => "ready", Rendered => "rendered", Fatal => "fatal" });
+words!(PdfChange { Zoom => "zoom", Resize => "resize", Drawn => "drawn" });
+words!(Screen {
+    Conversation => "conversation", Found => "found", Settings => "settings", Launch => "launch",
+    Workspaces => "workspaces", Explorer => "explorer", Reader => "reader",
+    FileRendered => "file-rendered", FileEdit => "file-edit", Pdf => "pdf", App => "app",
+    Other => "other",
+});
+words!(LayoutMoment {
+    Start => "start", Screen => "screen", Focus => "focus", Settled => "settled",
+    Reveal => "reveal", Revealed => "revealed",
+});
+words!(FileKind { Md => "md", Tex => "tex", Pdf => "pdf", Code => "code" });
+words!(ActionName {
+    Back => "back", NewResident => "new-resident", Send => "send", Stop => "stop",
+    Approval => "approval", DeploySubmit => "deploy-submit", DeployDecline => "deploy-decline",
+    RootSubmit => "root-submit",
+});
+words!(BackOutcome {
+    Leave => "leave", SaveThenLeave => "save-then-leave", IgnoredSaving => "ignored-saving",
+    Conflict => "conflict", Guarded => "guarded",
+});
+
+/// A rectangle in layout-client CSS pixels: x, y, width, height. The
+/// position may be negative; the size may not.
+pub type Rect = [i32; 4];
+
+/// The focused field in a `layout` sample: its `data-` name, its rectangle,
+/// and that rectangle cut to every scrolling ancestor's client rectangle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutField {
+    pub name: String,
+    /// Absent where the editor's caret has no rectangle to measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<Rect>,
+    pub clip: Rect,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,6 +250,27 @@ pub enum Event {
             deserialize_with = "present"
         )]
         acted: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        x: Option<u32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        y: Option<u32>,
+    },
+    /// In the frame after a touch start: the touched control's rectangle,
+    /// and whether the element at the touch point is that control.
+    TouchSample {
+        t: u32,
+        gesture: u32,
+        control: String,
+        rect: Rect,
+        hit: bool,
     },
     /// A two-finger text-zoom pinch: its start, then how it ended. `cancel`
     /// is the browser taking the fingers away; `moves` counts the finger
@@ -250,6 +311,96 @@ pub enum Event {
         offset_top: u32,
         scale_pct: u16,
         trigger: ViewportTrigger,
+        /// Where the layout viewport's top sits on the page, the page's own
+        /// scroll and the layout height. All three or none: a page opened
+        /// before they existed sends none, and absent means not measured.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        page_top: Option<i32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        scroll_y: Option<i32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        layout_h: Option<u32>,
+    },
+    /// One sample of the screen's geometry, taken at `moment`: the layout
+    /// and visual viewport, the screen's name, and the rectangles of its
+    /// column, header, Back, focused field and sheet where each is shown.
+    Layout {
+        t: u32,
+        moment: LayoutMoment,
+        layout_w: u32,
+        layout_h: u32,
+        vv_h: u32,
+        vv_top: u32,
+        vv_scale_pct: u16,
+        screen: Screen,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        file_kind: Option<FileKind>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        column: Option<Rect>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        header: Option<Rect>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        back: Option<Rect>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        back_hit: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        field: Option<LayoutField>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        sheet: Option<Rect>,
+        column_scroll: i32,
+        scroll_y: i32,
+    },
+    /// An instrumented handler that ran past its guards, named by handler.
+    Action {
+        t: u32,
+        name: ActionName,
+        /// What a Back did; only on `back`, and absent from older builds.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        outcome: Option<BackOutcome>,
     },
     Lifecycle {
         t: u32,
@@ -299,6 +450,44 @@ pub enum Event {
             deserialize_with = "present"
         )]
         correction: Option<i32>,
+    },
+    /// What the PDF viewer did: its zoom set, its frame resized, or a page
+    /// drawn, how long the drawing took and the memory all its page drawings
+    /// hold after it (`canvas_mib`). Its pinches are `pinch` events.
+    Pdf {
+        t: u32,
+        change: PdfChange,
+        zoom_pct: u16,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        page: Option<u32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        ms: Option<u32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        width: Option<u32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        height: Option<u32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        canvas_mib: Option<u32>,
     },
     Error {
         t: u32,
@@ -359,6 +548,13 @@ fn within_px(px: u32) -> bool {
 
 fn within_signed_px(px: i32) -> bool {
     (-DIAG_MAX_PX..=DIAG_MAX_PX).contains(&px)
+}
+
+fn within_rect(&[x, y, w, h]: &Rect) -> bool {
+    within_signed_px(x)
+        && within_signed_px(y)
+        && (0..=DIAG_MAX_PX).contains(&w)
+        && (0..=DIAG_MAX_PX).contains(&h)
 }
 
 impl Event {
@@ -440,13 +636,22 @@ impl Event {
                 control,
                 at,
                 acted,
+                x,
+                y,
                 ..
             } => {
                 within_t(*t)
                     && data_name(control)
                     && short_opt(at)
-                    && acted.is_some() == (*phase != TouchPhase::Start)
+                    && (acted.is_none() || *phase != TouchPhase::Start)
+                    && x.is_some() == y.is_some()
+                    && (*phase == TouchPhase::Start || x.is_none())
+                    && x.is_none_or(within_px)
+                    && y.is_none_or(within_px)
             }
+            Event::TouchSample {
+                t, control, rect, ..
+            } => within_t(*t) && data_name(control) && within_rect(rect),
             Event::Pinch {
                 t,
                 phase,
@@ -477,12 +682,55 @@ impl Event {
                 height,
                 offset_top,
                 scale_pct,
+                page_top,
+                scroll_y,
+                layout_h,
                 ..
             } => {
                 within_t(*t)
                     && within_px(*height)
                     && within_px(*offset_top)
                     && (10..=1000).contains(scale_pct)
+                    && page_top.is_some() == scroll_y.is_some()
+                    && page_top.is_some() == layout_h.is_some()
+                    && page_top.is_none_or(within_signed_px)
+                    && scroll_y.is_none_or(within_signed_px)
+                    && layout_h.is_none_or(within_px)
+            }
+            Event::Layout {
+                t,
+                layout_w,
+                layout_h,
+                vv_h,
+                vv_top,
+                vv_scale_pct,
+                column,
+                header,
+                back,
+                field,
+                sheet,
+                column_scroll,
+                scroll_y,
+                ..
+            } => {
+                within_t(*t)
+                    && [layout_w, layout_h, vv_h, vv_top]
+                        .iter()
+                        .all(|&&n| within_px(n))
+                    && (10..=1000).contains(vv_scale_pct)
+                    && [column, header, back, sheet]
+                        .iter()
+                        .all(|r| r.as_ref().is_none_or(within_rect))
+                    && field.as_ref().is_none_or(|f| {
+                        data_name(&f.name)
+                            && f.rect.as_ref().is_none_or(within_rect)
+                            && within_rect(&f.clip)
+                    })
+                    && within_signed_px(*column_scroll)
+                    && within_signed_px(*scroll_y)
+            }
+            Event::Action { t, name, outcome } => {
+                within_t(*t) && (outcome.is_none() || *name == ActionName::Back)
             }
             Event::Lifecycle { t, .. } => within_t(*t),
             Event::Link {
@@ -500,6 +748,26 @@ impl Event {
             Event::Render {
                 t, at, correction, ..
             } => within_t(*t) && short_opt(at) && correction.is_none_or(within_signed_px),
+            Event::Pdf {
+                t,
+                change,
+                zoom_pct,
+                page,
+                ms,
+                width,
+                height,
+                canvas_mib,
+            } => {
+                let drawn = *change == PdfChange::Drawn;
+                let resize = *change == PdfChange::Resize;
+                within_t(*t)
+                    && (100..=400).contains(zoom_pct)
+                    && page.is_some() == drawn
+                    && ms.is_some_and(within_t) == drawn
+                    && canvas_mib.is_some_and(within_px) == drawn
+                    && width.is_some_and(within_px) == resize
+                    && height.is_some_and(within_px) == resize
+            }
             Event::Error {
                 t,
                 category,

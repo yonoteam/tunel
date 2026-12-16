@@ -67,7 +67,8 @@ test('a_close_code_reaches_the_link_event', async () => {
     await resumed;
     transport.drop(1006);
     expect(diagnosticsLink.mock.calls.map(([event]) => event)).toEqual([
-      { change: 'opened' }, { change: 'ack', rtt_ms: expect.any(Number) }, { change: 'closed', code: 1006 },
+      { change: 'attempt' }, { change: 'opened' }, { change: 'ack', rtt_ms: expect.any(Number) },
+      { change: 'closed', code: 1006 },
     ]);
   } finally { conn.dispose(); }
 });
@@ -360,6 +361,149 @@ test('auto-reconnect: dispose() cancels a pending reconnect so no further transp
   expect(connectCalls).toBe(1);
 
   vi.useRealTimers();
+});
+
+describe('the resume handshake', () => {
+  // A phone that holds a socket open with no answer and no close: each
+  // transport here records its close, and answers only when told to.
+  function rig(opts: { handshakeTimeoutMs?: number } = {}) {
+    const serverKey = x25519.utils.randomSecretKey();
+    const transports: (ReturnType<typeof fakeTransport> & { closed: boolean })[] = [];
+    const link = vi.fn();
+    const conn = new Conn({
+      keys: generateDeviceKeys(), cache: new TraceCache(8), diagnosticsLink: link, ...opts,
+      connect: () => {
+        const ft = { ...fakeTransport(), closed: false };
+        ft.t.close = () => { ft.closed = true; };
+        transports.push(ft);
+        return ft.t;
+      },
+    });
+    const events: ConnEvent[] = [];
+    conn.on((e) => events.push(e));
+    const answer = (i: number) => {
+      const server = new IKResponder(serverKey);
+      server.readMsg1(transports[i]!.sent[1] as Uint8Array);
+      transports[i]!.feed(server.writeMsg2());
+    };
+    const live = () => events.filter((e) => e.kind === 'status' && e.state === 'live').length;
+    const state: PairedState = { serverPubHex: hex(x25519.getPublicKey(serverKey)), deviceId: 'd', wsUrl: 'wss://h/ws' };
+    return { conn, transports, link, answer, live, state };
+  }
+
+  test('a socket that never answers is given up at the deadline, and the retry goes live', async () => {
+    vi.useFakeTimers();
+    const r = rig({ handshakeTimeoutMs: 1000 });
+    try {
+      const resumed = r.conn.resume(r.state);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(r.transports[0]!.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      // The app goes on drawing: the first resume settles once it is given up.
+      await resumed;
+      expect(r.transports[0]!.closed).toBe(true);
+      expect(r.link.mock.calls.map(([e]) => e.change)).toEqual(['attempt', 'timeout']);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(r.transports).toHaveLength(2);
+      r.answer(1);
+      await flushMicrotasks();
+      expect(r.live()).toBe(1);
+    } finally { r.conn.dispose(); vi.useRealTimers(); }
+  });
+
+  test('a silent first socket is given up after 2 s and the next attempt goes live', async () => {
+    vi.useFakeTimers();
+    const r = rig();
+    try {
+      const resumed = r.conn.resume(r.state);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(r.transports[0]!.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await resumed;
+      expect(r.transports[0]!.closed).toBe(true);
+      expect(r.link.mock.calls.map(([e]) => e.change)).toEqual(['attempt', 'timeout']);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(r.transports).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(r.transports).toHaveLength(2);
+      r.answer(1);
+      await flushMicrotasks();
+      expect(r.live()).toBe(1);
+    } finally { r.conn.dispose(); vi.useRealTimers(); }
+  });
+
+  test('a later attempt waits longer', async () => {
+    vi.useFakeTimers();
+    const r = rig();
+    try {
+      const resumed = r.conn.resume(r.state);
+      await vi.advanceTimersByTimeAsync(2000);
+      await resumed;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(r.transports).toHaveLength(2);
+      // Three seconds in, past the first attempt's 2 s, the second still waits.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(r.transports[1]!.closed).toBe(false);
+      r.answer(1);
+      await flushMicrotasks();
+      expect(r.live()).toBe(1);
+    } finally { r.conn.dispose(); vi.useRealTimers(); }
+  });
+
+  test('a first attempt the server closes settles and retries rather than failing the app', async () => {
+    vi.useFakeTimers();
+    const r = rig();
+    try {
+      const resumed = r.conn.resume(r.state);
+      r.transports[0]!.drop();
+      await expect(resumed).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(r.transports).toHaveLength(2);
+    } finally { r.conn.dispose(); vi.useRealTimers(); }
+  });
+
+  test('retryNow gives up the attempt in flight for a new one, and does nothing once live', async () => {
+    vi.useFakeTimers();
+    const r = rig();
+    try {
+      void r.conn.resume(r.state);
+      r.conn.retryNow();
+      expect(r.transports).toHaveLength(2);
+      expect(r.transports[0]!.closed).toBe(true);
+      // The given-up socket answering late changes nothing, and schedules nothing.
+      r.answer(0);
+      await flushMicrotasks();
+      expect(r.live()).toBe(0);
+      r.answer(1);
+      await flushMicrotasks();
+      expect(r.live()).toBe(1);
+      await vi.advanceTimersByTimeAsync(20_000);
+      r.conn.retryNow();
+      expect(r.transports).toHaveLength(2);
+      expect(r.link.mock.calls.map(([e]) => e.change)).not.toContain('timeout');
+    } finally { r.conn.dispose(); vi.useRealTimers(); }
+  });
+
+  test('retryNow cuts a backoff wait short', async () => {
+    vi.useFakeTimers();
+    const r = rig();
+    try {
+      void r.conn.resume(r.state);
+      r.answer(0);
+      await flushMicrotasks();
+      // The live socket closes: the reconnect waits out its backoff first.
+      r.transports[0]!.drop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.transports).toHaveLength(1);
+      r.conn.retryNow();
+      expect(r.transports).toHaveLength(2);
+      r.answer(1);
+      await flushMicrotasks();
+      // The backoff wait it cut short opens no second socket later.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(r.transports).toHaveLength(2);
+    } finally { r.conn.dispose(); vi.useRealTimers(); }
+  });
 });
 
 test('auto-reconnect: a pre-handshake close (server still down) does not stall the loop — it keeps retrying with growing backoff', async () => {

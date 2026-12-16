@@ -8,6 +8,10 @@
   html, body { margin: 0; background: #444; }
   #pages { touch-action: pan-x pan-y; padding: 8px 0; width: max-content; min-width: 100%; }
   .page { margin: 0 8px 8px; background: #fff; }
+  /* A redraw replaces a page's canvas, and a finger's events stay with the
+     node it landed on: a lift on a replaced canvas would reach no listener.
+     The page element under it stays. */
+  .page canvas { pointer-events: none; }
 </style>
 </head>
 <body>

@@ -396,7 +396,7 @@ fn current_sandbox(rest: impl Fn(&[String]) -> Ran + Send + Sync + 'static) -> A
 
 /// A short scratch directory under the checkout's `tmp/`, never `/tmp`.
 fn scratch() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/al");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/al");
     std::fs::create_dir_all(&root).unwrap();
     tempfile::Builder::new()
         .prefix("")
@@ -1474,7 +1474,7 @@ fn protected_private_tmp() -> anyhow::Result<String> {
 
 fn private_tmp_base() -> std::path::PathBuf {
     let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/private-tmp-app_launch");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/private-tmp-app_launch");
     std::fs::create_dir_all(&path).unwrap();
     path.canonicalize().unwrap()
 }

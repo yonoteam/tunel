@@ -429,7 +429,23 @@ replaces an existing file, this capability creates files, but only in that
 directory and only with a fixed name shape.
 
 Recordings hold references to what was on screen and the text typed into the
-composer, a card answer or search. The recorder excludes secrets at the
+composer, a card answer or search, and, for each touch start, where on the
+screen it landed, as rounded CSS-pixel coordinates. They also hold two
+kinds of geometry sample, which carry rounded rectangles, numbers, booleans
+and closed names only, and no text: a `layout` event (the layout and
+visual viewport sizes, the screen's name from a fixed list and its file
+kind, the rectangles of the screen's column, header, Back, focused field
+and any sheet, the focused field's `data-` name, whether Back's centre hits
+Back, and the scroll positions), and a `touch-sample` event in the frame
+after each touch start (the touched control's `data-` name and rectangle,
+and whether the touch point hits it). A tap on a row in the explorer (a file
+or a folder) is named after the row (`data-entry`) and carries the row's
+path, a path reference of the same kind as an open file's. The editor's
+focus is noted under the name `data-editor-host`, with no text, and its
+`layout` field rectangle is the caret's. A Back's `action` event carries
+what the Back did, as a word from a fixed list (`outcome`: it left, it saved first, it
+was ignored during a save, a conflict was open, or it was held by another
+guard). The recorder excludes secrets at the
 source: it never reads a password field, a secret answer or the pairing
 screen, so the deploy PIN and pairing codes are never sent. Residents can
 read the recordings, which is consistent with the dedicated-host trust

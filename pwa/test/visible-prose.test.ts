@@ -107,7 +107,6 @@ test.each([
   ['a sub-agent nickname', '<span class="spawned-nickname">it\'s—me</span>'],
   ['a file or folder name', '<div class="dirrow"><div class="main"><div class="name">notes; v2—final\'s.md</div></div></div>'],
   ['a crumb', '<button class="crumb">bob\'s</button>'],
-  ['a path', '<span class="pathtext">a/b; c—d\'s</span>'],
   ['quoted harness text', '<p>Ran: <span data-quoted>echo a; echo b—c\'s</span></p>'],
 ])('skips %s, and the app words around it are still read', (_what, html) => {
   const root = screen(`${html}<p>Ready.</p>`);

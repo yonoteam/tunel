@@ -100,7 +100,7 @@ runIf('the root card is approved with the slide and the deploy PIN at iPhone met
 // A slow slide through landing redraws
 // was measured to preserve the knob and capture and to arm, so a redraw does
 // not explain the reported failure. Unlike Send and Stop, these cards sit in
-// the scrollable `#app`. A container pan cancels the pointer and resets the knob.
+// the landing's scrolling body. A container pan cancels the pointer and resets the knob.
 // WebKit cannot synthesize a finger drag, so check cancellation of touch
 // defaults on the knob as the pan-prevention mechanism. This is simulator
 // evidence for the mechanism, not a phone gesture measurement.
@@ -119,8 +119,8 @@ runIf('the deploy and root slides hold the touch on a landing that scrolls, and 
     // Require the card container to overflow: cancelling touch defaults in a
     // non-scrollable landing would not exercise the reported condition.
     const scrolls = await screen.page.evaluate(() => {
-      const app = document.getElementById('app')!;
-      return app.scrollHeight > app.clientHeight;
+      const body = document.querySelector('[data-home-shell] > .screen-body')!;
+      return body.scrollHeight > body.clientHeight;
     });
     expect(scrolls, 'the landing scrolls under the two cards').toBe(true);
 

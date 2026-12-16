@@ -1,18 +1,12 @@
 // @vitest-environment jsdom
 import { test, expect } from 'vitest';
 import { installTextZoom, textZoomOf } from '../../src/views/text-zoom.js';
+import { fingersOn } from '../helpers/fingers.js';
 
-function fingers(target: HTMLElement) {
-  return (type: string, id: number, x: number, y = 0) => {
-    const event = new MouseEvent(type, { bubbles: true, clientX: x, clientY: y });
-    Object.defineProperty(event, 'pointerId', { value: id });
-    target.dispatchEvent(event);
-  };
-}
 function setup() {
   const target = document.createElement('div');
   installTextZoom(target);
-  return { target, finger: fingers(target) };
+  return { target, finger: fingersOn(target) };
 }
 // Mutation: no clamp.
 test('two fingers moving apart double the text, and stop at 300%', () => {
@@ -88,11 +82,41 @@ test('one of the first two fingers lifting with a third down carries the scale o
   finger('pointermove', 3, 700); finger('pointerup', 3, 700);
   expect(target.style.getPropertyValue('--text-zoom')).toBe('2.5');
 });
-// Mutation: handle pointerup only.
-test('a cancel ends the pinch like a lift', () => {
-  const { target, finger } = setup();
-  finger('pointerdown', 1, 0); finger('pointerdown', 2, 100); finger('pointermove', 2, 150); finger('pointercancel', 2, 150);
-  expect(target.style.getPropertyValue('--text-zoom')).toBe('1.5');
+// A target that scrolls itself, holding one paragraph whose place on screen
+// follows the pinch's scale and the scroll, as laid-out text would.
+function scrolledText(target: HTMLElement) {
+  let top = 0;
+  Object.defineProperty(target, 'scrollTop', { get: () => top, set: (v: number) => { top = v; } });
+  const line = document.createElement('p');
+  target.appendChild(line);
+  line.getBoundingClientRect = () => {
+    const k = Number(/scale\(([\d.]+)\)/.exec(target.style.transform)?.[1] ?? 1);
+    return { top: 100 * k - top, bottom: 100 * k - top + 50, height: 50, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON() {} };
+  };
+}
+// Mutations: handle `pointercancel` as a lift; cancel without holding the text at scale 1.
+test('a cancelled pinch keeps the size, the styles and the place', () => {
+  const target = document.createElement('div');
+  target.style.setProperty('--text-zoom', '1.25');
+  installTextZoom(target);
+  scrolledText(target);
+  const finger = fingersOn(target);
+  finger('pointerdown', 1, 0, 100); finger('pointerdown', 2, 100, 100); finger('pointermove', 2, 150, 100);
+  expect(target.scrollTop, 'the text was held under the fingers while they moved').not.toBe(0);
+  finger('pointercancel', 2, 150, 100); finger('pointercancel', 1, 0, 100);
+  expect(target.style.getPropertyValue('--text-zoom')).toBe('1.25');
+  for (const name of ['transform', 'transform-origin', 'width', 'height', 'margin-right', 'margin-bottom', 'flex', 'box-sizing']) {
+    expect(target.style.getPropertyValue(name), name).toBe('');
+  }
+  expect(target.scrollTop, 'the scroll back where it was before the pinch').toBe(0);
+
+  const held = vi.fn();
+  const anchored = document.createElement('div');
+  installTextZoom(anchored, () => held);
+  const other = fingersOn(anchored);
+  other('pointerdown', 1, 0); other('pointerdown', 2, 100); other('pointermove', 2, 150); other('pointercancel', 2, 150);
+  expect(held).toHaveBeenLastCalledWith(1);
+  expect(anchored.style.getPropertyValue('--text-zoom')).toBe('');
 });
 
 import { vi, afterEach } from 'vitest';
@@ -121,7 +145,7 @@ const editor = (path = 'a.md', rendered = false): EditorScreenView => ({ modelId
   resident: 'resident', back: 'Files', doc: doc(path), rendered, switchable: true, module: mod });
 const root = () => { const el = document.createElement('div'); document.body.appendChild(el); return el; };
 function pinch(target: HTMLElement) {
-  const f = fingers(target);
+  const f = fingersOn(target);
   f('pointerdown', 1, 0); f('pointerdown', 2, 100); f('pointermove', 2, 200); f('pointerup', 2, 200); f('pointerup', 1, 0);
 }
 afterEach(() => { for (const el of document.body.children) clearEditor(el as HTMLElement); document.body.replaceChildren(); holdAt.mockClear(); restore.mockClear(); });
@@ -134,7 +158,7 @@ test('the file screen zooms its text, not its bars, and not the viewport', () =>
   expect(body.style.getPropertyValue('--text-zoom')).toBe('2');
   expect(holdAt).toHaveBeenCalledWith({ x: 50, y: 0 });
   expect(restore).toHaveBeenLastCalledWith(2);
-  for (const selector of ['.filesnav', '.pathfield', '[data-edit-bar]']) expect(host.querySelector(selector)!.hasAttribute('style')).toBe(false);
+  for (const selector of ['[data-session-top]', '.pathfield', '[data-edit-bar]']) expect(host.querySelector(selector)!.hasAttribute('style')).toBe(false);
   expect(meta.content).toBe('width=device-width, initial-scale=1, maximum-scale=1');
   meta.remove();
 });

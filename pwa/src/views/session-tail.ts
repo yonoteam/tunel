@@ -14,13 +14,12 @@ import {
 import { HistoryDriver } from '../model/history-driver.js';
 import { readHistoryBatch } from '../model/history-read.js';
 import { ResidentHistorySource } from '../model/resident-history-source.js';
-import { historyReserveNeedsPaint, pinHistoryNewest, observeHistoryWindow, paintHistoryStatus, preservesVisibleHistory, renderHistoryWindow, scheduleHistoryRetry, type HistoryPaint } from './history-window.js';
+import { EDGE_PX, historyReserveNeedsPaint, pinHistoryNewest, observeHistoryWindow, paintHistoryStatus, preservesVisibleHistory, renderHistoryWindow, scheduleHistoryRetry, type HistoryPaint } from './history-window.js';
 import type { Conn } from '../conn.js';
 import { preserveCoordinatorStage } from '../model/trace.js';
 import { DEFAULT_DISPLAY_PREFS, type DisplayPrefs } from '../store.js';
 
-/** A tail scrolled to within this many pixels of its end counts as pinned. */
-export const EDGE_PX = 8;
+export { EDGE_PX } from './history-window.js';
 
 interface TailSignature {
   modelId: string;

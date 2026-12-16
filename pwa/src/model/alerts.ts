@@ -1,7 +1,7 @@
 import { parseNotifyState } from '../frame-body.js';
 import type { AlertsState, Effect, Transition } from './types.js';
 
-export const initialAlerts: AlertsState = { notify: new Set(), pushed: false };
+export const initialAlerts: AlertsState = { notify: new Set(), push: 'unknown' };
 
 /** Replace the complete notification set only after validation. Merging
  * would retain sessions the operator opted out of. On failure, preserve the
@@ -34,7 +34,7 @@ export function applyNotifyState(
  * reach this phone. */
 export function setNotify(s: AlertsState, modelId: string, on: boolean): Transition<AlertsState> {
   const effects: Effect[] = [{ kind: 'send-notify', modelId, on }];
-  if (on && !s.pushed) effects.push({ kind: 'subscribe-push' });
+  if (on && s.push !== 'on') effects.push({ kind: 'subscribe-push' });
   return { state: s, effects };
 }
 
@@ -42,5 +42,13 @@ export function setNotify(s: AlertsState, modelId: string, on: boolean): Transit
  * composition point awaits the effect and calls this transition rather
  * than assigning state inside the promise. */
 export function pushResult(s: AlertsState, ok: boolean): AlertsState {
-  return { ...s, pushed: ok };
+  return { ...s, push: ok ? 'on' : 'failed' };
+}
+
+/** Only a setup that answered with failure means alerts cannot reach this
+ * device. Before setup has answered, for instance while the link is not yet
+ * live after a reopen, nothing is known to be wrong, and warning then would
+ * tell an operator who allowed notifications that they are off. */
+export function canReceiveAlerts(s: AlertsState): boolean {
+  return s.push !== 'failed';
 }

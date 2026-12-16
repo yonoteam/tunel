@@ -3,7 +3,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const REPO = path.resolve(__dirname, '../..');
-const SCRATCH = path.join(REPO, 'agents', 'tmp', `cross-stack-binaries-${process.pid}`);
+const SCRATCH = path.join(REPO, 'tmp', 't', `cross-stack-binaries-${process.pid}`);
 const ORIGINAL_DEBUG_DIR = process.env.TUNEL_CARGO_DEBUG_DIR;
 const BINARY_NAMES = ['tunneld', 'tunel-cp', 'tunel-resident'];
 

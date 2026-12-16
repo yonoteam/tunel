@@ -73,7 +73,13 @@ export function composer(shell: HTMLElement, modelId: string, h: Handlers, draft
   const wrap = el('div', { className: 'composer' });
   const field = el('div', { className: 'field' });
   const input = el('textarea') as HTMLTextAreaElement;
+  input.id = 'chat-message';
+  input.name = 'chat-message';
   input.setAttribute('autocomplete', 'off');
+  input.setAttribute('inputmode', 'text');
+  input.setAttribute('autocorrect', 'on');
+  input.setAttribute('autocapitalize', 'sentences');
+  input.setAttribute('spellcheck', 'true');
   input.setAttribute('aria-label', 'Message');
   input.setAttribute('data-chat', '');
   input.rows = 1;
@@ -98,7 +104,7 @@ export function composer(shell: HTMLElement, modelId: string, h: Handlers, draft
         && shell.getAttribute('data-execution-kind') !== 'native') {
         if (h.onResume(modelId, text)) {
           clearComposer(input);
-          noteDiagnosticAction(shell.ownerDocument);
+          noteDiagnosticAction(shell.ownerDocument, 'send');
         }
         return;
       }
@@ -114,7 +120,7 @@ export function composer(shell: HTMLElement, modelId: string, h: Handlers, draft
             ? generation : undefined);
       }
       else h.onSend(modelId, text);
-      noteDiagnosticAction(shell.ownerDocument);
+      noteDiagnosticAction(shell.ownerDocument, 'send');
     },
   });
   send.setAttribute('data-send', '');

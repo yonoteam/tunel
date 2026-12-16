@@ -66,7 +66,8 @@ describe('the preview screen', () => {
     expect(root.querySelector('[data-preview-scripts]')).toBe(null);
     expect(root.querySelector('[data-preview-source]')).toBe(null);
     expect(root.querySelector('[data-preview-note]')).toBe(null);
-    expect(root.querySelector('input')).toBe(null);
+    // The one input is the read-only path box.
+    expect(Array.from(root.querySelectorAll('input'), (i) => i.matches('[data-preview-path][readonly]'))).toEqual([true]);
   });
 
   // A PDF framed as itself showed only its first page on the phone. pdf.js
@@ -119,8 +120,8 @@ describe('the preview screen', () => {
   it('says which file this is, and not how big', () => {
     const root = mount(previewView({ path: 'docs/report.pdf', kind: 'pdf', total: 1_887_437 }));
     expect(root.querySelector('[data-preview-title]')?.textContent).toBe('report.pdf');
-    expect(root.querySelector('[data-preview-pathtext]')?.textContent).toBe('docs/report.pdf');
-    expect(root.querySelector('[data-preview-path]')?.textContent).not.toMatch(/\bKB|MB|B\b/);
+    expect((root.querySelector('[data-preview-path]') as HTMLInputElement).value).toBe('docs/report.pdf');
+    expect(root.querySelector('.pathfield')?.textContent).not.toMatch(/\bKB|MB|B\b/);
   });
 
   it('says what was refused rather than showing an empty frame', () => {
@@ -186,11 +187,8 @@ describe('the preview screen', () => {
   });
 });
 
-// Preserve the size at the end of the path line by eliding the path
-// in the middle and using a separate, nonshrinking size element.
-// Overflow checks alone cannot detect ellipsis hiding the size.
-// The target harness can detect a size box past the right edge,
-// while these assertions check the shortened path text itself.
+// The path line is the explorer's and the editor's path box, read-only. A
+// long path is kept whole in the input; the box's ellipsis shows the cut.
 describe('the path line', () => {
   const long = 'drafts/design/state-of-play/history/2026/august/state-of-play.pdf';
 
@@ -201,19 +199,11 @@ describe('the path line', () => {
     expect(root.querySelector('.pathsize')).toBeNull();
   });
 
-  it('elides the middle of a long path, not its end', () => {
+  it('holds a long path whole, read-only', () => {
     const root = mount(previewView({ path: long, total: 58 * 1024 }));
-    const shown = root.querySelector('[data-preview-pathtext]')!.textContent!;
-    expect(shown.endsWith('state-of-play.pdf')).toBe(true);
-    // Preserve the initial directory to orient the operator.
-    expect(shown.startsWith('drafts')).toBe(true);
-    expect(shown).toContain('…');
-    expect(shown.length).toBeLessThan(long.length);
-  });
-
-  it('leaves a path that fits exactly as it is', () => {
-    const root = mount(previewView({ path: 'docs/report.pdf', total: 1_887_437 }));
-    expect(root.querySelector('[data-preview-pathtext]')?.textContent).toBe('docs/report.pdf');
+    const input = root.querySelector('[data-preview-path]') as HTMLInputElement;
+    expect(input.value).toBe(long);
+    expect(input.hasAttribute('readonly')).toBe(true);
   });
 });
 
@@ -258,7 +248,7 @@ describe('the live regions', () => {
 // miss an unintended extra control.
 describe('the bar', () => {
   const controls = (v: Partial<PreviewView>) =>
-    Array.from(mount(previewView(v)).querySelectorAll('.filesnav button, .filesnav input, .filesnav a'))
+    Array.from(mount(previewView(v)).querySelectorAll('[data-session-top] button, [data-session-top] input, [data-session-top] a'))
       .map((b) => (b.getAttribute('data-preview-back') !== null ? 'back'
         : `an unnamed control: ${b.outerHTML}`));
 

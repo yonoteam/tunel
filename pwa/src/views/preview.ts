@@ -1,6 +1,6 @@
 import type { Origin } from '../model/types.js';
 import { originLabel } from '../model/file-view.js';
-import { backLabel, el, LOADING } from './parts.js';
+import { backLabel, el, LOADING, pathField, topBar } from './parts.js';
 import { clearPdfFrame, syncPdfFrame } from './pdf-frame.js';
 
 /** The token is a bearer capability for one file within the server's validity
@@ -52,27 +52,6 @@ function leaf(path: string): string {
   return path.slice(path.lastIndexOf('/') + 1);
 }
 
-/** Character budget estimated for 14px monospace on a 390px screen, allowing
- *  for `~`, gutters and size. Layout is not yet available here, so CSS ellipsis
- *  covers paths that still overflow. */
-const PATH_LINE_CHARS = 34;
-
-/** Elide the middle to preserve both directory context and the filename.
- *  Cut only at separators to avoid displaying partial directory names as
- *  real names. Keep an over-budget filename intact even if no head fits. */
-export function previewPath(path: string): string {
-  if (path.length <= PATH_LINE_CHARS) return path;
-  const parts = path.split('/');
-  const name = parts[parts.length - 1] ?? path;
-  let head = '';
-  for (const part of parts.slice(0, -1)) {
-    const grown = head === '' ? part : `${head}/${part}`;
-    if (grown.length + 3 + name.length > PATH_LINE_CHARS) break;
-    head = grown;
-  }
-  return head === '' ? `…/${name}` : `${head}/…/${name}`;
-}
-
 /** Refusal or an unanswered request invalidates any retained token. Only PDF
  *  tokens identify a document the server serves. */
 function opening(view: PreviewView): string | null {
@@ -98,26 +77,17 @@ export function renderPreview(root: HTMLElement, view: PreviewView, h: PreviewHa
     shell.setAttribute('data-preview-model', view.modelId);
     shell.setAttribute('data-preview-file', view.path);
 
-    const nav = el('div', { className: 'filesnav' });
-    const back = el('button', { className: 'back-btn' });
-    back.setAttribute('data-preview-back', '');
-    nav.appendChild(back);
-    const title = el('div', { className: 'filestitle' });
+    const title = el('h2');
     title.setAttribute('data-preview-title', '');
-    nav.appendChild(title);
-    shell.appendChild(nav);
+    shell.appendChild(topBar({
+      back: { label: originLabel(view.from), marker: 'data-preview-back', onClick: () => h.onFileBack() },
+      title,
+    }));
 
-    // Display the selected path as text, without another editable field,
-    // spelled as the explorer's path field spells it: `~/` then the path.
-    const field = el('div', { className: 'field pathfield is-static' });
-    field.setAttribute('data-preview-path', '');
-    const glyph = el('span', { className: 'pathglyph' }, '~/');
-    glyph.setAttribute('aria-hidden', 'true');
-    field.appendChild(glyph);
-    const line = el('span', { className: 'pathtext' });
-    line.setAttribute('data-preview-pathtext', '');
-    field.appendChild(line);
-    shell.appendChild(field);
+    // The explorer's and the editor's path box, read-only: a preview opens
+    // from a tapped row, so its path is shown and is not a way to navigate.
+    // The shell is rebuilt for a new path, so the value is set once here.
+    shell.appendChild(pathField({ value: view.path, readOnly: true, marker: 'data-preview-path' }));
 
     shell.appendChild(el('div', { className: 'preview-body' }));
     root.appendChild(shell);
@@ -125,7 +95,6 @@ export function renderPreview(root: HTMLElement, view: PreviewView, h: PreviewHa
 
   const s = shell!;
   (s.querySelector('[data-preview-title]') as HTMLElement).textContent = leaf(view.path);
-  (s.querySelector('[data-preview-pathtext]') as HTMLElement).textContent = previewPath(view.path);
   const back = s.querySelector('[data-preview-back]') as HTMLElement;
   back.replaceChildren(backLabel(originLabel(view.from)));
   back.onclick = () => h.onFileBack();

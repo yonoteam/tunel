@@ -95,7 +95,10 @@ print(json.dumps({"verb": "cancel", "request_id": sys.argv[1]}))
     fi
     RESPONSE="$(cat "$RESPONSE_FILE")"
     echo "$RESPONSE"
-    exec python3 -c '
+    # Not exec: the EXIT trap must still remove the response file. Exit with
+    # the check's status so a cancel never goes on to stage.
+    set +e
+    python3 -c '
 import json, sys
 try:
     doc = json.loads(sys.argv[1])
@@ -104,6 +107,9 @@ except ValueError:
     sys.exit(1)
 sys.exit(0 if doc.get("ok") else 1)
 ' "$RESPONSE"
+    CANCEL_STATUS=$?
+    set -e
+    exit "$CANCEL_STATUS"
 fi
 
 SUMMARY="${1:-}"

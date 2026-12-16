@@ -201,10 +201,10 @@ runIf('one-way-open', async () => {
 
     const locked = await viewport(screen);
     expect(locked).toContain('maximum-scale=1');
-    const nav = await screen.box('[data-editor-screen] > .filesnav');
+    const nav = await screen.box('[data-editor-screen] > [data-session-top]');
     await pinch(screen, 100, 200);
     await screen.waitFor(async () => await font(screen, '[data-file-rendered].md p') === '32px', 'Markdown text to double');
-    expect((await screen.box('[data-editor-screen] > .filesnav')).height).toBe(nav.height);
+    expect((await screen.box('[data-editor-screen] > [data-session-top]')).height).toBe(nav.height);
     expect(await viewport(screen)).toBe(locked);
     await back(screen, '[data-file-back]', 'Files');
     await shot('markdown-zoomed');

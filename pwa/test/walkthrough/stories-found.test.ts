@@ -13,6 +13,7 @@ import { Phone } from './phone.js';
 import type { Conn, ConnEvent } from '../../src/conn.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { testWindow } from '../helpers/test-window.js';
+import { killFound } from '../helpers/found-process.js';
 import { FOUND_LABEL, FOUND_READ_ONLY, FOUND_REFUSAL } from '../../src/model/found-words.js';
 import { FOUND_REFRESH_MS } from '../../src/views/found-conversation.js';
 
@@ -44,22 +45,6 @@ const CONTROLS = [
   '[data-context-gauge]', '[data-context-slot]', '[data-title-chevron]', '[data-model-picker]',
   '[data-approve]', '[data-decline]', '[data-pick-up]', '[data-bulk-select]', '[data-edit-residents]',
 ];
-
-/** Kill the found process and its bounded sleep child on every story exit.
- * The fixture also limits itself to `sleep 300` if teardown is interrupted. */
-function killFound(pidfile: string): void {
-  if (!existsSync(pidfile)) return;
-  const pid = Number(readFileSync(pidfile, 'utf8').trim());
-  if (!Number.isInteger(pid) || pid <= 0) return;
-  let children: number[] = [];
-  try {
-    children = readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8')
-      .split(/\s+/).filter(Boolean).map(Number);
-  } catch { /* already gone */ }
-  for (const p of [pid, ...children]) {
-    try { process.kill(p, 'SIGKILL'); } catch { /* already gone */ }
-  }
-}
 
 /** Choose an arbitrary project-directory name so lookup must search by
  * session ID rather than derive a folder name from the resident path. */

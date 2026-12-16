@@ -127,7 +127,8 @@ pub fn synthetic_mcp_relay_enabled() -> bool {
 
 /// A deterministic socket path for a fake-harness walkthrough using the
 /// non-systemd `ChildLauncher`. It must stay below one of the authorized
-/// project scratch roots and within Linux `sockaddr_un.sun_path`'s 108-byte
+/// project scratch roots, `tmp/t/<root>` (the directory scripts/run.sh empties),
+/// and within Linux `sockaddr_un.sun_path`'s 108-byte
 /// buffer (including its terminating NUL). Production uses the unit-private
 /// path.
 pub fn synthetic_relay_socket_path(
@@ -146,9 +147,10 @@ pub fn synthetic_relay_socket_path_for_instance(
     instance: &str,
 ) -> anyhow::Result<PathBuf> {
     let components = adapter_socket.components().collect::<Vec<_>>();
-    let scratch_index = components.windows(2).position(|window| {
-        let root = window[1].as_os_str().to_string_lossy();
+    let scratch_index = components.windows(3).position(|window| {
+        let root = window[2].as_os_str().to_string_lossy();
         window[0].as_os_str() == "tmp"
+            && window[1].as_os_str() == "t"
             && (matches!(root.as_ref(), "multi-resident-workspaces" | "walkthrough")
                 || root
                     .strip_prefix("walkthrough-")
@@ -169,7 +171,7 @@ pub fn synthetic_relay_socket_path_for_instance(
     }
 
     let mut scratch_root = PathBuf::new();
-    for component in components.iter().take(scratch_index + 2) {
+    for component in components.iter().take(scratch_index + 3) {
         scratch_root.push(component.as_os_str());
     }
 
@@ -1247,22 +1249,22 @@ mod bridge_result_tests {
     #[test]
     fn synthetic_relay_socket_is_unique_bounded_and_below_task_scratch() {
         let first = synthetic_relay_socket_path(
-            Path::new("/repo/tmp/multi-resident-workspaces/run-a/stack/adapter.sock"),
+            Path::new("/repo/tmp/t/multi-resident-workspaces/run-a/stack/adapter.sock"),
             "resident-alpha",
         )
         .unwrap();
         let same = synthetic_relay_socket_path(
-            Path::new("/repo/tmp/multi-resident-workspaces/run-a/stack/adapter.sock"),
+            Path::new("/repo/tmp/t/multi-resident-workspaces/run-a/stack/adapter.sock"),
             "resident-alpha",
         )
         .unwrap();
         let other_resident = synthetic_relay_socket_path(
-            Path::new("/repo/tmp/multi-resident-workspaces/run-a/stack/adapter.sock"),
+            Path::new("/repo/tmp/t/multi-resident-workspaces/run-a/stack/adapter.sock"),
             "resident-beta",
         )
         .unwrap();
         let other_stack = synthetic_relay_socket_path(
-            Path::new("/repo/tmp/multi-resident-workspaces/run-b/stack/adapter.sock"),
+            Path::new("/repo/tmp/t/multi-resident-workspaces/run-b/stack/adapter.sock"),
             "resident-alpha",
         )
         .unwrap();
@@ -1270,13 +1272,13 @@ mod bridge_result_tests {
         assert_eq!(first, same);
         assert_ne!(first, other_resident);
         assert_ne!(first, other_stack);
-        assert!(first.starts_with("/repo/tmp/multi-resident-workspaces"));
+        assert!(first.starts_with("/repo/tmp/t/multi-resident-workspaces"));
         assert!(first.as_os_str().as_encoded_bytes().len() < 108);
     }
 
     #[test]
     fn synthetic_relay_socket_changes_for_a_new_launch_of_the_same_resident() {
-        let adapter = Path::new("/repo/tmp/multi-resident-workspaces/run-a/stack/adapter.sock");
+        let adapter = Path::new("/repo/tmp/t/multi-resident-workspaces/run-a/stack/adapter.sock");
         let first = synthetic_relay_socket_path_for_instance(adapter, "resident-alpha", "launch-1")
             .unwrap();
         let second =
@@ -1284,8 +1286,8 @@ mod bridge_result_tests {
                 .unwrap();
 
         assert_ne!(first, second);
-        assert!(first.starts_with("/repo/tmp/multi-resident-workspaces"));
-        assert!(second.starts_with("/repo/tmp/multi-resident-workspaces"));
+        assert!(first.starts_with("/repo/tmp/t/multi-resident-workspaces"));
+        assert!(second.starts_with("/repo/tmp/t/multi-resident-workspaces"));
         assert!(first.as_os_str().as_encoded_bytes().len() < 108);
         assert!(second.as_os_str().as_encoded_bytes().len() < 108);
     }
@@ -1293,12 +1295,12 @@ mod bridge_result_tests {
     #[test]
     fn synthetic_relay_socket_accepts_gate_roots_and_keeps_paths_bounded() {
         for gate in ["walkthrough-deadbeef", "device-0123abcd"] {
-            let adapter = format!("/repo/tmp/{gate}/coordinator/stack/adapter.sock");
+            let adapter = format!("/repo/tmp/t/{gate}/coordinator/stack/adapter.sock");
             let socket =
                 synthetic_relay_socket_path_for_instance(Path::new(&adapter), "owner", "test-run")
                     .unwrap();
 
-            assert!(socket.starts_with(format!("/repo/tmp/{gate}")));
+            assert!(socket.starts_with(format!("/repo/tmp/t/{gate}")));
             assert!(socket.as_os_str().as_encoded_bytes().len() <= UNIX_SOCKET_PATH_MAX);
         }
     }
@@ -1308,6 +1310,10 @@ mod bridge_result_tests {
         for adapter in [
             Path::new("/run/tunel/adapter.sock"),
             Path::new("/repo/tmp/unrelated/run/adapter.sock"),
+            Path::new("/repo/tmp/t/unrelated/run/adapter.sock"),
+            Path::new("/repo/tmp/multi-resident-workspaces/run/adapter.sock"),
+            Path::new("/repo/tmp/walkthrough-deadbeef/run/adapter.sock"),
+            Path::new("/repo/t/multi-resident-workspaces/run/adapter.sock"),
         ] {
             assert!(synthetic_relay_socket_path(adapter, "alpha").is_err());
         }

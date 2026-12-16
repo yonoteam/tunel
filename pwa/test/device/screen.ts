@@ -6,11 +6,12 @@
 import { webkit, devices, type Browser, type BrowserContext, type Page, type Locator } from 'playwright';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { startStack, binariesBuilt, until, type Stack, type StackOptions } from '../walkthrough/server.js';
+import { EDGE_PX } from '../../src/views/history-window.js';
+import { startStack, binariesBuilt, until, DEVICE_DIST, type Stack, type StackOptions } from '../walkthrough/server.js';
 
 const REPO = path.resolve(__dirname, '../../..');
-const DIST = path.resolve(REPO, 'pwa', 'dist', 'app.js');
-const OUT = path.resolve(REPO, process.env.TUNEL_DEVICE_OUTPUT_ROOT ?? 'tmp/device');
+/** Where screenshots and reports land: the checkout's kept `tmp/device/`. */
+export const DEVICE_OUTPUT_ROOT = path.resolve(REPO, process.env.TUNEL_DEVICE_OUTPUT_ROOT ?? 'tmp/device');
 
 /** Use the Home Screen app's 414×896 CSS-pixel viewport from context creation.
  * The iPhone 11 Safari preset is 715px tall. Resizing was measured to report
@@ -55,8 +56,11 @@ function webkitInstalled(): boolean {
 }
 
 export function deviceReady(): boolean {
-  return binariesBuilt && existsSync(DIST) && webkitInstalled();
+  return binariesBuilt && existsSync(path.join(DEVICE_DIST, 'app.js')) && webkitInstalled();
 }
+
+/** Every `visualViewport` getter a stub may shadow, each restored to native. */
+const NATIVE_VIEWPORT = { height: null, offsetTop: null, pageTop: null, scale: null, scrollY: null };
 
 /** Pass strings extracted inside the browser because `page.evaluate` cannot
  * capture a Node helper. The callers share only construction of the
@@ -96,7 +100,7 @@ export class Screen {
   }
 
   private get dir(): string {
-    const d = path.join(OUT, this.storyName);
+    const d = path.join(DEVICE_OUTPUT_ROOT, this.storyName);
     mkdirSync(d, { recursive: true });
     return d;
   }
@@ -336,6 +340,25 @@ export class Screen {
       };
       requestAnimationFrame(step);
     }), { sel: selector, still: SETTLE_STILL_FRAMES, limit: SETTLE_LIMIT_FRAMES });
+  }
+
+  /** Wait for the conversation pane to be within `EDGE_PX` of its newest.
+   * On expiry the error names the pane's position, its height and how far it
+   * was from its end, read at the last check. */
+  async waitForNewest(selector = '[data-tail]'): Promise<void> {
+    let last = '(never read)';
+    try {
+      await this.waitFor(async () => {
+        const at = await this.page.$eval(selector, (el) => ({
+          top: el.scrollTop, viewport: el.clientHeight, height: el.scrollHeight,
+        }));
+        const fromEnd = at.height - at.top - at.viewport;
+        last = `top ${at.top}, viewport ${at.viewport}, content ${at.height}, ${fromEnd}px from its end`;
+        return fromEnd < EDGE_PX;
+      }, `${selector} to be at its newest`);
+    } catch (e) {
+      throw new Error(`${(e as Error).message}\nthe pane was at: ${last}`);
+    }
   }
 
   /** The method counts direct child additions and removals during the update.
@@ -637,7 +660,7 @@ export class Screen {
    * the screen back down is evidence of persistent pan, not a measurement of
    * iOS’s exact reveal target. */
   async raiseKeyboard(keyboardPx: number): Promise<{ visibleTop: number; visibleBottom: number }> {
-    const region = await this.page.evaluate((kb) => {
+    const reveal = await this.page.evaluate((kb) => {
       const vv = window.visualViewport;
       if (!vv) throw new Error('this engine has no visualViewport to shrink');
       const focused = document.activeElement as HTMLElement | null;
@@ -651,32 +674,96 @@ export class Screen {
       const doc = document.scrollingElement!;
       const byScroll = Math.min(want, Math.max(0, doc.scrollHeight - layoutH));
       const byPan = Math.min(want - byScroll, layoutH - newH);
-      Object.defineProperty(vv, 'height', { get: () => newH, configurable: true });
-      Object.defineProperty(vv, 'offsetTop', { get: () => byPan, configurable: true });
-      Object.defineProperty(vv, 'pageTop', { get: () => byScroll + byPan, configurable: true });
-      window.scrollTo(0, byScroll);
-      vv.dispatchEvent(new Event('resize'));
-      vv.dispatchEvent(new Event('scroll'));
-      return { visibleTop: byPan, visibleBottom: byPan + newH };
+      return { newH, byScroll, byPan };
     }, keyboardPx);
+    const { newH, byScroll, byPan } = reveal;
+    await this.overrideViewport(
+      { height: newH, offsetTop: byPan, pageTop: byScroll + byPan },
+      { scrollTo: byScroll, dispatch: ['resize', 'scroll'] },
+    );
     // The app handles the dispatched events synchronously. Wait for the resulting
     // relayout before returning.
     await this.nextFrame();
-    return region;
+    return { visibleTop: byPan, visibleBottom: byPan + newH };
+  }
+
+  /** The values the phone kept reporting after a turn back to portrait: offsetTop `px`,
+   * scale untouched, then the `scroll` event. `height` is the reported visual height;
+   * left out, it stays the layout height, as in the recording. Getters only: the browser's
+   * own visible area and its screenshots do not move. Returns the modeled visible client rows.
+   *
+   * This changes what the page is told, never what the browser shows, and it displaces
+   * no touch: a tap lands where the control is drawn. A story can therefore measure
+   * where the app puts its controls against the returned rows, but
+   * its screenshots are the layout viewport: rows 0 to `px` are a band the phone is
+   * modeled not to show. `pageTop` is left alone: the recording did not measure it and
+   * the lock does not read it. `lowerKeyboard` restores these getters. */
+  async leaveViewportOffset(px: number, height?: number): Promise<{ visibleTop: number; visibleBottom: number }> {
+    const now = await this.overrideViewport(
+      { offsetTop: px, ...(height !== undefined ? { height } : {}) },
+      { dispatch: ['scroll'] },
+    );
+    // The app handles the event synchronously. Wait for the relayout it causes.
+    await this.nextFrame();
+    return { visibleTop: px, visibleBottom: px + now.height };
+  }
+
+  /** Apply one recorded viewport reading: the visual viewport's `height`,
+   * `offsetTop` and `scale` getters take the recorded values, 0 included,
+   * and when the reading carries a `layout` the page is resized to it. The
+   * getters are defined before the resize, so the browser's own resize
+   * events already read the recorded values. Then `resize` and `scroll` are
+   * dispatched on the visual viewport, and one frame drawn. `pageTop` is left
+   * alone: a reading does not carry it.
+   *
+   * A reading that carries `scrollY` (a recording's `scroll_y`) also
+   * shadows the window's `scrollY` getter with it, so the page reads the
+   * document as scrolled by that much whatever its own `scrollTo` does, as a
+   * phone scrolling the document under the page does. `dispatch` names the
+   * events when not both are wanted.
+   *
+   * Returns the visible client rows `[offsetTop, offsetTop + height]`. A
+   * reading of height 0 or less shows no band, so the layout height is
+   * returned as `[0, layout height]`. `lowerKeyboard` restores the getters. */
+  async applyReading(r: {
+    height: number; offsetTop: number; scalePct: number; layout?: { width: number; height: number }; scrollY?: number;
+  }, opts: { dispatch?: ('resize' | 'scroll')[] } = {}): Promise<{ visibleTop: number; visibleBottom: number }> {
+    await this.overrideViewport({
+      height: r.height, offsetTop: r.offsetTop, scale: r.scalePct / 100,
+      ...(r.scrollY !== undefined ? { scrollY: r.scrollY } : {}),
+    });
+    if (r.layout) await this.resize(r.layout.width, r.layout.height);
+    const now = await this.overrideViewport({}, { dispatch: opts.dispatch ?? ['resize', 'scroll'] });
+    await this.nextFrame();
+    if (r.height <= 0) return { visibleTop: 0, visibleBottom: r.layout?.height ?? now.layoutHeight };
+    return { visibleTop: r.offsetTop, visibleBottom: r.offsetTop + r.height };
+  }
+
+  /** The device layer's one place for defining and restoring stubbed
+   * `visualViewport` getters. Five operations call it: `raiseKeyboard`,
+   * `leaveViewportOffset`, `applyReading`, `lowerKeyboard` and
+   * `dropKeyboardSilently`, and stories stub only through those, except
+   * where a restore must happen inside the page at a frame counted from an
+   * in-page event (*a viewport that reports late is still caught*). A number shadows the native getter with a configurable
+   * instance property; `null` deletes that property, restoring the native
+   * one. `scrollY` is the window's getter, put back from the native one
+   * kept at its first stub; the rest are the visual viewport's.
+   * Then the document is scrolled when `scrollTo` is given, and the
+   * named events are dispatched on the visual viewport in order. Returns the
+   * visual height the page now reads and the layout viewport's height. */
+  private async overrideViewport(
+    values: Partial<Record<'height' | 'offsetTop' | 'pageTop' | 'scale' | 'scrollY', number | null>>,
+    then: { scrollTo?: number; dispatch?: ('resize' | 'scroll')[] } = {},
+  ): Promise<{ height: number; layoutHeight: number }> {
+    return await this.page.evaluate(stubViewport, { values, scrollTo: then.scrollTo, dispatch: then.dispatch ?? [] });
   }
 
   /** Restore native viewport getters and dispatch dismissal events so the app can
-   * respond to the keyboard disappearing. */
+   * respond to the keyboard disappearing. It also restores what
+   * `leaveViewportOffset` overrides, `height` and `offsetTop`, and what
+   * `applyReading` overrides, which adds `scale` and the window's `scrollY`. */
   async lowerKeyboard(): Promise<void> {
-    await this.page.evaluate(() => {
-      const vv = window.visualViewport as unknown as object;
-      delete (vv as Record<string, unknown>)['height'];
-      delete (vv as Record<string, unknown>)['offsetTop'];
-      delete (vv as Record<string, unknown>)['pageTop'];
-      window.scrollTo(0, 0);
-      window.visualViewport!.dispatchEvent(new Event('resize'));
-      window.visualViewport!.dispatchEvent(new Event('scroll'));
-    });
+    await this.overrideViewport(NATIVE_VIEWPORT, { scrollTo: 0, dispatch: ['resize', 'scroll'] });
     await this.nextFrame();
   }
 
@@ -686,12 +773,17 @@ export class Screen {
    * inferred. The relocking fix was confirmed on device on 28 October 2026.
    * Ordinary dismissal through `lowerKeyboard` dispatches viewport events. */
   async dropKeyboardSilently(): Promise<void> {
-    await this.page.evaluate(() => {
-      const vv = window.visualViewport as unknown as Record<string, unknown>;
-      delete vv['height'];
-      delete vv['offsetTop'];
-      delete vv['pageTop'];
-    });
+    await this.overrideViewport(NATIVE_VIEWPORT);
+  }
+
+  /** The build id (`tunel-shell-…`) in the `sw.js` the stack serves, so a
+   * replay can say which build it ran against. */
+  async buildId(): Promise<string> {
+    const res = await this.page.request.get(new URL('/sw.js', this.stack.httpsUrl).href);
+    if (!res.ok()) throw new Error(`sw.js answered ${res.status()}`);
+    const id = (await res.text()).match(/tunel-shell-[a-f0-9]+/);
+    if (!id) throw new Error('the served sw.js names no tunel-shell build id');
+    return id[0];
   }
 
   /** Wait for an explicitly named frame count, such as `RELOCK_FRAMES`, when the
@@ -821,6 +913,37 @@ export class Screen {
  * Ctrl-C intended for a later held scenario in the reused Vitest worker.
  * Central teardown removes it on completion, error or timeout. */
 let live: { stack: Stack; screen: Screen; onSigint: () => void } | null = null;
+
+/** The page side of `Screen.overrideViewport`, run in the page: each value
+ * stubs a `visualViewport` getter (or the window's `scrollY`) as a
+ * configurable instance property, `null` restoring the native one; then the
+ * document is scrolled to `scrollTo` when given, and `dispatch` names the
+ * events dispatched on the visual viewport, in order. Exported so a caller
+ * that applies several readings inside one page call (the replayer's paced
+ * readings) stubs them in this one way; it must then be handed to the page as
+ * source text, since it is evaluated there. */
+export function stubViewport({ values, scrollTo, dispatch }: {
+  values: Partial<Record<'height' | 'offsetTop' | 'pageTop' | 'scale' | 'scrollY', number | null>>;
+  scrollTo?: number; dispatch: ('resize' | 'scroll')[];
+}): { height: number; layoutHeight: number } {
+  const vv = window.visualViewport;
+  if (!vv) throw new Error('this engine has no visualViewport to stub');
+  // The window's own attributes sit on the window itself, not on a
+  // prototype, so its native `scrollY` is kept to be put back.
+  const w = window as unknown as { nativeScrollY?: PropertyDescriptor };
+  for (const [name, v] of Object.entries(values)) {
+    if (name === 'scrollY') {
+      if (!('nativeScrollY' in w)) w.nativeScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+      if (v !== null) Object.defineProperty(window, 'scrollY', { get: () => v, configurable: true });
+      else if (w.nativeScrollY) Object.defineProperty(window, 'scrollY', w.nativeScrollY);
+      else delete (window as unknown as Record<string, unknown>).scrollY;
+    } else if (v === null) delete (vv as unknown as Record<string, unknown>)[name];
+    else Object.defineProperty(vv, name, { get: () => v, configurable: true });
+  }
+  if (scrollTo !== undefined) window.scrollTo(0, scrollTo);
+  for (const e of dispatch) vv.dispatchEvent(new Event(e));
+  return { height: vv.height, layoutHeight: document.documentElement.clientHeight };
+}
 
 /** Both `deviceStory`’s `finally` and each test file’s `afterEach` call this
  * teardown. Normal completion clears `live`, making the second call a no-op.

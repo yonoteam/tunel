@@ -495,7 +495,25 @@ fn an_echo_for_an_evicted_or_repeated_coordinator_message_is_not_traced() {
     ));
     let envelope =
         |n: usize| format!("[tunel-message:message-{n}]\nMessage from Planner: step {n}.");
+    // The input queue holds as many records as the table holds messages, so
+    // the one over the table's limit fits only once the writer has taken one
+    // off the queue: the harness reading a line is that signal.
+    let stdout = recorder.stdout.take().expect("piped stdout");
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for line in std::io::BufReader::new(stdout).lines() {
+            if line.is_err() || read_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
     for n in 0..=MAX_PENDING_RESIDENT_MESSAGES {
+        if n == MAX_PENDING_RESIDENT_MESSAGES {
+            proto::testing::wait("the harness to read a message", || {
+                Ok(read_rx.try_recv().ok())
+            });
+        }
         sink.deliver(&CpToShim::ResidentMessage {
             message_id: format!("message-{n}"),
             request_id: format!("message-{n}"),
@@ -538,7 +556,11 @@ fn an_echo_for_an_evicted_or_repeated_coordinator_message_is_not_traced() {
     source.wait();
     drop(source);
     let sink = Arc::try_unwrap(sink).unwrap_or_else(|_| panic!("source released its sink"));
-    let _ = what_the_harness_saw(sink, recorder);
+    drop(sink);
+    reader
+        .join()
+        .expect("the reader ends with the harness input");
+    let _ = recorder.wait();
 }
 
 #[test]

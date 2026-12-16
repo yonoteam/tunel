@@ -8,7 +8,7 @@ let missingCacheHome;
 let nonDirectoryCacheHome;
 
 beforeAll(async () => {
-  const scratch = path.resolve(process.cwd(), '..', 'agents', 'tmp');
+  const scratch = path.resolve(process.cwd(), '..', 'tmp', 't');
   await mkdir(scratch, { recursive: true });
   home = await mkdtemp(path.join(scratch, 'chrome-candidates-'));
 

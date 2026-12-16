@@ -1,13 +1,11 @@
-import { pinHistoryNewest } from './history-window.js';
 import { conversationLinkIndicator } from './link-indicator.js';
-import { backBracket, backLabel, basename, el, FOLDER_D, residentDisplayName, stateWord } from './parts.js';
+import { backBracket, backLabel, basename, el, FOLDER_D, residentDisplayName, stateWord, topBar } from './parts.js';
 import type { Handlers } from './types.js';
 import {
   stopStatusText, stopBannerClass, resumeStatusText, resumeBannerClass, resumeBannerIcon, stopBannerIcon,
 } from './session-status.js';
-import { type ResidentHistoryWindow, isThinkingNow, EDGE_PX } from './session-tail.js';
+import { type ResidentHistoryWindow, isThinkingNow } from './session-tail.js';
 import { DEFAULT_DISPLAY_PREFS } from '../store.js';
-import { MEDIA_SETTLED_EVENT } from '../audio-capture.js';
 import {
   composer, refreshSendState, restoreUndeliveredDraft, refreshStopSlot, refreshResumeSlot, refreshModelSwitchSlot, refreshActionSlot,
   applyMode, refreshStatePill, refreshSessionContext, fitComposer,
@@ -108,123 +106,6 @@ function refreshSessionRemoval(
   confirmation.setAttribute('data-session-remove-confirmation', '');
   confirmation.setAttribute('data-removal-key', key);
   slot.replaceChildren(confirmation);
-}
-
-/** A viewport loss above this threshold counts as bottom coverage. The
- * threshold exceeds browser-chrome changes (a URL bar is well under half of
- * it) but is below phone keyboard heights (the smallest iPhone keyboard is
- * around 216pt).
- *
- * Exclude pinch zoom by multiplying visual height by scale in the
- * comparison. Zoom divides CSS-pixel height without covering the home
- * indicator. */
-const KEYBOARD_MIN_PX = 150;
-
-/** Key listener cleanup by root so multiple rendered roots cannot detach each
- * other's listeners. Weak keys do not retain unused roots. */
-const columnLock = new WeakMap<HTMLElement, () => void>();
-
-/** The viewport lock is reapplied for this many animation frames after a nudge.
- * See `lockColumnToVisualViewport`. */
-export const RELOCK_FRAMES = 4;
-
-export const DOCUMENT_NUDGES = ['focusin', 'focusout', 'visibilitychange'] as const;
-export const WINDOW_NUDGES = ['pageshow', 'scroll', MEDIA_SETTLED_EVENT] as const;
-
-/** Size and position the fixed column from visual viewport height and offset.
- * Let the trace pane's `flex:1` consume the space left by headers, slots,
- * composer and sliders. Script-calculated fractions or measured remainders
- * failed on a phone despite passing the gates.
- *
- * On iOS the keyboard shrinks the visual viewport without changing `vh` or
- * the layout viewport. Focus scrolling moves an in-flow column off the top.
- * Fixing the column prevents document scrolling from carrying it away, while
- * `translateY` follows visual-viewport panning relative to the layout
- * viewport. Listen to visual `scroll` as well as `resize`: a pan or pinch
- * can change offset without changing height. Retain window `resize` for
- * layout-only changes.
- *
- * Keep a bottom-pinned reader at the newest records when the keyboard
- * reduces the pane height. Write styles only when height or offset changes,
- * without rounding. Redundant writes relayout during gestures. With the
- * previous sizer, a redundant write delayed the start of keyboard scrolling
- * by about 300ms. */
-function lockColumnToVisualViewport(column: HTMLElement): () => void {
-  const vv = window.visualViewport;
-  if (!vv) return () => {};
-
-  let wrote = '';
-  let frame = 0;
-  let framesLeft = 0;
-  const release = (): void => {
-    vv.removeEventListener('resize', apply);
-    vv.removeEventListener('scroll', apply);
-    window.removeEventListener('resize', apply);
-    for (const type of DOCUMENT_NUDGES) document.removeEventListener(type, kick);
-    for (const type of WINDOW_NUDGES) window.removeEventListener(type, kick);
-    if (frame !== 0) cancelAnimationFrame(frame);
-    frame = 0;
-  };
-  // Reread the viewport after focus, visibility, page, window-scroll and
-  // media-settled events. A microphone permission sheet left the phone's
-  // column at keyboard height and offset until another read. Missing
-  // viewport events are inferred from that symptom. WebKit at iPhone metrics
-  // reproduced the failure by restoring viewport values without dispatching
-  // an event.
-  //
-  // Read immediately and for `RELOCK_FRAMES` afterward because viewport
-  // values can update one or two frames after the event. Unchanged values
-  // cause no writes.
-  function kick(): void {
-    if (window.scrollY !== 0) window.scrollTo(0, 0);
-    apply();
-    if (!column.isConnected) return;
-    framesLeft = RELOCK_FRAMES;
-    if (frame === 0 && framesLeft > 0) frame = requestAnimationFrame(again);
-  }
-  function again(): void {
-    frame = 0;
-    apply();
-    framesLeft -= 1;
-    if (framesLeft > 0 && column.isConnected) frame = requestAnimationFrame(again);
-  }
-  function apply(): void {
-    // Other screens can detach the column without calling this cleanup.
-    // Release on the next viewport event rather than requiring every
-    // renderer to track these listeners. Until then, the listener can retain
-    // the detached subtree.
-    if (!column.isConnected) { release(); return; }
-    const h = vv!.height;
-    const y = vv!.offsetTop;
-    const key = `${h}:${y}`;
-    if (h <= 0 || key === wrote) return;
-    wrote = key;
-    const tail = column.querySelector<HTMLElement>('.trace-tail');
-    // Measure bottom pinning before relayout.
-    const atBottom = tail !== null && tail.scrollHeight - tail.scrollTop - tail.clientHeight < EDGE_PX;
-    column.style.height = `${h}px`;
-    column.style.transform = y === 0 ? '' : `translateY(${y}px)`;
-    // Remove home-indicator clearance when the keyboard covers the bottom.
-    // The constant safe-area inset otherwise reserves 34px below the Stop
-    // slider, plus the slot's 12px, producing a grey band above the keys on
-    // a phone.
-    //
-    // Use a threshold because browser chrome also moves the visual viewport.
-    // Multiply height by scale to exclude pinch zoom. Compare with
-    // `documentElement.clientHeight`: iOS `window.innerHeight` follows
-    // visual height under zoom and some keyboards, making the difference
-    // zero while the keyboard is visible.
-    const covered = document.documentElement.clientHeight - h * (vv!.scale || 1) > KEYBOARD_MIN_PX;
-    column.toggleAttribute('data-bottom-covered', covered);
-    if (tail && atBottom) pinHistoryNewest(tail);
-  }
-  vv.addEventListener('resize', apply, { passive: true });
-  vv.addEventListener('scroll', apply, { passive: true });
-  window.addEventListener('resize', apply, { passive: true });
-  for (const type of DOCUMENT_NUDGES) document.addEventListener(type, kick, { passive: true });
-  for (const type of WINDOW_NUDGES) window.addEventListener(type, kick, { passive: true });
-  apply();
-  return release;
 }
 
 /** Open files relative to this resident's working directory. Omit the button
@@ -729,43 +610,32 @@ export function renderSession(
   // or dismiss the iOS keyboard.
   const fresh = !shell || shell.getAttribute('data-session') !== modelId;
   if (fresh) {
-    // Release the outgoing listeners because `visualViewport` retains them
-    // after the shell is detached.
-    columnLock.get(root)?.();
-    columnLock.delete(root);
     root.replaceChildren();
     // Use a fixed column with the trace as its flexible child. See
-    // `lockColumnToVisualViewport` for the iOS document-scrolling
-    // constraint.
+    // `attachViewportLock` in viewport-lock.ts for the iOS
+    // document-scrolling constraint.
     shell = el('div', { className: 'session-column' });
     shell.setAttribute('data-session', modelId);
     // Keep navigation in the fixed, non-scrolling header and build it once
     // so an incoming frame cannot replace the Back control during a tap.
-    const top = el('div', { className: 'session-top' });
-    top.setAttribute('data-session-top', '');
     // Keep Back non-shrinking through `.session-top .back-btn`. Long titles
     // must ellipsise instead of squeezing navigation.
-    const back = el('button', { className: 'back-btn' });
-    back.replaceChildren(backLabel('Workspaces'));
-    back.setAttribute('data-back', '');
-    back.addEventListener('click', () => h.onBack());
-    top.appendChild(back);
-    top.appendChild(sessionTitle(modelId, state, h));
     const linkSlot = el('span', { className: 'session-link-slot' });
     linkSlot.setAttribute('data-link-slot', '');
-    top.appendChild(linkSlot);
     // Place the gauge before Files to preserve the folder button's familiar
     // corner position.
     const gauge = el('div', { className: 'ctx-slot' });
     gauge.setAttribute('data-context-slot', '');
     gauge.style.cssText = 'display:contents;';
-    top.appendChild(gauge);
     const trailingActions = el('div', { className: 'session-trailing-actions' });
     trailingActions.setAttribute('data-session-trailing-actions', '');
     const files = filesButton(modelId, h);
     if (files) trailingActions.appendChild(files);
-    top.appendChild(trailingActions);
-    shell.appendChild(top);
+    shell.appendChild(topBar({
+      back: { label: 'Workspaces', marker: 'data-back', onClick: () => h.onBack() },
+      title: sessionTitle(modelId, state, h),
+      trailing: [linkSlot, gauge, trailingActions],
+    }));
     const paneSwitch = el('div', { className: 'session-pane-switch' });
     paneSwitch.setAttribute('data-session-pane-switch', '');
     shell.appendChild(paneSwitch);
@@ -812,10 +682,6 @@ export function renderSession(
     shell.appendChild(el('div', { className: 'stop-slot' }));
     root.appendChild(shell);
     fitComposer(shell);
-    // Install the lock after attachment. Its self-cleanup treats an
-    // unattached column as disconnected and would immediately release the
-    // listeners.
-    columnLock.set(root, lockColumnToVisualViewport(shell));
   }
   const back = shell!.querySelector('[data-back]') as HTMLButtonElement | null;
   if (back) {

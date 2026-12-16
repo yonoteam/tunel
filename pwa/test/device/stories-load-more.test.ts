@@ -242,22 +242,15 @@ runIf('a streaming resident stays pinned through each painted frame', async () =
     expect(metrics.frames).toBeGreaterThan(0);
     expect(metrics.missed).toBe(0);
     expect(metrics.paints).toBeGreaterThan(0);
-    const visibleAfterResize = await page.locator('[data-tail]').evaluate(async (tail) => {
-      const viewport = window.visualViewport!;
-      const height = viewport.height;
-      Object.defineProperty(viewport, 'height', { configurable: true, value: height - 40 });
-      try {
-        viewport.dispatchEvent(new Event('resize'));
-        await new Promise(requestAnimationFrame);
-        const row = Array.from(tail.querySelectorAll(':scope > [data-history-row]')).at(-1)!;
-        const bounds = row.getBoundingClientRect();
-        const pane = tail.getBoundingClientRect();
-        return bounds.bottom <= pane.bottom + 8 && bounds.bottom > pane.top;
-      } finally {
-        Reflect.deleteProperty(viewport, 'height');
-        viewport.dispatchEvent(new Event('resize'));
-      }
+    const height = await page.evaluate(() => window.visualViewport!.height);
+    await screen.applyReading({ height: height - 40, offsetTop: 0, scalePct: 100 });
+    const visibleAfterResize = await page.locator('[data-tail]').evaluate((tail) => {
+      const row = Array.from(tail.querySelectorAll(':scope > [data-history-row]')).at(-1)!;
+      const bounds = row.getBoundingClientRect();
+      const pane = tail.getBoundingClientRect();
+      return bounds.bottom <= pane.bottom + 8 && bounds.bottom > pane.top;
     });
+    await screen.lowerKeyboard();
     expect(visibleAfterResize).toBe(true);
     process.stderr.write(`History stream ${JSON.stringify({ ...metrics,
       paintsPerMinute: metrics.paints * 60000 / metrics.elapsedMs,

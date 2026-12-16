@@ -33,7 +33,7 @@ fn require_userns() {
 /// The helper creates scratch outside `/tmp`, which private tmp hides. Short
 /// paths leave room for socket names within the Unix socket path limit.
 fn scratch() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/sr");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/sr");
     std::fs::create_dir_all(&root).unwrap();
     tempfile::Builder::new()
         .prefix("")

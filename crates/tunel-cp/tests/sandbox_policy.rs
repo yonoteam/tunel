@@ -264,7 +264,7 @@ fn private_tmp_is_backed_by_the_host_tmp_filesystem() {
 }
 
 fn scratch() -> tempfile::TempDir {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/private-tmp-policy");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/private-tmp-policy");
     std::fs::create_dir_all(&base).unwrap();
     tempfile::tempdir_in(base.canonicalize().unwrap()).unwrap()
 }

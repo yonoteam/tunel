@@ -321,9 +321,16 @@ runIf('the trace tail stays scrollable after loading earlier records', async () 
     await screen.waitForText('record-600', 30_000);
 
     const earliestBefore = await earliestRecordNumber(screen);
+    // Scroll to the oldest drawn row, the top of the rows rather than the top
+    // of the pane. Above it is the history spacer's blank reserve. A reader
+    // left there is moved to the oldest row once the page lands, which is
+    // within the window's first third, so a second page follows. That second
+    // page is the window reading on, not part of one page's cost.
     const rebuiltOnLoad = await screen.countRebuilds('[data-tail]', async () => {
       await screen.page.locator('[data-tail]').evaluate((node) => {
-        node.scrollTop = 0;
+        const spacer = node.querySelector('[data-history-spacer]');
+        if (!spacer) throw new Error('the trace tail has no [data-history-spacer] to scroll past');
+        node.scrollTop = spacer.getBoundingClientRect().height;
         node.dispatchEvent(new Event('scroll'));
       });
       await screen.waitFor(async () => (await earliestRecordNumber(screen)) < earliestBefore,
@@ -339,8 +346,8 @@ runIf('the trace tail stays scrollable after loading earlier records', async () 
     );
     expect(rowCount).toBeGreaterThan(150);
 
-    // Establish room to scroll upward. The history load leaves the tail at its
-    // top, where an upward scroll could not establish movement.
+    // Establish room to scroll upward, away from the top of the rows where
+    // the history load leaves the reader.
     await screen.page.$eval('[data-tail]', (el) => { (el as HTMLElement).scrollTop = (el as HTMLElement).scrollHeight; });
 
     // Keyboard scrolling exercises native engine scrolling, not touch dragging.

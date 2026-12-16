@@ -58,10 +58,7 @@ runIf('a reader scrolled back holds their place while the cache turns over', asy
     // The flood can still be rendering when `record-600` appears. Wait for the
     // closing reply and bottom pin before measuring the settled tail.
     await screen.waitForText('echo: say-a-lot', 60_000);
-    await screen.waitFor(async () => screen.page.$eval('[data-tail]', (el) => {
-      const e = el as HTMLElement;
-      return e.scrollHeight - e.scrollTop - e.clientHeight < 8;
-    }), 'the tail to be pinned beneath the last record');
+    await screen.waitForNewest();
 
     const held = await screen.page.locator('[data-tail] > [data-history-row]').count();
     expect(held).toBe(HISTORY_WINDOW_ROWS);

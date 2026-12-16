@@ -17,10 +17,10 @@ struct StopRig {
 
 impl StopRig {
     fn new() -> Self {
-        std::fs::create_dir_all("tmp").unwrap();
+        std::fs::create_dir_all("../../tmp/t").unwrap();
         let dir = tempfile::Builder::new()
             .prefix("dict-stop-")
-            .tempdir_in("tmp")
+            .tempdir_in("../../tmp/t")
             .unwrap();
         let base = dir
             .path()

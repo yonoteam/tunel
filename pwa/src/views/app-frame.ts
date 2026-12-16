@@ -1,4 +1,4 @@
-import { backLabel, el, dismissible, message, wordSwitch, unfold, withToneIcon } from './parts.js';
+import { backLabel, el, dismissible, message, topBar, wordSwitch, unfold, withToneIcon } from './parts.js';
 import {
   clearReader, renderReaderInto, tooLargeLine, type FileSpanView, type ReaderHandlers,
 } from './files.js';
@@ -141,21 +141,18 @@ export function renderAppFrame(
     shell.setAttribute('data-app-shell', '');
     shell.setAttribute('data-app-screen', view.screen);
 
-    const nav = el('div', { className: 'filesnav' });
-    nav.setAttribute('data-app-bar', '');
-    const back = el('button', { className: 'back-btn' });
-    back.setAttribute('type', 'button');
-    back.setAttribute('data-app-back', '');
-    nav.appendChild(back);
-    const title = el('div', { className: 'filestitle' });
+    const title = el('h2');
     title.setAttribute('data-app-title', '');
-    nav.appendChild(title);
     // Use a switch to choose between the app and its source. Open on the app
     // with the switch on. Turning it off shows source.
     const slot = el('div', { className: 'source-slot' });
     slot.appendChild(wordSwitch(APP_SWITCH, 'data-app-switch'));
-    nav.appendChild(slot);
-    shell.appendChild(nav);
+    const bar = topBar({
+      back: { label: originLabel(view.from), marker: 'data-app-back', onClick: () => h.onFileBack() },
+      title, trailing: [slot],
+    });
+    bar.setAttribute('data-app-bar', '');
+    shell.appendChild(bar);
 
     shell.appendChild(el('div', { className: 'app-body' }));
     root.appendChild(shell);

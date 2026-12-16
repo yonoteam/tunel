@@ -10,10 +10,11 @@
  *  Protocol (`src/pdf-viewer/viewer.ts`): the viewer says `{t:'ready'}` once
  *  pdf.js has loaded, then takes `{t:'pdf', bytes}`, says `{t:'rendered'}`
  *  once its first pages are drawn, and says `{t:'fatal'}` when it cannot show
- *  the document. The word Loading is over the frame until `rendered`. Only messages from this frame's own
- *  window count: any other window may post to the app. */
+ *  the document. The word Loading is over the frame until `rendered`. Its
+ *  `pinch` and `did` messages go to the diagnostics recorder. Only messages
+ *  from this frame's own window count: any other window may post to the app. */
 
-import { noteDiagnosticPdf } from '../diagnostics/sources.js';
+import { noteDiagnosticPdf, noteDiagnosticPdfViewer } from '../diagnostics/sources.js';
 import { LOADING } from './parts.js';
 
 export const PDF_VIEWER_SRC = '/pdf-viewer.html';
@@ -59,6 +60,7 @@ export function mountPdfFrame(slot: HTMLElement, token: string, opts: PdfFrameOp
     const t = (e.data as { t?: unknown } | null)?.t;
     if (t === 'rendered') { wait.remove(); noteDiagnosticPdf(frame.ownerDocument, t); return; }
     if (t === 'fatal') { wait.remove(); fail(); noteDiagnosticPdf(frame.ownerDocument, t); return; }
+    if (t === 'pinch' || t === 'did') { noteDiagnosticPdfViewer(frame, e.data); return; }
     if (t !== 'ready' || asked) return;
     asked = true;
     noteDiagnosticPdf(frame.ownerDocument, t);

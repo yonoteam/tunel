@@ -1,7 +1,8 @@
 // A PDF built from readable source, shared by the walkthrough and device
 // stories (a plain module: importing a test file would run its stories again).
 //
-// Every page is A4 and draws only filled rectangles, no text, so nothing
+// Every page is A4 unless `size` says otherwise (in PDF units), and draws
+// only filled rectangles, no text, so nothing
 // depends on fonts the sandboxed viewer may not fetch. Each page has a black
 // square near its top left, so a drawn page has ink where a blank canvas has
 // none, and a bar whose length grows with the page number, so two pages
@@ -12,7 +13,10 @@
 export const PDF_PAGE_WIDTH = 595;
 export const PDF_PAGE_HEIGHT = 842;
 
-export function pdfFixture(pages: number, label: string): string {
+export type PageSize = { readonly width: number; readonly height: number };
+export const A4: PageSize = { width: PDF_PAGE_WIDTH, height: PDF_PAGE_HEIGHT };
+
+export function pdfFixture(pages: number, label: string, size: PageSize = A4): string {
   const objects: string[] = [];
   // 1: catalog, 2: page tree, then a page and its content per page.
   const pageId = (i: number) => 3 + 2 * i;
@@ -21,9 +25,9 @@ export function pdfFixture(pages: number, label: string): string {
   objects.push(`<< /Type /Pages /Kids [${kids}] /Count ${pages} >>`);
   for (let i = 0; i < pages; i += 1) {
     const bar = 20 + ((i * 13) % 500);
-    const content = `0 0 0 rg\n40 ${PDF_PAGE_HEIGHT - 240} 200 200 re\nf\n`
-      + `0.2 0.2 0.6 rg\n40 ${PDF_PAGE_HEIGHT - 300} ${bar} 30 re\nf\n`;
-    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PDF_PAGE_WIDTH} ${PDF_PAGE_HEIGHT}] `
+    const content = `0 0 0 rg\n40 ${size.height - 240} 200 200 re\nf\n`
+      + `0.2 0.2 0.6 rg\n40 ${size.height - 300} ${bar} 30 re\nf\n`;
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${size.width} ${size.height}] `
       + `/Resources << >> /Contents ${pageId(i) + 1} 0 R >>`);
     objects.push(`<< /Length ${content.length} >>\nstream\n${content}endstream`);
   }

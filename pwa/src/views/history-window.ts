@@ -1,11 +1,16 @@
 import { createHistorySpacer, historySpacerAdjustment } from './history-spacer.js';
 import { observeScrollSettlement, scrollInRange } from './scroll-settle.js';
+import { blockAtHeight, holdPlace } from '../hold-place.js';
+import { textZoomHolds } from './text-zoom.js';
 import type { HistoryDirection, HistoryGeometry, HistoryRow } from '../model/history.js';
 
 export function scheduleHistoryRetry(ms: number, fn: () => void): () => void {
   const timer = setTimeout(fn, ms);
   return () => clearTimeout(timer);
 }
+
+/** A tail scrolled to within this many pixels of its end counts as pinned. */
+export const EDGE_PX = 8;
 
 function scrollGeometry(tail: HTMLElement) {
   return { top: tail.scrollTop, viewport: tail.clientHeight, height: tail.scrollHeight };
@@ -166,15 +171,76 @@ export function preservesVisibleHistory(
 
 const panePositions = new WeakMap<HTMLElement, ReturnType<typeof createPanePosition>>();
 
+/** The pane's top edge inside its border, in client pixels. */
+function paneTop(tail: HTMLElement): number {
+  return tail.getBoundingClientRect().top + tail.clientTop;
+}
+
+const newestTop = (tail: HTMLElement) => Math.max(0, tail.scrollHeight - tail.clientHeight);
+
+/** What the pane showed at its top edge when it last came to rest: the text
+ *  block there and how far down it, whether it was at its newest, and its
+ *  width then. */
+interface PlaceNote { back: () => { dx: number; dy: number } | null; top: number; newest: boolean; width: number }
+
 function createPanePosition(tail: HTMLElement) {
-  let pin: { target: () => number; explicit: boolean } | null = null;
+  // A held write. `restore` marks the one a change of width asked for: a
+  // restore is pending exactly while that pin is held. `live`, on a reveal
+  // for a field, says whether that field still asks for it.
+  let pin: { target: () => number; explicit: boolean; restore: boolean; live?: () => boolean } | null = null;
+  let note: PlaceNote | null = null;
   let hasEarlier = false;
   let maintaining = false;
+  // How many times the reader has scrolled the pane toward older records.
+  let older = 0;
   let spacer: ReturnType<typeof createHistorySpacer> | undefined;
   const settledHandlers = new Set<() => void>();
-  const gate = observeScrollSettlement(tail, () => {
-    if (!gate.settled()) return;
-    if (pin && (!tail.isConnected || gate.write(pin.target()))) pin = null;
+  // Every change of the held pin goes through here. A restore that stops
+  // being held, however it stops, takes the note it restored with it, so the
+  // next note is taken at the width the pane has now.
+  const hold = (next: typeof pin) => {
+    if (pin?.restore && next !== pin) note = null;
+    pin = next;
+  };
+  // The held pin, once a reveal whose field was answered, removed or left
+  // is let go: it no longer outranks a follow request or a restore.
+  const held = () => {
+    if (pin?.live && !pin.live()) hold(null);
+    return pin;
+  };
+  // The held pin was written, or needs no write: a restore's new width gets
+  // its note at once, even if no settle follows.
+  const done = () => {
+    const restored = pin?.restore === true;
+    hold(null);
+    if (restored && tail.isConnected) notePlace();
+  };
+  const request = (next: NonNullable<typeof pin>) => {
+    hold(next);
+    const top = next.target();
+    if (tail.scrollTop === top || gate.write(top)) done();
+  };
+  function notePlace(): void {
+    if (pin?.restore) return;
+    const width = tail.clientWidth;
+    // A pane not drawn, or one a pinch is resizing, has no width to keep.
+    if (width === 0 || tail.clientHeight === 0 || textZoomHolds(tail)) return;
+    // A settle after the text re-wrapped and before the width change is
+    // seen would note the place the re-wrap moved to.
+    if (note && note.width !== width) return;
+    const top = paneTop(tail);
+    const block = blockAtHeight(tail, top);
+    note = {
+      back: block ? holdPlace(block, 0, top) : () => null,
+      top,
+      newest: tail.scrollHeight - tail.scrollTop - tail.clientHeight < EDGE_PX,
+      width,
+    };
+  }
+  const gate = observeScrollSettlement(tail, (settled) => {
+    if (!settled) return;
+    const current = held();
+    if (current && (!tail.isConnected || gate.write(current.target()))) done();
     for (const handler of settledHandlers) handler();
   });
   return {
@@ -195,16 +261,52 @@ function createPanePosition(tail: HTMLElement) {
       settledHandlers.add(handler);
       return () => settledHandlers.delete(handler);
     },
-    pin(target: () => number, explicit: boolean) {
-      if (pin?.explicit && !explicit) return;
-      const top = target();
-      pin = tail.scrollTop !== top && !gate.write(top) ? { target, explicit } : null;
+    pin(target: () => number, explicit: boolean, live?: () => boolean) {
+      // A follow request gives way to a jump the reader asked for and to a
+      // restore: both are already taking the pane where it should be.
+      const current = held();
+      if ((current?.explicit || current?.restore) && !explicit) return;
+      request({ target, explicit, restore: false, live });
     },
     cancelFollowPin() {
-      if (!pin?.explicit) pin = null;
+      if (pin && !pin.explicit && !pin.restore) hold(null);
+    },
+    /** The reader scrolled toward older records. */
+    movedOlder() { older += 1; },
+    readerOlder: () => older,
+    /** Take the note: the place at the pane's top edge, whether it is at its newest, its width.
+     * Does nothing while a restore is held, or when a note exists whose width is not the pane's. */
+    notePlace,
+    /** The pane's width changed: pin the newest if the note says so, else the noted place. The pin
+     * holds the note as it was at this call and is marked as a restore. */
+    restorePlace() {
+      if (!note) return;
+      // A jump the reader asked for wins over the place they were reading.
+      if (held()?.explicit) { note = null; return; }
+      // The pane was already on its way somewhere: it still goes there, now
+      // protected as a restore.
+      if (pin) { note = null; hold({ ...pin, restore: true }); return; }
+      const taken = note;
+      request({
+        target: taken.newest ? () => newestTop(tail)
+          // The noted place, at the pane's top edge as it is now. With the
+          // noted text gone there is no place: the position stays, which
+          // ends the restore with no write, and the pane notes afresh.
+          : () => {
+            const back = taken.back();
+            return back === null ? tail.scrollTop : tail.scrollTop + back.dy - (paneTop(tail) - taken.top);
+          },
+        explicit: false,
+        restore: true,
+      });
+    },
+    /** The reader began a new gesture on the pane: a held restore is dropped. */
+    cancelRestore() {
+      if (pin?.restore) hold(null);
     },
     close() {
-      pin = null;
+      hold(null);
+      note = null;
       settledHandlers.clear();
       gate.close();
       spacer?.close();
@@ -227,7 +329,26 @@ export function historyReserveNeedsPaint(tail: HTMLElement): boolean {
 }
 
 export function pinHistoryNewest(tail: HTMLElement, explicit = false): void {
-  panePosition(tail).pin(() => Math.max(0, tail.scrollHeight - tail.clientHeight), explicit);
+  panePosition(tail).pin(() => newestTop(tail), explicit);
+}
+
+/** Move a pane that has a position owner to `target` as a jump the reader
+ * asked for: the owner holds it until the pane settles, writes it then, and
+ * does not take the write for the reader scrolling. A bare `scrollTop` write
+ * is lost on a phone while a finger or a fling moves the pane. A move with
+ * `live` is held only while `live()` is true: once it is false the move is
+ * dropped unwritten, and a follow request takes its place. Returns null,
+ * doing nothing, for an element no history window observes; otherwise a
+ * reading of whether the reader has since scrolled the pane toward older
+ * records themselves. */
+export function moveHistoryPane(
+  pane: HTMLElement, target: () => number, live?: () => boolean,
+): (() => boolean) | null {
+  const position = panePositions.get(pane);
+  if (!position) return null;
+  position.pin(target, true, live);
+  const at = position.readerOlder();
+  return () => position.readerOlder() !== at;
 }
 
 export function historyReserveHeight(tail: HTMLElement): number {
@@ -287,13 +408,19 @@ export function observeHistoryWindow(
     bouncing = false;
     if (reader) {
       intent = geometry.top < top ? 'older' : 'newer';
-      if (intent === 'older') position.cancelFollowPin();
+      if (intent === 'older') {
+        position.cancelFollowPin();
+        position.movedOlder();
+      }
     }
     top = geometry.top;
     report(reader);
   };
   tail.addEventListener('scroll', scroll);
-  const markGesture = () => { blankAsked = false; };
+  // A new gesture is the reader moving on: a place held for a turn of the
+  // phone is no longer the one to go back to. A scroll is not one, since
+  // after a change of width it may be the re-wrap's own.
+  const markGesture = () => { blankAsked = false; position.cancelRestore(); };
   tail.addEventListener('touchstart', markGesture, { passive: true });
   tail.addEventListener('wheel', markGesture, { passive: true });
   const stopSettled = position.onSettled(() => {
@@ -308,9 +435,23 @@ export function observeHistoryWindow(
       if (first) position.write(tail.scrollTop + first.getBoundingClientRect().top
         - tail.getBoundingClientRect().top - tail.clientTop);
     }
+    position.notePlace();
   });
-  const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => report(false));
+  // A turn of the phone re-wraps the text: the place being read is put back
+  // at the top, or the newest kept at the end. A width a text-zoom pinch
+  // sets is the pinch's, and its own hold moves the text, so it is not taken
+  // for a turn. A pane not drawn has no width.
+  let width = tail.clientWidth;
+  const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+    const now = tail.clientWidth;
+    if (!textZoomHolds(tail) && now !== 0 && now !== width) {
+      width = now;
+      position.restorePlace();
+    }
+    report(false);
+  });
   resize?.observe(tail);
+  position.notePlace();
   return {
     deferPaint(draw: () => void) { deferredPaint = draw; },
     onSettled: position.onSettled,
@@ -327,6 +468,7 @@ export function observeHistoryWindow(
       const geometry = scrollGeometry(tail);
       if (scrollInRange(tail)) top = geometry.top;
       report(false);
+      position.notePlace();
     },
     close() {
       clear();

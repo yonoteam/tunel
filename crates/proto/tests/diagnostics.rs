@@ -130,12 +130,91 @@ fn each_rule_beyond_the_types_rejects_its_counterexample() {
             "seq": null, "part": null}),
         "an asked history carries none of them",
     );
-    rejects("touch", json!({"acted": null}), "end without acted");
-    rejects("touch", json!({"phase": "start"}), "start with acted");
+    rejects("touch-start", json!({"y": null}), "x without y");
+    accepts(
+        "touch-start",
+        json!({"x": null, "y": null}),
+        "a start from a build without coordinates",
+    );
+    accepts("touch-start", json!({}), "a start with its coordinates");
+    rejects(
+        "touch",
+        json!({"x": 38, "y": 85}),
+        "coordinates after the start",
+    );
+    rejects("touch-start", json!({"x": 10_000_001u32}), "x");
+    accepts(
+        "viewport",
+        json!({"page_top": null, "scroll_y": null, "layout_h": null}),
+        "the viewport shape of a build before this one",
+    );
+    rejects(
+        "viewport",
+        json!({"layout_h": null}),
+        "two of the three new viewport fields",
+    );
+    rejects(
+        "viewport",
+        json!({"layout_h": 10_000_001u32}),
+        "layout height",
+    );
+    rejects("viewport", json!({"scroll_y": -10_000_001i32}), "scroll");
+    rejects("viewport", json!({"page_top": 10_000_001}), "page top");
+    rejects("action", json!({"name": "forward"}), "an unknown action");
+    for outcome in [
+        "leave",
+        "save-then-leave",
+        "ignored-saving",
+        "conflict",
+        "guarded",
+    ] {
+        accepts(
+            "action-back-outcome",
+            json!({ "outcome": outcome }),
+            "a Back's outcome",
+        );
+    }
+    accepts(
+        "action-back-outcome",
+        json!({"outcome": null}),
+        "a Back from a build before outcomes",
+    );
+    rejects(
+        "action-back-outcome",
+        json!({"name": "send"}),
+        "an outcome on a handler that is not Back",
+    );
+    rejects(
+        "action-back-outcome",
+        json!({"outcome": "stayed"}),
+        "an unknown outcome",
+    );
+    rejects(
+        "touch",
+        json!({"acted": "yes"}),
+        "an acted of the wrong type",
+    );
+    rejects(
+        "touch",
+        json!({"phase": "start", "acted": false}),
+        "a start carrying acted",
+    );
+    accepts("touch", json!({"acted": true}), "an older end with acted");
+    accepts(
+        "touch",
+        json!({"phase": "cancel", "acted": false}),
+        "an older cancel with acted",
+    );
+    accepts("touch", json!({"acted": null}), "an end without acted");
+    accepts(
+        "touch",
+        json!({"phase": "cancel", "acted": null}),
+        "a cancel without acted",
+    );
     accepts(
         "touch",
         json!({"phase": "start", "acted": null}),
-        "start without acted",
+        "a start without acted",
     );
     for name in [
         "send",
@@ -185,6 +264,51 @@ fn each_rule_beyond_the_types_rejects_its_counterexample() {
         json!({"change": "ack", "code": null, "rtt_ms": 86_400_001u32}),
         "rtt range",
     );
+    rejects("link-timeout", json!({"code": 1006}), "code on a timeout");
+    rejects("link-timeout", json!({"rtt_ms": 5}), "rtt on a timeout");
+    rejects("pdf", json!({"zoom_pct": 99}), "pdf zoom low");
+    rejects("pdf", json!({"zoom_pct": 401}), "pdf zoom high");
+    rejects("pdf", json!({"page": null}), "drawn without a page");
+    rejects("pdf", json!({"ms": null}), "drawn without its time");
+    rejects("pdf", json!({"ms": 86_400_001u32}), "drawing time range");
+    rejects("pdf", json!({"width": 393}), "a width on drawn");
+    rejects(
+        "pdf",
+        json!({"canvas_mib": null}),
+        "drawn without its canvas memory",
+    );
+    rejects(
+        "pdf",
+        json!({"canvas_mib": 10_000_001}),
+        "canvas memory range",
+    );
+    rejects("pdf", json!({"change": "zoom"}), "a page and time on zoom");
+    accepts(
+        "pdf",
+        json!({"change": "zoom", "page": null, "ms": null, "canvas_mib": null}),
+        "zoom alone",
+    );
+    rejects(
+        "pdf-resize",
+        json!({"height": null}),
+        "resize without a height",
+    );
+    rejects(
+        "pdf-resize",
+        json!({"width": null}),
+        "resize without a width",
+    );
+    rejects(
+        "pdf-resize",
+        json!({"width": 10_000_001}),
+        "resize width range",
+    );
+    rejects("pdf-resize", json!({"page": 1}), "a page on resize");
+    rejects(
+        "pdf-resize",
+        json!({"canvas_mib": 10}),
+        "canvas memory on resize",
+    );
     rejects(
         "render",
         json!({"correction": 10_000_001}),
@@ -207,6 +331,173 @@ fn each_rule_beyond_the_types_rejects_its_counterexample() {
         json!({"category": "pdf", "pdf_stage": "fatal", "bundle": null, "line": null, "column": null}),
         "a pdf error",
     );
+}
+
+#[test]
+fn a_layout_sample_is_geometry_and_closed_names_only() {
+    accepts("layout", json!({}), "a layout with every field");
+    accepts(
+        "layout-minimal",
+        json!({}),
+        "a layout with only the required fields",
+    );
+    accepts(
+        "layout",
+        json!({"column": [-12, -400, 393, 793], "column_scroll": -3, "scroll_y": -61}),
+        "a rectangle above the viewport and an overscroll",
+    );
+    accepts(
+        "layout",
+        json!({"field": {"name": "data-editor-host", "rect": [16, 120, 2, 18],
+            "clip": [16, 120, 0, 0]}}),
+        "an editor caret clipped away",
+    );
+    accepts(
+        "layout-editor-no-caret",
+        json!({}),
+        "an editor field with no caret rectangle",
+    );
+    for moment in ["reveal", "revealed"] {
+        accepts(
+            "layout",
+            json!({ "moment": moment }),
+            "a sample at a reveal write",
+        );
+    }
+    rejects("layout", json!({"extra": 1}), "an unknown field");
+    rejects(
+        "layout",
+        json!({"field": {"name": "data-chat", "rect": [0, 0, 1, 1], "clip": [0, 0, 1, 1],
+            "text": "hello"}}),
+        "an unknown field on the focused field",
+    );
+    rejects(
+        "layout",
+        json!({"screen": "inbox"}),
+        "a screen outside the list",
+    );
+    rejects(
+        "layout",
+        json!({"moment": "later"}),
+        "a moment outside the list",
+    );
+    rejects(
+        "layout",
+        json!({"file_kind": "docx"}),
+        "a file kind outside the list",
+    );
+    for rect in ["column", "header", "back", "sheet"] {
+        rejects(
+            "layout",
+            json!({ rect: [0, 0, -1, 40] }),
+            "a negative width",
+        );
+        rejects(
+            "layout",
+            json!({ rect: [0, 0, 40, -1] }),
+            "a negative height",
+        );
+        rejects(
+            "layout",
+            json!({ rect: [0, 0, 10_000_001, 40] }),
+            "a width over range",
+        );
+        rejects(
+            "layout",
+            json!({ rect: [-10_000_001, 0, 4, 4] }),
+            "an x under range",
+        );
+        rejects("layout", json!({ rect: [0, 0, 4] }), "three numbers");
+        rejects("layout", json!({ rect: [0, 0, 4, 4.5] }), "a fraction");
+    }
+    rejects(
+        "layout",
+        json!({"field": {"name": "data-chat", "rect": [0, 0, -1, 1], "clip": [0, 0, 1, 1]}}),
+        "a negative field width",
+    );
+    rejects(
+        "layout",
+        json!({"field": {"name": "data-chat", "rect": [0, 0, 1, 1], "clip": [0, 0, 1, -1]}}),
+        "a negative clip height",
+    );
+    rejects(
+        "layout",
+        json!({"field": {"name": "chat", "rect": [0, 0, 1, 1], "clip": [0, 0, 1, 1]}}),
+        "a field name that is not a data- name",
+    );
+    rejects("layout", json!({"layout_w": -1}), "a negative layout width");
+    rejects(
+        "layout",
+        json!({"layout_h": 10_000_001u32}),
+        "a layout height over range",
+    );
+    rejects(
+        "layout",
+        json!({"vv_h": 10_000_001u32}),
+        "a visible height over range",
+    );
+    rejects("layout", json!({"vv_scale_pct": 9}), "a scale low");
+    rejects("layout", json!({"vv_scale_pct": 1001}), "a scale high");
+    rejects(
+        "layout",
+        json!({"scroll_y": 10_000_001}),
+        "a scroll over range",
+    );
+    rejects(
+        "layout",
+        json!({"column_scroll": -10_000_001}),
+        "a column scroll under range",
+    );
+    rejects("layout", json!({"t": 86_400_001u32}), "t over a day");
+    rejects(
+        "layout",
+        json!({"back_hit": "yes"}),
+        "a centre hit of the wrong type",
+    );
+    accepts(
+        "touch-sample",
+        json!({}),
+        "a touch sample that missed its control",
+    );
+    accepts(
+        "touch-sample",
+        json!({"hit": true}),
+        "a touch sample with hit",
+    );
+    rejects(
+        "touch-sample",
+        json!({"hit": null}),
+        "a touch sample without hit",
+    );
+    rejects(
+        "touch-sample",
+        json!({"control": "file-back"}),
+        "a control that is not a data- name",
+    );
+    rejects(
+        "touch-sample",
+        json!({"rect": [0, 0, -1, 4]}),
+        "a negative width",
+    );
+    rejects("touch-sample", json!({"x": 4}), "an unknown field");
+    rejects("touch-sample", json!({"t": 86_400_001u32}), "t over a day");
+}
+
+/// Each instrumented handler in the app names itself in an `action` event.
+#[test]
+fn every_handler_name_is_an_action() {
+    for name in [
+        "back",
+        "new-resident",
+        "send",
+        "stop",
+        "approval",
+        "deploy-submit",
+        "deploy-decline",
+        "root-submit",
+    ] {
+        accepts("action", json!({ "name": name }), "a handler's action name");
+    }
 }
 
 #[test]

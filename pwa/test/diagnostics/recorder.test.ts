@@ -1,6 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import {
-  diagnosticsMessage, DIAG_PHONE_BUFFER_BYTES, DIAG_PIECE_INTERVAL_MS, DIAG_RECORDING_MS, Recorder, type StoredDiagnostics,
+  diagnosticsMessage, DIAG_PHONE_BUFFER_BYTES, DIAG_PIECE_INTERVAL_MS, DIAG_RECORDING_MS, DIAG_RESUME_READ_MS, Recorder,
+  type StoredDiagnostics,
 } from '../../src/diagnostics/recorder.js';
 import { DIAG, DIAG_PIECE_FRAME_BYTES, type DiagPiece } from '../../src/diagnostics/schema.js';
 import { encodeClient } from '../../src/wire.js';
@@ -11,6 +12,7 @@ const makeEvent = (text: string) => DIAG.focus({ t: 0, field: 'data-chat', chang
 function rig(saved: StoredDiagnostics | null = null, pieceBytes?: number, bufferBytes?: number) {
   vi.useFakeTimers({ now: 1000 });
   let stored = saved;
+  let held: Promise<void> | undefined;
   let wallShift = 0;
   const sent: DiagPiece[] = [];
   const detach = vi.fn();
@@ -20,17 +22,23 @@ function rig(saved: StoredDiagnostics | null = null, pieceBytes?: number, buffer
     clock: () => Date.now(),
     send: vi.fn((piece: DiagPiece) => { sent.push(piece); return true; }),
     load: async () => stored,
-    save: async (value: StoredDiagnostics | null) => { stored = value; },
+    save: async (value: StoredDiagnostics | null) => { await held; stored = value; },
     later: (ms: number, fn: () => void) => {
       const timer = setTimeout(fn, ms);
       return () => clearTimeout(timer);
     },
-    randomHex32: () => recording,
+    randomHex32: vi.fn(() => recording),
     attach,
   };
   return {
     recorder: new Recorder(deps, pieceBytes, bufferBytes), deps, sent, attach, detach,
     stored: () => stored, jumpWall: (ms: number) => { wallShift += ms; },
+    /** Hold every later save until the returned function is called. */
+    holdSaves: () => {
+      let release!: () => void;
+      held = new Promise((resolve) => { release = resolve; });
+      return release;
+    },
   };
 }
 
@@ -61,7 +69,7 @@ test('a_restored_page_continues_its_segment', async () => {
   await recorder.boot();
   recorder.record(makeEvent('before pagehide'));
   vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
-  recorder.resumed();
+  await recorder.resumed();
   recorder.record(makeEvent('after pageshow'));
   vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
   expect(sent.map((piece) => [piece.segment, piece.piece])).toEqual([[4, 0], [4, 1]]);
@@ -88,6 +96,27 @@ test('a_piece_is_sent_every_interval_or_when_it_nears_the_frame_bound', async ()
   }
 });
 
+// Mutation: count an array or an object as a scalar again.
+test('a_piece_full_of_layout_samples_encodes_within_the_frame_bound', async () => {
+  const { recorder, sent } = rig();
+  recorder.linkUp();
+  await recorder.setOn(true);
+  const layout = DIAG.layout({
+    t: 0, moment: 'settled', layout_w: 393, layout_h: 793, vv_h: 396, vv_top: 0, vv_scale_pct: 100,
+    screen: 'file-edit', file_kind: 'tex', column: [0, -10_000_000, 393, 10_000_000],
+    header: [0, -10_000_000, 393, 10_000_000], back: [-10_000_000, -10_000_000, 60, 40], back_hit: true,
+    field: { name: 'data-rename-input', rect: [-10_000_000, -10_000_000, 10_000_000, 10_000_000],
+      clip: [-10_000_000, -10_000_000, 10_000_000, 10_000_000] },
+    sheet: [-10_000_000, -10_000_000, 10_000_000, 10_000_000], column_scroll: -10_000_000, scroll_y: -10_000_000,
+  });
+  for (let i = 0; i < 400; i++) recorder.record(layout);
+  vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
+  expect(sent.length).toBeGreaterThan(1);
+  for (const piece of sent) {
+    expect(encodeClient(diagnosticsMessage(piece, Date.now())).byteLength).toBeLessThanOrEqual(DIAG_PIECE_FRAME_BYTES);
+  }
+});
+
 test('while_the_link_is_down_held_bytes_never_pass_the_bound', async () => {
   const { recorder, sent } = rig(null, 2048, 6144);
   await recorder.setOn(true);
@@ -98,7 +127,7 @@ test('while_the_link_is_down_held_bytes_never_pass_the_bound', async () => {
   expect(sent).toHaveLength(0);
   recorder.linkUp();
   vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
-  expect(sent).toHaveLength(1);
+  expect(sent.length).toBeGreaterThan(0);
   const first = sent[0]!;
   expect(first.piece).toBeGreaterThan(0);
   const oldest = first.events[0];
@@ -108,22 +137,186 @@ test('while_the_link_is_down_held_bytes_never_pass_the_bound', async () => {
   expect(first.dropped).toEqual({ events: firstIndex, pieces: first.piece });
 });
 
-test('after_reconnect_the_backlog_drains_one_piece_per_interval', async () => {
-  const { recorder, sent } = rig(null, 2048, 6144);
+/** Each fills more than half of a 2048-byte piece, so the next one seals it. */
+const big = (word: string) => makeEvent(`${word}:${'x'.repeat(1200)}`);
+const words = (piece: DiagPiece) => piece.events.map((event) => (event.kind === 'focus'
+  ? event.text?.split(':')[0] : event.kind === 'lifecycle' ? event.change : event.kind));
+
+// Mutation: send one piece per tick.
+test('three sealed pieces go out on one tick', async () => {
+  const { recorder, sent } = rig(null, 2048, 16_384);
   await recorder.setOn(true);
-  for (const word of ['first', 'second', 'third']) {
-    recorder.record(makeEvent(word));
-    vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
-  }
+  for (const word of ['first', 'second', 'third', 'fourth']) recorder.record(big(word));
   recorder.linkUp();
   expect(sent).toHaveLength(0);
   vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
-  expect(sent).toMatchObject([{ piece: 0, events: [{ text: 'first' }] }]);
-  vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
-  expect(sent).toMatchObject([
-    { piece: 0, events: [{ text: 'first' }] },
-    { piece: 1, events: [{ text: 'second' }, { text: 'third' }] },
+  expect(sent.map((piece) => [piece.piece, words(piece)])).toEqual([
+    [0, ['first']], [1, ['second']], [2, ['third']],
   ]);
+});
+
+// A force-close after the app is hidden leaves no next tick to send on.
+test('recording a hidden lifecycle event sends it and everything pending at once', async () => {
+  const { recorder, sent } = rig(null, 2048, 16_384);
+  await recorder.setOn(true);
+  for (const word of ['first', 'second', 'third']) recorder.record(big(word));
+  recorder.linkUp();
+  recorder.record(DIAG.lifecycle({ t: 0, change: 'hidden' }));
+  expect(sent.map((piece) => [piece.piece, words(piece)])).toEqual([
+    [0, ['first']], [1, ['second']], [2, ['third', 'hidden']],
+  ]);
+  expect(recorder.bufferedBytes).toBe(0);
+  recorder.record(DIAG.lifecycle({ t: 0, change: 'pagehide' }));
+  expect(sent.map((piece) => [piece.piece, words(piece)]).at(-1)).toEqual([3, ['pagehide']]);
+  expect(sent.some((piece) => piece.last)).toBe(false);
+  expect(recorder.on).toBe(true);
+});
+
+test('an ordinary stop still ends with last: true', async () => {
+  const { recorder, sent } = rig(null, 2048, 16_384);
+  await recorder.setOn(true);
+  for (const word of ['first', 'second', 'third']) recorder.record(big(word));
+  recorder.linkUp();
+  await recorder.setOn(false);
+  expect(sent.map((piece) => [piece.piece, piece.last ?? false, words(piece)])).toEqual([
+    [0, false, ['first']], [1, false, ['second']], [2, true, ['third']],
+  ]);
+});
+
+/** Two app copies on one device share the stored recording, as two recorders on one store. */
+async function twoCopies() {
+  const r = rig(null, 2048, 6144);
+  const other = new Recorder(r.deps, 2048, 6144);
+  r.recorder.linkUp();
+  other.linkUp();
+  await r.recorder.setOn(true);
+  await other.boot();
+  expect(other.on).toBe(true);
+  return { ...r, a: r.recorder, b: other };
+}
+
+// Mutations: skip the re-read; quiet stop through stop().
+test('a copy whose recording was switched off elsewhere stops on resume, sends nothing and writes nothing', async () => {
+  const { a, b, sent, stored } = await twoCopies();
+  await a.setOn(false);
+  expect(stored()).toBeNull();
+  const fromA = sent.length;
+  b.record(makeEvent('kept by the second copy'));
+  await b.resumed();
+  expect(b.on).toBe(false);
+  vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS);
+  expect(sent).toHaveLength(fromA);
+  expect(stored()).toBeNull();
+  expect(b.bufferedBytes).toBe(0);
+});
+
+test('a copy whose stored recording is another id stops without erasing it', async () => {
+  const { a, b, deps, sent, stored } = await twoCopies();
+  await a.setOn(false);
+  const newer = '2'.repeat(32);
+  deps.randomHex32.mockReturnValueOnce(newer);
+  await a.setOn(true);
+  const before = stored();
+  expect(before?.recording).toBe(newer);
+  const fromA = sent.length;
+  await b.resumed();
+  expect(b.on).toBe(false);
+  expect(a.on).toBe(true);
+  expect(sent).toHaveLength(fromA);
+  expect(stored()).toEqual(before);
+});
+
+// Mutation: re-read without awaiting the save.
+test('a resume racing a new local start keeps recording', async () => {
+  const { recorder, holdSaves, stored } = rig();
+  const release = holdSaves();
+  const started = recorder.setOn(true);
+  const resumed = recorder.resumed();
+  release();
+  await Promise.all([started, resumed]);
+  expect(recorder.on).toBe(true);
+  expect(stored()?.recording).toBe(recording);
+});
+
+// Mutation: drop the check that this copy's own save succeeded.
+test('a copy whose own save failed keeps recording on resume', async () => {
+  const { recorder, deps, stored } = rig();
+  deps.save = async () => { throw new Error('test storage failure'); };
+  recorder.linkUp();
+  await recorder.setOn(true);
+  expect(stored()).toBeNull();
+  await recorder.resumed();
+  expect(recorder.on).toBe(true);
+});
+
+// Mutation: remove the hold on sends while a resume decides.
+test('a tick during a resume sends nothing from a copy switched off elsewhere', async () => {
+  const { a, b, sent } = await twoCopies();
+  await a.setOn(false);
+  const fromA = sent.length;
+  b.record(makeEvent('kept by the second copy'));
+  vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS - 1);
+  const resumed = b.resumed();
+  vi.advanceTimersByTime(1);
+  await resumed;
+  expect(b.on).toBe(false);
+  expect(sent).toHaveLength(fromA);
+});
+
+// Mutation: do not send held pieces when the resume keeps recording.
+test('a copy that keeps recording sends what a tick held during its resume', async () => {
+  const { recorder, sent } = rig();
+  recorder.linkUp();
+  await recorder.setOn(true);
+  recorder.record(makeEvent('held'));
+  vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS - 1);
+  const resumed = recorder.resumed();
+  vi.advanceTimersByTime(1);
+  expect(sent).toEqual([]);
+  await resumed;
+  expect(recorder.on).toBe(true);
+  expect(sent).toMatchObject([{ piece: 0, events: [{ text: 'held' }] }]);
+});
+
+// Mutation: no deadline on the resume's hold.
+test('a resume whose storage read never answers keeps sending', async () => {
+  const { recorder, deps, sent } = rig();
+  recorder.linkUp();
+  await recorder.setOn(true);
+  deps.load = () => new Promise<never>(() => {});
+  recorder.record(makeEvent('held'));
+  vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS - 1);
+  void recorder.resumed();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(sent).toEqual([]);
+  await vi.advanceTimersByTimeAsync(DIAG_RESUME_READ_MS);
+  expect(sent).toMatchObject([{ piece: 0, events: [{ text: 'held' }] }]);
+  recorder.record(makeEvent('later'));
+  await vi.advanceTimersByTimeAsync(DIAG_PIECE_INTERVAL_MS);
+  expect(sent).toMatchObject([{ events: [{ text: 'held' }] }, { events: [{ text: 'later' }] }]);
+  expect(recorder.on).toBe(true);
+});
+
+// Mutation: ignore an answer that comes after the deadline.
+test('a late answer that the recording was switched off still stops the copy', async () => {
+  const { recorder, deps, sent } = rig();
+  recorder.linkUp();
+  await recorder.setOn(true);
+  let answer!: (value: StoredDiagnostics | null) => void;
+  deps.load = () => new Promise((resolve) => { answer = resolve; });
+  recorder.record(makeEvent('held'));
+  vi.advanceTimersByTime(DIAG_PIECE_INTERVAL_MS - 1);
+  const resumed = recorder.resumed();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(sent).toEqual([]);
+  await vi.advanceTimersByTimeAsync(DIAG_RESUME_READ_MS);
+  expect(sent).toMatchObject([{ piece: 0, events: [{ text: 'held' }] }]);
+  answer(null);
+  await resumed;
+  expect(recorder.on).toBe(false);
+  recorder.record(makeEvent('after the stop'));
+  await vi.advanceTimersByTimeAsync(2 * DIAG_PIECE_INTERVAL_MS);
+  expect(sent).toHaveLength(1);
 });
 
 test('switching_off_after_an_outage_fits_the_admission_burst_and_preserves_last', async () => {

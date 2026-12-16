@@ -249,7 +249,7 @@ test('the answer draws the document in the app, and the view never leaves it', a
     expect(root.querySelector('[data-preview-shell]')).not.toBeNull();
     const frame = root.querySelector('iframe[data-pdf-frame]') as HTMLIFrameElement;
     expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
-    expect(Array.from(root.querySelectorAll('.filesnav button, .filesnav input, .filesnav a'))
+    expect(Array.from(root.querySelectorAll('[data-session-top] button, [data-session-top] input, [data-session-top] a'))
       .map((c) => c.getAttribute('data-preview-back') !== null)).toEqual([true]);
     expect(root.querySelector('[data-scripts-switch]')).toBeNull();
     expect(mocks.previews).toHaveLength(1);

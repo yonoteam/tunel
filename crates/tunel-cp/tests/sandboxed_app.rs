@@ -38,7 +38,7 @@ fn require_userns() {
 /// The helper creates scratch outside `/tmp`, which private tmp hides from the
 /// unit.
 fn scratch() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/sa");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/sa");
     std::fs::create_dir_all(&root).unwrap();
     tempfile::Builder::new()
         .prefix("")

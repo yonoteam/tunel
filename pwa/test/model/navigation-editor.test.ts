@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import {
   initialNavigation, openFiles, fileListing, openSession, openFile, appOpenSent, editorWindow,
-  editorHashed, leaveEditor, fileWrite, fileBack, showRendered, listDir, resolveConflict,
+  editorHashed, leaveEditor, backOutcome, fileWrite, fileBack, showRendered, listDir, resolveConflict,
   fileWindow, editorListing, openPath, readUnanswered, type EditedReport, type FileWindowEvent,
 } from '../../src/model/navigation.js';
 import { draftKey, utf8Bytes } from '../../src/model/editor-doc.js';
@@ -579,4 +579,55 @@ test('a typed path naming a link opens the editor under the typed name, from the
   expect(t.state.editor).toMatchObject({ path: 'TOP.md', from: { kind: 'listing', folder: '' }, loaded: '# Top\n', complete: true });
   expect(t.state.rendered).toBe(true);
   expect(t.state.files?.file).toBeUndefined();
+});
+
+/* What a Back does, as the recorder names it. `backOutcome` decides from the
+ * same inputs `leaveEditor` does, so the name is the decision itself. */
+
+function shownEditor(sha?: string): NavigationState {
+  return land(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state,
+    'docs/a.md', 'aaa', sha);
+}
+const BACK = { kind: 'back' } as const;
+
+test('Back on a clean editor leaves, and on an edited whole file saves first', () => {
+  const s = shownEditor();
+  expect(backOutcome(s, BACK, clean)).toBe('leave');
+  expect(backOutcome(s, BACK, edited('aaab'))).toBe('save-then-leave');
+});
+
+test('Back decides from the immediate report, never from the throttled dirty flag', () => {
+  const s = shownEditor();
+  expect(s.editor?.dirty).toBeUndefined();
+  expect(backOutcome(s, BACK, edited('aaab'))).toBe('save-then-leave');
+  const flagged: NavigationState = { ...s, editor: { ...s.editor!, dirty: true } };
+  expect(backOutcome(flagged, BACK, clean)).toBe('leave');
+});
+
+test('Back with an edit that cannot be saved leaves and keeps the draft', () => {
+  const s = shownEditor();
+  expect(backOutcome(s, BACK, { dirty: true, text: 'aaab', save: null })).toBe('leave');
+  const loading = editorWindow(showRendered(openFile(listing(), M, 'docs/a.md', { kind: 'listing', folder: 'docs' }, { screen: 'screen1' }).state, false).state,
+    win('docs/a.md', 'aa', 0, 9)).state;
+  expect(backOutcome(loading, BACK, { dirty: true, text: 'xaa', save: null })).toBe('leave');
+});
+
+test('Back again while the save runs is ignored, and with the conflict sheet open names the conflict', () => {
+  const saving = fileBack(shownEditor('h0'), edited('aaab')).state;
+  expect(backOutcome(saving, BACK, edited('aaab'))).toBe('ignored-saving');
+  const conflict = fileWrite(saving, { kind: 'file-write', modelId: M, path: 'docs/a.md', uploadId: 'up1', part: 0, outcome: 'changed', sha256: 'disk' }).state;
+  expect(backOutcome(conflict, BACK, edited('aaab'))).toBe('conflict');
+});
+
+test('the other guards of a leave are named guarded', () => {
+  const s = shownEditor();
+  // A shown editor that gave no report.
+  expect(backOutcome(s, BACK)).toBe('guarded');
+  // A leave that stays on the file with nothing it can save.
+  expect(backOutcome(s, { kind: 'stay' }, clean)).toBe('guarded');
+});
+
+test('Back on a screen with no editor leaves', () => {
+  expect(backOutcome(listing(), BACK)).toBe('leave');
+  expect(backOutcome(initialNavigation, BACK)).toBe('leave');
 });

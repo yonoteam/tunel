@@ -63,8 +63,8 @@ const opened = stopsAppsAfterEach();
  * permission failure at startup followed by success during a user gesture.
  * Without these APIs, jsdom also covers browsers with no push support.
  */
-function pushEnv(): { attempts: number; refuse: boolean } {
-  const env = { attempts: 0, refuse: false };
+function pushEnv(): { attempts: number; refuse: boolean; gate: Promise<void> } {
+  const env = { attempts: 0, refuse: false, gate: Promise.resolve() };
   const registration = {
     pushManager: {
       getSubscription: async () => {
@@ -76,7 +76,7 @@ function pushEnv(): { attempts: number; refuse: boolean } {
   };
   Object.defineProperty(navigator, 'serviceWorker', {
     configurable: true,
-    value: { register: async () => { env.attempts++; return registration; } },
+    value: { register: async () => { env.attempts++; await env.gate; return registration; } },
   });
   Object.defineProperty(window, 'PushManager', { configurable: true, value: class {} });
   return env;
@@ -84,6 +84,22 @@ function pushEnv(): { attempts: number; refuse: boolean } {
 
 async function settle(ticks = 20): Promise<void> {
   for (let i = 0; i < ticks; i++) await Promise.resolve();
+}
+
+/** The connection reports a state change, then the scheduled render runs. */
+function linkIs(state: 'live' | 'reconnecting'): void {
+  mocks.onCb!({ kind: 'status', state });
+  vi.runAllTimers();
+}
+
+/** Draw the last projected landing with the real renderer, which owns the alerts
+ * message, and say whether that message is on screen. */
+async function alertsMessageShown(): Promise<boolean> {
+  const actual = await vi.importActual<typeof import('../src/views/workspaces.js')>('../src/views/workspaces.js');
+  const call = mocks.renderWorkspaces.mock.calls.at(-1)!;
+  const root = document.createElement('div');
+  actual.renderWorkspaces(root, call[1], call[2], call[3]);
+  return root.querySelector('[data-alerts-blocked]') !== null;
 }
 
 /** Cache before emitting, matching connection order, then run the scheduled render.
@@ -237,6 +253,8 @@ test('a bell turned on establishes the subscription a first run could not', asyn
   const push = pushEnv();
   push.refuse = true;
   const { h } = await openApp();
+  linkIs('live');
+  await settle();
   expect(push.attempts).toBe(1);
   expect(mocks.pushedToServer).toEqual([]);
 
@@ -250,6 +268,8 @@ test('a bell turned on establishes the subscription a first run could not', asyn
 test('a bell turned on again leaves a subscription that already took alone', async () => {
   const push = pushEnv();
   const { h } = await openApp();
+  linkIs('live');
+  await settle();
   expect(push.attempts).toBe(1);
   h.onSetNotify('m1', true);
   h.onSetNotify('m2', true);
@@ -262,6 +282,8 @@ test('a bell turned off never reaches for a subscription', async () => {
   const push = pushEnv();
   push.refuse = true;
   const { h } = await openApp();
+  linkIs('live');
+  await settle();
   expect(push.attempts).toBe(1);
   h.onSetNotify('m1', false);
   await settle();
@@ -296,6 +318,8 @@ test('the browser answering the tap reaches the screen on its own', async () => 
   const push = pushEnv();
   push.refuse = true;
   const { h } = await openApp();
+  linkIs('live');
+  await settle();
   expect(lastRender().list.canReceiveAlerts).toBe(false);
 
   push.refuse = false;
@@ -303,6 +327,65 @@ test('the browser answering the tap reaches the screen on its own', async () => 
   h.onSetNotify('m1', true);
   await settle();
   expect(mocks.renderWorkspaces.mock.calls.length).toBeGreaterThan(before);
+  expect(lastRender().list.canReceiveAlerts).toBe(true);
+});
+
+// Reopening the app runs before the link is live. Setting push up then could not reach
+// the server and used to leave "Alerts are off" on screen with notifications allowed.
+test('push setup waits for the link and no alerts message shows meanwhile', async () => {
+  const push = pushEnv();
+  const { cache } = await openApp();
+  deliver(cache, notifyStateFrame(['m1']));
+  await settle();
+  expect([...lastRender().list.notify]).toEqual(['m1']);
+  expect(await alertsMessageShown()).toBe(false);
+  expect(mocks.pushedToServer).toEqual([]);
+  expect(push.attempts).toBe(0);
+
+  linkIs('live');
+  await settle();
+  expect(mocks.pushedToServer).toHaveLength(1);
+  expect(await alertsMessageShown()).toBe(false);
+});
+
+test('a failed setup shows the message and a later live link retries it', async () => {
+  const push = pushEnv();
+  push.refuse = true;
+  const { cache } = await openApp();
+  deliver(cache, notifyStateFrame(['m1']));
+  linkIs('live');
+  await settle();
+  expect(push.attempts).toBe(1);
+  expect(await alertsMessageShown()).toBe(true);
+
+  push.refuse = false;
+  linkIs('reconnecting');
+  linkIs('live');
+  await settle();
+  expect(push.attempts).toBe(2);
+  expect(mocks.pushedToServer).toHaveLength(1);
+  expect(await alertsMessageShown()).toBe(false);
+});
+
+// The link going live and a bell tap can both ask for setup before either finishes.
+// One setup serves both, and its answer lands on the state as it is when the answer
+// comes, so a set the server sent meanwhile is not rolled back.
+test('a bell tap and a live link at once run push setup once', async () => {
+  const push = pushEnv();
+  let release!: () => void;
+  push.gate = new Promise<void>((resolve) => { release = resolve; });
+  const { h, cache } = await openApp();
+  linkIs('live');
+  h.onSetNotify('m1', true);
+  await settle();
+  deliver(cache, notifyStateFrame(['m1']));
+  expect([...lastRender().list.notify]).toEqual(['m1']);
+
+  release();
+  await settle();
+  expect(push.attempts).toBe(1);
+  expect(mocks.pushedToServer).toHaveLength(1);
+  expect([...lastRender().list.notify]).toEqual(['m1']);
   expect(lastRender().list.canReceiveAlerts).toBe(true);
 });
 

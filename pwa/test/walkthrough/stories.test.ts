@@ -94,6 +94,13 @@ runIf('a message to a running session is answered', async () => {
     await phone.until('the session screen is open', () => phone.$('[data-chat]'));
 
     await phone.untilTakesMessages(modelId);
+    const message = phone.$('[data-chat]')!;
+    expect(message.matches('textarea#chat-message[name="chat-message"]')).toBe(true);
+    expect(message.getAttribute('autocomplete')).toBe('off');
+    expect(message.getAttribute('inputmode')).toBe('text');
+    expect(message.getAttribute('autocorrect')).toBe('on');
+    expect(message.getAttribute('autocapitalize')).toBe('sentences');
+    expect(message.getAttribute('spellcheck')).toBe('true');
     phone.typeInto('[data-chat]', 'are you there');
     phone.slide('[data-send]');
     await phone.until('the model answers', () => phone.screen().includes('echo: are you there'), 15000);

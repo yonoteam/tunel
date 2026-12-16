@@ -176,6 +176,20 @@ runIf('editor-conflict-keeps-disk: a resident write between open and leave raise
   });
 }, 120000);
 
+runIf('editor-tex-wraps: a .tex file opens in the editor and wraps its long lines like Markdown', async () => {
+  await story('editor-tex-wraps', async (stack) => {
+    seed(stack, 'zeta', { 'paper.tex': '\\section{Intro}\n' + 'a long sentence of prose '.repeat(12) + '\n' });
+    const modelId = await stack.startResident('zeta');
+    const phone = new Phone(stack);
+    await phone.open();
+    await openTheFiles(phone, modelId);
+    await tapEntry(phone, 'paper.tex');
+    await editorWith(phone, modelId, 'paper.tex', '\\section{Intro}\n' + 'a long sentence of prose '.repeat(12) + '\n');
+    expect(phone.$('[data-editor-host] .cm-content.cm-lineWrapping')).toBeTruthy();
+    expect(phone.$('[data-editor-host] .cm-content[data-scrolls-x]')).toBeNull();
+  });
+}, 120000);
+
 runIf('editor-markdown-app-switch: Markdown opens rendered, App off edits it, and the saved text is what is rendered', async () => {
   await story('editor-markdown-app-switch', async (stack) => {
     const dir = seed(stack, 'epsilon', {

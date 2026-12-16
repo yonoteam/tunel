@@ -44,7 +44,7 @@ static SEQ: AtomicUsize = AtomicUsize::new(0);
 impl Fx {
     fn new(label: &str) -> Fx {
         require_userns();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/tunel-sandbox-tests");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/t/tunel-sandbox-tests");
         fs::create_dir_all(&root).expect("create tmp/tunel-sandbox-tests");
         // Policy paths and `WorkingDirectory=` reject `..` components.
         let root = root

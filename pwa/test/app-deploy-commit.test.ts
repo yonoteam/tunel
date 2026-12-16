@@ -19,6 +19,7 @@ vi.mock('../src/conn.js', () => ({
   Conn: class {
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
+    retryNow(): void {}
     subscribe(): void {}
     setPushSubscription(): void {}
     sendDeployCommit(requestId: string): boolean { mocks.commits.push(requestId); return true; }

@@ -6,7 +6,7 @@
 import { test, expect, afterEach } from 'vitest';
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { deviceStory, deviceReady, teardownLiveDeviceStory } from './screen.js';
+import { deviceStory, deviceReady, teardownLiveDeviceStory, DEVICE_OUTPUT_ROOT } from './screen.js';
 
 afterEach(async () => { await teardownLiveDeviceStory(); });
 
@@ -84,7 +84,7 @@ runIf(`a live ${harness} parent's sub-agents reach the phone apart from it`, asy
     if (parentReplies.length > 0) findings.push(`a child's reply reached the parent: ${parentReplies[0]!.slice(0, 200)}`);
     seen.childChannels = readdirSync(path.join(stack.dir, 'traces')).filter((f) => f.startsWith('trace%2Fnative-')).length;
 
-    const out = path.resolve(stack.dir, '..', '..', '..', 'device', `subagent-smoke-${harness}`);
+    const out = path.join(DEVICE_OUTPUT_ROOT, `subagent-smoke-${harness}`);
     mkdirSync(out, { recursive: true });
     writeFileSync(path.join(out, 'smoke-report.json'), `${JSON.stringify({ ...seen, findings, stack: stack.dir }, null, 2)}\n`);
     expect(findings).toEqual([]);

@@ -261,7 +261,7 @@ fn queued_executing_and_terminal_states_reload_with_literal_values() {
 #[test]
 fn a_reserved_child_can_be_refused_before_the_launcher_may_have_started() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tmp/spawn-store-bound")
+        .join("../../tmp/t/spawn-store-bound")
         .join(run_id("reserved-refusal"));
     std::fs::create_dir_all(&dir).unwrap();
     let mut store = SpawnStore::open(&dir).unwrap();
@@ -293,7 +293,7 @@ fn a_reserved_child_can_be_refused_before_the_launcher_may_have_started() {
 #[test]
 fn terminal_outcome_notice_is_owed_until_a_successful_delivery_ack() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tmp/spawn-store-bound")
+        .join("../../tmp/t/spawn-store-bound")
         .join(run_id("notice-outbox"));
     std::fs::create_dir_all(&dir).unwrap();
     let operation_id = {
@@ -358,7 +358,7 @@ fn terminal_outcome_notice_is_owed_until_a_successful_delivery_ack() {
 #[test]
 fn dispatching_notice_replays_by_stable_operation_id_after_restart() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tmp/spawn-store-bound")
+        .join("../../tmp/t/spawn-store-bound")
         .join(run_id("notice-dispatching"));
     std::fs::create_dir_all(&dir).unwrap();
     let operation_id = {

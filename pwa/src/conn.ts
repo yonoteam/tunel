@@ -444,6 +444,11 @@ export class Conn {
   private pairedState: PairedState | null = null;
   private disposed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The transport of the resume handshake in flight, and its number. An
+   *  attempt that is no longer the newest neither goes live nor retries. */
+  private attempting: Transport | null = null;
+  private attemptNo = 0;
+  private handshakeTimeoutMs: number;
   private readonly backoffStart = 500;
   private readonly backoffCap = 15000;
   private backoffMs = 500;
@@ -453,7 +458,7 @@ export class Conn {
   constructor(opts: {
     keys: DeviceKeys; cache: TraceCache; connect: () => Transport;
     diagnosticsLink?: (link: Omit<LinkEvent, 'kind' | 't'>) => void;
-    now?: () => number; heartbeatTimeoutMs?: number; stopAckTimeoutMs?: number;
+    now?: () => number; heartbeatTimeoutMs?: number; handshakeTimeoutMs?: number; stopAckTimeoutMs?: number;
     compactAckTimeoutMs?: number;
     harnessModelAckTimeoutMs?: number;
     launchAckTimeoutMs?: number; approvalAckTimeoutMs?: number;
@@ -473,6 +478,11 @@ export class Conn {
     this.diagnosticsLink = opts.diagnosticsLink;
     this.now = opts.now ?? (() => Date.now());
     this.heartbeatTimeoutMs = opts.heartbeatTimeoutMs ?? 8000;
+    // A phone can hold a socket open with no answer and no close, for
+    // example while it brings its network back after a launch. Past this
+    // the attempt is given up and retried, rather than showing Connecting
+    // for as long as the phone holds it.
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     // Outlast server termination confirmation and an interrupt's relaunch
     // budget. Otherwise the phone could report an unconfirmed kill while
     // the server is still completing it.
@@ -627,47 +637,91 @@ export class Conn {
     return paired;
   }
 
+  /** Connect with the stored pairing. Settles once live, or once the first
+   *  attempt failed and a retry is scheduled: the app goes on drawing, and
+   *  the retries carry on with growing backoff until one goes live. */
   async resume(state: PairedState): Promise<void> {
     this.pairedState = state;
+    await this.attempt(state);
+  }
+
+  /** Try again at once if not live: give up a handshake in flight and any
+   *  backoff wait. For the app's return to the screen, when a phone that
+   *  held a socket while away may never answer on it. */
+  retryNow(): void {
+    if (this.disposed || !this.pairedState || this.transport) return;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    this.backoffMs = this.backoffStart;
+    void this.attempt(this.pairedState);
+  }
+
+  private attempt(state: PairedState): Promise<void> {
+    const no = ++this.attemptNo;
+    this.attempting?.close();
+    return this.handshake(state, no).catch(() => {
+      if (this.disposed || no !== this.attemptNo) return;
+      this.backoffMs = Math.min(this.backoffMs * 2, this.backoffCap);
+      this.scheduleReconnect();
+    });
+  }
+
+  private async handshake(state: PairedState, no: number): Promise<void> {
     this.emit({ kind: 'status', state: 'connecting' });
+    this.noteDiagnosticLink({ change: 'attempt' });
     const t = this.connect();
+    this.attempting = t;
     const hs = new IKInitiator(this.keys.noisePriv, fromHex(state.serverPubHex));
     let established = false;
     let handshakeSent = this.now();
     let handshakeRtt = 0;
-    await new Promise<void>((resolve, reject) => {
-      t.onBinary((b) => {
-        try {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        // The first attempt after a return to the app gives up quickly, since a
+        // socket the phone held while away rarely answers; the deadline grows
+        // with the backoff so a slow network is not cut off at every retry.
+        deadline = setTimeout(() => {
+          if (no === this.attemptNo) this.noteDiagnosticLink({ change: 'timeout' });
+          reject(new Error('no answer to the resume handshake'));
+          t.close();
+        }, Math.min(this.handshakeTimeoutMs, Math.max(2000, 4 * this.backoffMs)));
+        t.onBinary((b) => {
+          try {
+            if (!established) {
+              if (no !== this.attemptNo || this.disposed) throw new Error('a newer attempt replaced this one');
+              hs.readMsg2(b);
+              this.session = hs.intoSession();
+              this.transport = t;
+              established = true;
+              handshakeRtt = Math.max(0, Math.round(this.now() - handshakeSent));
+              resolve();
+            } else {
+              this.onTransport(b);
+            }
+          } catch (e) { reject(e as Error); }
+        });
+        // Reject pre-handshake closure so `scheduleReconnect` doubles backoff
+        // and retries while the server remains down. A post-handshake closure
+        // starts the reconnect loop instead.
+        t.onClose((code) => {
           if (!established) {
-            hs.readMsg2(b);
-            this.session = hs.intoSession();
-            this.transport = t;
-            established = true;
-            handshakeRtt = Math.max(0, Math.round(this.now() - handshakeSent));
-            resolve();
+            reject(new Error('closed during resume handshake'));
           } else {
-            this.onTransport(b);
+            this.noteDiagnosticLink({
+              change: 'closed', ...(code !== undefined && code >= 1000 && code <= 4999 ? { code } : {}),
+            });
+            this.emit({ kind: 'status', state: 'reconnecting' });
+            this.scheduleReconnect();
           }
-        } catch (e) { reject(e as Error); }
+        });
+        t.send(encodeHello('resume'));
+        handshakeSent = this.now();
+        t.send(hs.writeMsg1());
       });
-      // Reject pre-handshake closure so `scheduleReconnect` doubles backoff
-      // and retries while the server remains down. A post-handshake closure
-      // starts the reconnect loop instead.
-      t.onClose((code) => {
-        if (!established) {
-          reject(new Error('closed during resume handshake'));
-        } else {
-          this.noteDiagnosticLink({
-            change: 'closed', ...(code !== undefined && code >= 1000 && code <= 4999 ? { code } : {}),
-          });
-          this.emit({ kind: 'status', state: 'reconnecting' });
-          this.scheduleReconnect();
-        }
-      });
-      t.send(encodeHello('resume'));
-      handshakeSent = this.now();
-      t.send(hs.writeMsg1());
-    });
+    } finally {
+      clearTimeout(deadline);
+      if (this.attempting === t) this.attempting = null;
+    }
     this.backoffMs = this.backoffStart;
     this.resubscribeAll();
     this.emit({ kind: 'status', state: 'live' });
@@ -730,10 +784,7 @@ export class Conn {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.disposed || !this.pairedState) return;
-      this.resume(this.pairedState).catch(() => {
-        this.backoffMs = Math.min(this.backoffMs * 2, this.backoffCap);
-        this.scheduleReconnect();
-      });
+      void this.attempt(this.pairedState);
     }, this.backoffMs);
   }
 
@@ -1628,6 +1679,7 @@ export class Conn {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     this.pairingTransport?.close();
     this.pairingTransport = null;
+    this.attempting?.close();
     this.transport?.close();
   }
 }

@@ -7,12 +7,14 @@
 # scope without writing into the enclosing gate's log. Nested-run tests set
 # TUNEL_RUN_HOLDER explicitly. Skip scope assertions without a user manager.
 #
-# Reuse scratch under tmp/run-test/ on subsequent runs without removing it.
+# Scratch lives under tmp/t/run-test/, which scripts/run.sh empties at the
+# start of a run and after a run that passed. Run directly, the script reuses
+# what an earlier run left there.
 
 set -uo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-scratch="$repo_root/tmp/run-test"
+scratch="$repo_root/tmp/t/run-test"
 mkdir -p "$scratch"
 
 failures=0
@@ -678,8 +680,8 @@ t_begin "a writer's dd before its exec is not counted as a worker"
 cat >"$scratch/load-constructed.census" <<'EOF'
 bash 100 99 bash -c load_driver
 tunel-run-load-cpu 101 100 tunel-run-load-cpu -c echo
-tunel-run-load-io 102 100 tunel-run-load-io -c trap tunel-run-load-io /x/tmp/run-load/io-0
-tunel-run-load-io 103 102 tunel-run-load-io -c trap tunel-run-load-io /x/tmp/run-load/io-0
+tunel-run-load-io 102 100 tunel-run-load-io -c trap tunel-run-load-io /x/tmp/t/run-load/io-0
+tunel-run-load-io 103 102 tunel-run-load-io -c trap tunel-run-load-io /x/tmp/t/run-load/io-0
 bash 104 100 bash -c census
 EOF
 t_equal 'io workers' 102 "$(load_workers tunel-run-load-io "$scratch/load-constructed.census" | awk '{ print $2 }')"
@@ -695,7 +697,7 @@ if have_user_manager; then
     t_equal 'exit' 0 "$?" || cat "$scratch/load-workers.out" >&2
     t_equal 'cpu workers' 2 "$(load_workers tunel-run-load-cpu "$census" | wc -l)" || cat "$census" >&2
     t_equal 'io workers' 1 "$(load_workers tunel-run-load-io "$census" | wc -l)" || cat "$census" >&2
-    t_equal 'the io worker writes under tmp/run-load/' "$repo/tmp/run-load/io-0" \
+    t_equal 'the io worker writes under tmp/t/run-load/' "$repo/tmp/t/run-load/io-0" \
         "$(load_workers tunel-run-load-io "$census" | awk '{ print $NF }')"
 else
     t_skip "$current" 'no user manager'
@@ -722,6 +724,47 @@ if have_user_manager; then
     t_equal 'left_behind:' '' "$(field "$(log_of "$scratch/load-stops.err")" left_behind)"
 else
     t_skip "$current" 'no user manager'
+fi
+
+t_begin 'the io writer exits on TERM even when TERM lands as its dd is reaped'
+# The writer text is read out of run.sh. A stand-in dd names its writer on a
+# fifo and exits at once, and TERM is sent on that signal. A spinning writer
+# is bounded by head (SIGPIPE once head has taken its bytes) when it prints,
+# and by timeout -s KILL when it spins silently.
+writer_dd="$scratch/writer-dd"
+mkdir -p "$writer_dd"
+cat >"$writer_dd/dd" <<'EOF'
+#!/bin/sh
+echo "$PPID" >"$TUNEL_TEST_DD_TICK"
+EOF
+chmod +x "$writer_dd/dd"
+eval "$(sed -n "/^    local writer='trap/,/^done'\$/p" "$repo_root/scripts/run.sh" | sed 's/^    local //')"
+if [[ ${writer:-} != trap* ]]; then
+    t_fail 'no writer text found in scripts/run.sh'
+else
+    export TUNEL_TEST_DD_TICK="$scratch/writer-tick"
+    writer_out="$scratch/writer.out"
+    [[ -p $TUNEL_TEST_DD_TICK ]] || mkfifo "$TUNEL_TEST_DD_TICK"
+    exec 4<>"$TUNEL_TEST_DD_TICK"
+    writer_bad=0
+    for ((attempt = 1; attempt <= 200; attempt++)); do
+        {
+            PATH="$writer_dd:$PATH" timeout -s KILL 5 bash -c "$writer" tunel-run-load-io /dev/null 3>/dev/null 4>&- 2>&1
+            echo "status=$?"
+        } | head -c 4096 >"$writer_out" &
+        read -r writer_pid <&4
+        kill -TERM "$writer_pid"
+        wait $!
+        # A dd that started as the writer stopped may have named it again.
+        while read -r -t 0 _ <&4; do read -r _ <&4; done
+        if [[ $(<"$writer_out") != status=0 ]]; then
+            writer_bad=$((writer_bad + 1))
+            t_equal "attempt $attempt output" status=0 "$(head -n 3 "$writer_out")"
+            break
+        fi
+    done
+    exec 4>&-
+    t_equal 'attempts whose writer did not end in status=0' 0 "$writer_bad"
 fi
 
 # Node also rejects -e
@@ -882,10 +925,10 @@ t_contains 'error' 'no Chromium binary found' "$scratch/print-browser.out"
 t_begin 'a leftover stack is named and left alone'
 repo="$scratch/leftover-stack"
 make_repo "$repo"
-start_stack "$repo/tmp/walkthrough-x/tunneld" leftover-stack
+start_stack "$repo/tmp/t/walkthrough-x/tunneld" leftover-stack
 pf "$repo" --leftovers
 t_equal 'exit' 3 "$pf_status" || cat "$scratch/pf.err" >&2
-t_contains 'named' "preflight: leftover: $stack $repo/tmp/walkthrough-x/tunneld" "$scratch/pf.err"
+t_contains 'named' "preflight: leftover: $stack $repo/tmp/t/walkthrough-x/tunneld" "$scratch/pf.err"
 t_contains 'fix' "stop them with: kill $stack" "$scratch/pf.err"
 kill -0 "$stack" 2>/dev/null || t_fail "leftover $stack was stopped"
 kill "$stack"
@@ -900,7 +943,7 @@ wt="$scratch/leftover-wt"
 [[ -d $wt ]] || git -C "$repo" worktree add -q --detach "$wt" main
 git -C "$wt" checkout -q --detach main
 # Shared scratch must let either checkout detect a worktree's leftover stack.
-start_stack "$repo/tmp/device-y/tunneld" leftover-wt
+start_stack "$repo/tmp/t/device-y/tunneld" leftover-wt
 pf "$repo" --leftovers
 t_equal 'exit, from the main checkout' 3 "$pf_status"
 t_contains 'named from the main checkout' "preflight: leftover: $stack " "$scratch/pf.err"
@@ -1018,7 +1061,7 @@ t_begin 'a leftover stops a gate run under the lock'
 repo="$scratch/preflight-leftover"
 make_repo "$repo"
 list_selected_check "$repo"
-start_stack "$repo/tmp/walkthrough-z/tunneld" preflight-leftover
+start_stack "$repo/tmp/t/walkthrough-z/tunneld" preflight-leftover
 PATH="$pf_bin:$PATH" owned "$repo/scripts/run.sh" --everything >"$scratch/preflight-leftover.out" 2>&1
 t_equal 'exit' 3 "$?" || cat "$scratch/preflight-leftover.out" >&2
 t_contains 'named' "preflight: leftover: $stack " "$scratch/preflight-leftover.out"
@@ -1051,7 +1094,7 @@ read -r _ <"$STACK_UP"
 echo started >"$STARTED"
 read -r _ <&3
 EOF
-    STACK_NAME="$repo/tmp/walkthrough-a/tunneld" STACK_SH="$scratch/stack.sh" STACK_UP="$scratch/$tag.up" STARTED="$scratch/$tag.started" \
+    STACK_NAME="$repo/tmp/t/walkthrough-a/tunneld" STACK_SH="$scratch/stack.sh" STACK_UP="$scratch/$tag.up" STARTED="$scratch/$tag.started" \
         RELEASE="$scratch/$tag.release" "${owned_env[@]}" bash "$repo/scripts/run.sh" --label first -- \
         bash "$scratch/$tag.cmd" >"$scratch/$tag.a.out" 2>&1 &
     a=$!
@@ -1073,6 +1116,175 @@ EOF
 else
     t_skip "$current" 'no user manager'
 fi
+
+# The sweep and the census each get a new repository, so no earlier run's tmp/
+# is in play.
+fresh_repo() {
+    local repo
+    repo=$(mktemp -d "$scratch/$1.XXXXXX") || return 1
+    make_repo "$repo"
+    printf '%s' "$repo"
+}
+
+# A gate whose work is the command in TEST_GATE.
+gate_check() {
+    cat >"$1/scripts/check.sh" <<'EOF'
+#!/usr/bin/env bash
+case ${1:-} in
+    --list-selected) exit 0 ;;
+    '') exit 2 ;;
+esac
+bash -c "$TEST_GATE"
+EOF
+}
+
+t_begin 'a passing run empties tmp/t/: sockets, read-only directories and hard links'
+# The socket is bound by a relative name, so a long checkout path cannot
+# exceed the 108-byte bound.
+repo=$(fresh_repo sweep-pass)
+# A hard link to a file outside, as install-fixtures links the build's tunneld.
+outside="$repo.linked"
+printf 'build\n' >"$outside"
+chmod 0555 "$outside"
+owned "$repo/scripts/run.sh" -- bash -c '
+    mkdir -p "$1/tmp/t/x/ro" && printf x >"$1/tmp/t/x/ro/f" && chmod 0500 "$1/tmp/t/x/ro" &&
+        ln "$2" "$1/tmp/t/x/link" &&
+        (cd "$1/tmp/t/x" && python3 -c "import socket; socket.socket(socket.AF_UNIX).bind(\"s\")")' \
+    _ "$repo" "$outside" >"$repo.out" 2>&1
+t_equal 'exit' 0 "$?" || cat "$repo.out" >&2
+t_equal 'what tmp/t/ holds' '' "$(find "$repo/tmp/t" -mindepth 1 2>&1)"
+t_equal "the linked file's mode" 555 "$(stat -c %a "$outside")"
+
+t_begin "a failed run keeps tmp/t/ and the next run's start empties it"
+repo=$(fresh_repo sweep-fail)
+owned "$repo/scripts/run.sh" -- bash -c 'mkdir -p "$1/tmp/t/x" && : >"$1/tmp/t/x/f"; exit 1' _ "$repo" \
+    >"$repo.out" 2>&1
+t_equal 'exit' 1 "$?" || cat "$repo.out" >&2
+[[ -e $repo/tmp/t/x/f ]] || t_fail 'the failed run lost its scratch'
+owned "$repo/scripts/run.sh" -- bash -c '[[ ! -e $1/tmp/t/x ]]' _ "$repo" >"$repo.out" 2>&1
+t_equal 'exit of a command that finds tmp/t/x gone' 0 "$?" || cat "$repo.out" >&2
+
+t_begin 'a nested run sweeps nothing and takes no census'
+repo=$(fresh_repo sweep-nested)
+owned "$repo/scripts/run.sh" -- bash -c '
+    mkdir -p "$2/tmp/t/n" && : >"$2/tmp/stray"
+    bash "$1" -- true >"$3" 2>&1
+    [[ -d $2/tmp/t/n ]] && echo "tmp/t/n kept"' _ "$repo/scripts/run.sh" "$repo" "$repo.inner" \
+    >"$repo.out" 2>&1
+t_equal 'exit' 0 "$?" || cat "$repo.out" >&2
+t_contains 'the inner run swept nothing' 'tmp/t/n kept' "$repo.out"
+if grep -Fq 'left in tmp/' "$repo.inner"; then
+    t_fail "the inner run took a census: $(cat "$repo.inner")"
+fi
+
+t_begin "a run in a linked worktree sweeps the common checkout's tmp/t/"
+repo=$(fresh_repo sweep-common)
+wt="$repo-wt"
+git -C "$repo" worktree add -q --detach "$wt" main
+mkdir -p "$repo/tmp/t" "$wt/tmp/t"
+: >"$repo/tmp/t/planted"
+: >"$wt/tmp/t/own"
+owned "$wt/scripts/run.sh" -- true >"$repo.out" 2>&1
+t_equal 'exit' 0 "$?" || cat "$repo.out" >&2
+[[ ! -e $repo/tmp/t/planted ]] || t_fail "the common checkout's tmp/t/planted remains"
+[[ ! -e $wt/tmp/t/own ]] || t_fail "the worktree's tmp/t/own remains"
+
+t_begin 'tmp/t as a symlink is refused and what it points at is untouched'
+repo=$(fresh_repo sweep-symlink)
+mkdir -p "$repo.outside" "$repo/tmp"
+: >"$repo.outside/keep"
+ln -s "$repo.outside" "$repo/tmp/t"
+owned "$repo/scripts/run.sh" -- bash -c 'echo the command ran' >"$repo.out" 2>&1
+status=$?
+[[ $status -ne 0 ]] || t_fail "a symlinked tmp/t ran with exit 0: $(cat "$repo.out")"
+t_contains 'refusal' "$repo/tmp/t is a symlink" "$repo.out"
+[[ -e $repo.outside/keep ]] || t_fail 'the directory the symlink points at was emptied'
+if grep -Fq 'the command ran' "$repo.out"; then
+    t_fail 'the command ran beside a symlinked tmp/t'
+fi
+
+t_begin 'a gate that creates only kept names passes'
+repo=$(fresh_repo census-kept)
+gate_check "$repo"
+TEST_GATE='mkdir -p "$TEST_ROOT/tmp/device" "$TEST_ROOT/tmp/mamba-cache" "$TEST_ROOT/tmp/scratch/sim"' TEST_ROOT=$repo \
+    owned "$repo/scripts/run.sh" --everything >"$repo.out" 2>&1
+t_equal 'exit' 0 "$?" || cat "$repo.out" >&2
+[[ -d $repo/tmp/device && -d $repo/tmp/mamba-cache && -d $repo/tmp/scratch/sim ]] ||
+    t_fail 'the gate did not create the kept names'
+if grep -Fq 'left in tmp/' "$repo.out"; then
+    t_fail "a kept name was counted: $(cat "$repo.out")"
+fi
+
+t_begin 'a new name in tmp/ fails every gate run while it remains, and only reports otherwise'
+repo=$(fresh_repo census-stray)
+gate_check "$repo"
+TEST_GATE='mkdir -p "$TEST_ROOT/tmp" && : >"$TEST_ROOT/tmp/stray"' TEST_ROOT=$repo \
+    owned "$repo/scripts/run.sh" --everything >"$repo.out" 2>&1
+t_equal 'exit, the gate that wrote it' 1 "$?" || cat "$repo.out" >&2
+t_contains 'named, the gate that wrote it' 'left in tmp/: stray' "$repo.out"
+TEST_GATE=true owned "$repo/scripts/run.sh" --everything >"$repo.out" 2>&1
+t_equal 'exit, the next gate' 1 "$?" || cat "$repo.out" >&2
+t_contains 'named, the next gate' 'left in tmp/: stray' "$repo.out"
+owned "$repo/scripts/run.sh" -- bash -c 'mkdir -p "$1/tmp" && : >"$1/tmp/stray"' _ "$repo" >"$repo.out" 2>&1
+t_equal 'exit, a command run' 0 "$?" || cat "$repo.out" >&2
+t_contains 'named, a command run' 'left in tmp/: stray' "$repo.out"
+
+t_begin 'a census that cannot list tmp/ fails a gate run and is reported by others'
+repo=$(fresh_repo census-unlisted)
+gate_check "$repo"
+mkdir -p "$repo/tmp"
+# Search without read: tmp/t can still be looked up, tmp/ cannot be listed.
+chmod 0300 "$repo/tmp"
+TEST_GATE=true owned "$repo/scripts/run.sh" --everything >"$repo.out" 2>&1
+t_equal 'exit, a gate run' 1 "$?" || cat "$repo.out" >&2
+t_contains 'reported, a gate run' "could not list $repo/tmp/; the census is incomplete" "$repo.out"
+owned "$repo/scripts/run.sh" -- true >"$repo.out" 2>&1
+t_equal 'exit, a command run' 0 "$?" || cat "$repo.out" >&2
+t_contains 'reported, a command run' "could not list $repo/tmp/; the census is incomplete" "$repo.out"
+chmod 0700 "$repo/tmp"
+
+t_begin 'an uncapped run whose writer survives it is not swept'
+repo=$(fresh_repo sweep-survivor)
+fifo "$repo.ready"
+fifo "$repo.release"
+# The writer holds the release fifo open before it writes, then names itself.
+survivor_cmd='( exec 3<>"$2"; mkdir -p "$1/tmp/t/w" && echo w >"$1/tmp/t/w/f"; echo "$BASHPID" >"$3"; read -r _ <&3 ) &
+read -r writer <"$3"
+echo "writer $writer"'
+XDG_RUNTIME_DIR=/nonexistent DBUS_SESSION_BUS_ADDRESS='' TUNEL_RUN_ALLOW_UNCAPPED=1 \
+    owned "$repo/scripts/run.sh" -- bash -c "$survivor_cmd" _ "$repo" "$repo.release" "$repo.ready" \
+    >"$repo.out" 2>&1
+t_equal 'exit' 0 "$?" || cat "$repo.out" >&2
+writer=$(sed -n 's/^writer //p' "$repo.out")
+t_contains 'the survivor is named' "left behind: $writer" "$repo.out"
+t_contains 'the skip is said' 'tmp/t/ was not swept' "$repo.out"
+[[ -e $repo/tmp/t/w/f ]] || t_fail "the survivor's file was swept"
+release "$repo.release"
+[[ -z $writer ]] || tail --pid="$writer" -f /dev/null
+
+t_begin 'scratch the sweep cannot remove fails the run'
+repo=$(fresh_repo sweep-stuck)
+# No unprivileged way makes a file its owner cannot remove once every
+# directory is u+rwx, so a stand-in find refuses to delete a tree holding a
+# file named undeletable, as the kernel would refuse an immutable one.
+real_find=$(command -v find)
+mkdir -p "$repo.bin"
+cat >"$repo.bin/find" <<EOF
+#!/usr/bin/env bash
+for arg; do
+    if [[ \$arg == -delete && -n \$("$real_find" "\$1" -name undeletable -print -quit) ]]; then
+        printf "find: cannot delete '%s/undeletable': Operation not permitted\n" "\$1" >&2
+        exit 1
+    fi
+done
+exec "$real_find" "\$@"
+EOF
+chmod +x "$repo.bin/find"
+PATH="$repo.bin:$PATH" owned "$repo/scripts/run.sh" -- bash -c 'mkdir -p "$1/tmp/t" && : >"$1/tmp/t/undeletable"' \
+    _ "$repo" >"$repo.out" 2>&1
+status=$?
+[[ $status -ne 0 ]] || t_fail "the run exited 0: $(cat "$repo.out")"
+t_contains 'the path is named' "$repo/tmp/t/undeletable" "$repo.out"
 
 if [[ $failures -gt 0 ]]; then
     printf 'test-run: FAIL (%d)\n' "$failures" >&2

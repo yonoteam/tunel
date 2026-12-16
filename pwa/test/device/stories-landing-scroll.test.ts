@@ -1,4 +1,4 @@
-// Keep the document root stationary while `#app` scrolls. WebKit-on-Linux
+// Keep the document root stationary while the screen's body scrolls. WebKit-on-Linux
 // has no rubber-band overscroll, so these keyboard-scroll tests measure only
 // document position. A pass is `confirmed in simulator (WebKit, iPhone metrics)`,
 // not `confirmed on device`.
@@ -7,13 +7,20 @@ import type { Page } from 'playwright';
 import { deviceStory, deviceReady, teardownLiveDeviceStory } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
 
+// The one body that scrolls below the bar, on the conversation's column.
+const BODY = '#app > .session-column > .screen-body';
+
 // Measure overflow whichever element contains it, so the precondition also
-// holds if a regression moves scrolling from `#app` to the document.
+// holds if a regression moves scrolling from the body to `#app` or the document.
 function contentOverflow(page: Page): Promise<number> {
-  return page.evaluate(() => {
+  return page.evaluate((body) => {
     const app = document.getElementById('app')!;
-    return Math.max(document.documentElement.scrollHeight, app.scrollHeight) - window.innerHeight;
-  });
+    const b = document.querySelector(body);
+    return Math.max(
+      Math.max(document.documentElement.scrollHeight, app.scrollHeight) - window.innerHeight,
+      b ? b.scrollHeight - b.clientHeight : 0,
+    );
+  }, BODY);
 }
 
 afterEach(async () => { await teardownLiveDeviceStory(); });
@@ -33,15 +40,15 @@ runIf('dragging on the landing moves the list, never the page', async () => {
     await screen.waitForSelector('[data-resident-open]');
     const overflow = await contentOverflow(screen.page);
     expect(overflow, 'the landing must overflow for this to measure anything').toBeGreaterThan(0);
-    await screen.scrollBy('#app', 400);
+    await screen.scrollBy(BODY, 400);
     expect(await screen.page.evaluate(() => window.scrollY)).toBe(0);
     expect(await screen.page.evaluate(() => document.documentElement.scrollTop)).toBe(0);
-    expect(await screen.page.evaluate(() => document.getElementById('app')!.scrollTop)).toBeGreaterThan(0);
+    expect(await screen.page.evaluate((body) => document.querySelector(body)!.scrollTop, BODY)).toBeGreaterThan(0);
     await screen.shot('landing-scrolled', { fullPage: false });
   });
 }, 120_000);
 
-// Settings also overflows and must keep scrolling inside `#app`.
+// Settings also overflows and must keep scrolling inside its body.
 runIf('settings scrolls inside the app, not the page', async () => {
   await deviceStory('landing-scroll-settings', async (_stack, screen) => {
     await screen.open();
@@ -51,10 +58,10 @@ runIf('settings scrolls inside the app, not the page', async () => {
     await screen.waitForSelector('[data-settings-group="weekly-limits"]');
     const overflow = await contentOverflow(screen.page);
     expect(overflow, 'settings must overflow for this to measure anything').toBeGreaterThan(0);
-    await screen.scrollBy('#app', 400);
+    await screen.scrollBy(BODY, 400);
     expect(await screen.page.evaluate(() => window.scrollY)).toBe(0);
     expect(await screen.page.evaluate(() => document.documentElement.scrollTop)).toBe(0);
-    expect(await screen.page.evaluate(() => document.getElementById('app')!.scrollTop)).toBeGreaterThan(0);
+    expect(await screen.page.evaluate((body) => document.querySelector(body)!.scrollTop, BODY)).toBeGreaterThan(0);
     await screen.shot('settings-scrolled', { fullPage: false });
   });
 }, 120_000);

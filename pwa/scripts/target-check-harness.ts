@@ -15,6 +15,7 @@ import type { DeployCardView, DeployOverlayView } from '../src/views/deploy.js';
 import type { RootOverlayView } from '../src/views/root-card.js';
 import { renderBrowser } from '../src/views/browse.js';
 import { type SessionState } from '../src/views/session.js';
+import { attachViewportLock, lockScreen } from '../src/views/viewport-lock.js';
 import { renderSessionFixture as renderSession } from '../test/helpers/session-fixture.js';
 import { paintHistoryStatus } from '../src/views/history-window.js';
 import { GRANT_PHASE_PREVIEW } from '../src/model/trace-words.js';
@@ -128,9 +129,9 @@ const previewNoop: PreviewHandlers = {
 function previewPathOnScreen(root: HTMLElement): string[] {
   const failures: string[] = [];
   if (root.querySelector('[data-preview-size]')) failures.push('the path line carries a size');
-  const shown = root.querySelector('[data-preview-pathtext]') as HTMLElement | null;
-  if (!shown || shown.textContent === '') failures.push('the path line shows no path');
-  const field = root.querySelector('[data-preview-path]') as HTMLElement | null;
+  const shown = root.querySelector('[data-preview-path]') as HTMLInputElement | null;
+  if (!shown || shown.value === '') failures.push('the path line shows no path');
+  const field = shown?.closest('.field') ?? null;
   const bounds = root.getBoundingClientRect();
   if (field && field.getBoundingClientRect().right > bounds.right + 0.5) {
     failures.push('the path line runs past the right edge');
@@ -230,7 +231,7 @@ function rightOfBar(root: HTMLElement, want: 'switch' | 'both' | 'none'): string
   const shown = (e: HTMLElement | null) => e !== null && e.getBoundingClientRect().height > 0;
   const have = shown(label) ? (shown(undo) ? 'both' : 'switch') : shown(undo) ? 'undo' : 'none';
   const failures = have === want ? [] : [`the bar's right end shows ${have}, want ${want}`];
-  const bar = root.querySelector('.filesnav') as HTMLElement;
+  const bar = root.querySelector('[data-session-top]') as HTMLElement;
   const at = want === 'none' ? null : label;
   if (want === 'both' && label && undo && undo.getBoundingClientRect().right > label.getBoundingClientRect().left) {
     failures.push('Undo must fit to the left of App');
@@ -1207,8 +1208,12 @@ const scenarios: Scenario[] = [
       const edge = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--slider-edge'));
       if (slider && Number.isFinite(edge)) {
         const s = slider.getBoundingClientRect();
-        const screen = root.getBoundingClientRect();
-        for (const [side, gap] of [['left', s.left - screen.left], ['right', screen.right - s.right]] as const) {
+        // Measure against the scrolling body's client box: desktop Chromium
+        // draws a classic scrollbar inside it, a phone an overlay one.
+        const body = slider.closest('.screen-body') as HTMLElement;
+        const left = body.getBoundingClientRect().left + body.clientLeft;
+        const right = left + body.clientWidth;
+        for (const [side, gap] of [['left', s.left - left], ['right', right - s.right]] as const) {
           if (Math.abs(gap - edge) > 0.5) failures.push(`the revoke slider is ${gap.toFixed(1)}px from the ${side} edge, not ${edge}px`);
         }
       } else failures.push('the revoke slider or the slider edge is missing');
@@ -2666,7 +2671,7 @@ const scenarios: Scenario[] = [
   // Include preview states explicitly: this gate measures only listed
   // screens, while the device story visits only some preview states.
   {
-    // A PDF in the in-app viewer under a shortened long path: Back is the
+    // A PDF in the in-app viewer under a long path: Back is the
     // screen's one control, and the path stays on the screen.
     name: 'preview: a PDF in the in-app viewer, under a long path',
     render: (r) => renderPreview(r, previewView({
@@ -2827,21 +2832,26 @@ function run(): ScenarioResult[] {
     if (!activated) return [{ name: 'dark color scheme activation', failures: ['no dark color-scheme rule in stylesheet'] }];
   }
   for (const s of scenarios) {
-    const wrap = document.createElement('div');
+    const phone = document.createElement('div');
     // Use a 390px phone containing block independently of Chromium's
     // launch size, since wrapping depends on the containing block.
-    wrap.style.width = '390px';
-    wrap.style.boxSizing = 'border-box';
+    phone.style.width = '390px';
+    phone.style.boxSizing = 'border-box';
     // A transform makes this wrapper the containing block for fixed
     // descendants. Otherwise `.session-column` escapes to Chromium's
     // window width and measurements no longer represent a phone. On the
-    // phone the viewport itself supplies this containing width.
-    wrap.style.transform = 'translateZ(0)';
-    document.body.appendChild(wrap);
+    // phone the viewport itself supplies this containing width. It sits
+    // outside the screen's root, which the viewport lock writes.
+    phone.style.transform = 'translateZ(0)';
+    const wrap = document.createElement('div');
+    phone.appendChild(wrap);
+    document.body.appendChild(phone);
     // Report exceptions per scenario so one throw cannot discard all
     // results and leave the runner without a failing screen's identity.
     try {
       s.render(wrap);
+      // The shell locks each screen's root after it is drawn; so does this page.
+      lockScreen(wrap);
       results.push({ name: s.name, failures: [...assertTargets(wrap, true), ...(s.inspect?.(wrap) ?? [])] });
     } catch (err) {
       results.push({ name: s.name, failures: [`threw: ${(err as Error).message}`] });
@@ -2849,9 +2859,12 @@ function run(): ScenarioResult[] {
     // A mounted editor keeps listeners and frames on the document. Destroy
     // it with its screen.
     clearEditor(wrap);
-    wrap.remove();
+    phone.remove();
   }
   return results;
 }
 
+// The app attaches its viewport lock once at boot; so does this page, so each
+// screen here is sized as the app sizes it.
+attachViewportLock(window);
 (window as unknown as { __TARGET_CHECK__: () => ScenarioResult[] }).__TARGET_CHECK__ = run;

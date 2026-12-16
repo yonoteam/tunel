@@ -57,8 +57,8 @@ quietly not run is worse than one that fails loudly.
 ### Build first. This gate reads `pwa/dist`, not `pwa/src`
 
 **`test:device` does not build, and the stack serves the built bundle**
-(`pwa_dir` is `<repo>/pwa/dist`, set in `screen.ts` and
-`test/walkthrough/server.ts`). So a run started after editing `pwa/src` and
+(`pwa_dir` is `<repo>/pwa/dist` unless `TUNEL_DEVICE_DIST` names another,
+set once as `DEVICE_DIST` in `test/walkthrough/server.ts`). So a run started after editing `pwa/src` and
 before `npm run build` measures **the previous build** — the source change is
 simply not present in what the browser loads.
 
@@ -73,6 +73,15 @@ mutation was in `src` and the browser was running the last build. The
 extraction would have been recorded as verified when nothing had verified it.
 Rebuild immediately before any device run whose result you intend to believe,
 including — especially — a mutation run that is supposed to fail.
+
+**`TUNEL_DEVICE_DIST` chooses another build.** Set it to a `dist` directory
+(an absolute path; a relative one resolves from the current directory) and
+every stack serves that directory as `pwa_dir`, and `deviceReady()` checks
+for its `app.js` instead of `pwa/dist/app.js`. Both read `DEVICE_DIST` in
+`test/walkthrough/server.ts`, resolved once. Unset, it is this checkout's
+`pwa/dist`. A replay uses it to serve the build a recording was made on;
+`Screen.buildId()` returns the `tunel-shell-…` id in the `sw.js` actually
+served, so a run can say which build it measured.
 
 `make check-everything` is safe here: `pwa-build` runs before `pwa-device`. It is the
 hand-run gate, in the middle of editing, that lies.
@@ -158,13 +167,13 @@ else that pops a dialog or a window unannounced.
   convention `tmp/scratch/sim/<name>.test.ts`.
 - **The stack itself** — `tunneld`'s and `tunel-cp`'s config, logs, the
   registry, and each resident's working directory — lives in
-  `tmp/device-<run>/<name passed to deviceStory>/` under the main checkout,
+  `tmp/t/device-<run>/<name passed to deviceStory>/` under the main checkout,
   even when the run starts in a worktree (`scratchRootForRun` and
   `startStack` in `pwa/test/walkthrough/server.ts`;
   with `TUNEL_WALKTHROUGH_SCRATCH_ROOT=<dir>` set, stacks go to the sibling
   `d<basename of dir>` instead). That is also where a leaked process's
   command line points, which is what makes `pgrep -fla
-  "tmp/device-"` the right way to check for stragglers
+  "tmp/t/device-"` the right way to check for stragglers
   (see "How long a hold lasts" below) — a third directory from the two
   above, not a typo of either.
 - **Gated stories'** output lands the same way, under
@@ -268,7 +277,7 @@ and the stack can leak. Check for stragglers among the test stacks,
 never anything under `/etc/tunel/` or `/usr/local/bin/`:
 
 ```bash
-pgrep -fla "tmp/device-"   # the name passed to deviceStory, see "Where output lands" above
+pgrep -fla "tmp/t/device-"   # the name passed to deviceStory, see "Where output lands" above
 ```
 
 and kill anything it finds.
@@ -342,6 +351,45 @@ discovering by surprise:
   from any spec. `typing-survives` in `stories.test.ts` still covers the
   redraw mechanism behind the keyboard-dismissal bug. A keyboard *symptom*
   is only ever closed by the operator's phone.
+- **A viewport offset left after a turn is emulated the same way.**
+  `Screen.leaveViewportOffset(px, height?)` shadows `offsetTop` (and
+  `height` when given) on the real `visualViewport` and dispatches `scroll`,
+  the values a phone was recorded reporting after a turn back to portrait.
+  It changes what the page is told, never what the browser shows, and it
+  displaces no touch. The story in `viewport.test.ts` (*every screen is sized
+  and placed by the same lock*) reads the lock's writes on each screen's root
+  under it and under `raiseKeyboard`, and taps Back where it is drawn. Its
+  screenshot is the layout viewport, with an empty band where the phone is
+  modeled to show nothing and the screen whole below it, as the conversation
+  sits under the same stub. It shows that every screen gets the
+  conversation's writes, not that they repair a phone. `pageTop` is not
+  stubbed. `lowerKeyboard` restores the getters.
+- **A recorded viewport reading is applied the same way.**
+  `Screen.applyReading({ height, offsetTop, scalePct, layout? })` shadows
+  `height`, `offsetTop` and `scale` with the recorded values, 0 included,
+  then, when the reading has a `layout`, resizes the page to it (after the
+  getters, so the browser's own resize events already read the recording),
+  then dispatches `resize` and `scroll` and waits one frame. It returns the
+  modeled visible rows, `[offsetTop, offsetTop + height]`, or `[0, layout
+  height]` when the height is 0 or less. Like `leaveViewportOffset`, it
+  changes what the page is told and not what the browser shows.
+  `lowerKeyboard` restores all three getters. `raiseKeyboard`,
+  `leaveViewportOffset`, `applyReading`, `lowerKeyboard` and
+  `dropKeyboardSilently` share one getter-defining helper in `screen.ts`, and
+  the stories stub the viewport only through those five. The one exception
+  is *a viewport that reports late is still caught*, which restores the
+  getters inside the page two frames after the permission grant, a timing
+  no round trip from the test can hit under load.
+- **A turn is a real resize, not a stub.** `Screen.resize(896, 414)` and
+  back change the layout viewport, so the text really re-wraps. The story
+  *a turn keeps the text being read* (`viewport.test.ts`) brings a marker
+  word to the first line of the conversation and of the reader and requires
+  it within two line heights of the pane's top after each turn; it reads
+  the marker as a text Range, never a fraction of a row. Before each turn
+  it waits with `waitForScrollSettle`, whose `SETTLE_STILL_FRAMES` of still
+  frames outlast the app's own settle (`QUIET_MS`), so the pane has noted
+  its place. A phone's turn also changes the safe areas and runs an
+  animation, which this does not reproduce.
 
 **A result here is never "confirmed on device."** Reserve that phrase for
 what an actual phone actually showed. This layer renders in real WebKit,

@@ -9,7 +9,7 @@
 // device suite and manual phone checks cover finger gestures. Keep this
 // file separate for vitest concurrency.
 import { test, expect } from 'vitest';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { binariesBuilt, type Stack } from './server.js';
@@ -314,8 +314,9 @@ runIf('a render while the wheel is turned keeps the same wheel, its position and
 
 
 runIf('a launch from a wheel that still shows a model Codex no longer offers is refused, and nothing starts', async () => {
-  const listFile = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tmp',
-    `launch-wheel-not-offered-${process.pid}.json`);
+  const scratch = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tmp', 't');
+  mkdirSync(scratch, { recursive: true });
+  const listFile = path.join(scratch, `launch-wheel-not-offered-${process.pid}.json`);
   writeFileSync(listFile, JSON.stringify(['x', 'y', 'z']));
   await story('launch-wheel-not-offered', async (stack) => {
     const one = new Phone(stack);

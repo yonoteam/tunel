@@ -67,7 +67,8 @@ export function partialFit(draft: Extract<Draft, { kind: 'partial' }>, loaded: s
   return { kind: 'keep' };
 }
 
-function extension(path: string): string | null {
+/** The file's lower-case extension, or null when it has none. */
+export function extension(path: string): string | null {
   const name = path.slice(path.lastIndexOf('/') + 1).toLowerCase();
   const dot = name.lastIndexOf('.');
   return dot <= 0 ? null : name.slice(dot + 1);

@@ -6,6 +6,9 @@ import {
 export const DIAG_PIECE_INTERVAL_MS = 5_000;
 export const DIAG_PHONE_BUFFER_BYTES = 256 * 1024;
 export const DIAG_RECORDING_MS = 30 * 60 * 1000;
+/** How long a resume holds sends for its storage read: WebKit's IndexedDB can
+ *  stall after the app returns, and an unbounded hold would shed pieces. */
+export const DIAG_RESUME_READ_MS = 1_000;
 
 export interface StoredDiagnostics {
   recording: string;
@@ -56,18 +59,27 @@ function stringBytes(value: string): number {
   return bytes;
 }
 
-// Event fields are scalars. Budget their JSON bytes without encoding a piece
-// on an observed input or animation callback.
-function eventBytes(event: DiagEvent): number {
-  let bytes = 1;
-  for (const [key, value] of Object.entries(event)) {
-    if (value === undefined) continue;
-    bytes += key.length + 4;
-    if (typeof value === 'string') bytes += stringBytes(value);
-    else if (typeof value === 'boolean') bytes += value ? 4 : 5;
-    else bytes += Number.isFinite(value) ? String(value).length : 4;
+// Budget an event's JSON bytes without encoding a piece on an observed input
+// or animation callback. Field names are plain ASCII. A layout sample's
+// rectangles are arrays and its field is an object.
+function valueBytes(value: unknown): number {
+  if (typeof value === 'string') return stringBytes(value);
+  if (typeof value === 'boolean') return value ? 4 : 5;
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value).length : 4;
+  if (Array.isArray(value)) {
+    let bytes = 1;
+    for (const item of value) bytes += (item === undefined ? 4 : valueBytes(item)) + 1;
+    return Math.max(2, bytes);
   }
-  return bytes;
+  if (typeof value === 'object' && value !== null) {
+    let bytes = 1;
+    for (const [key, item] of Object.entries(value)) {
+      if (item === undefined) continue;
+      bytes += key.length + 4 + valueBytes(item);
+    }
+    return Math.max(2, bytes);
+  }
+  return 4;
 }
 
 function emptyChunk(): Chunk {
@@ -90,6 +102,12 @@ export class Recorder {
   private cancelExpiry?: () => void;
   private listeners = new Set<() => void>();
   private persistence = Promise.resolve();
+  /** The state the latest save wrote, or undefined if that save failed. */
+  private confirmed?: StoredDiagnostics | null;
+  /** Resumes still reading the store. While one is, for at most
+   *  `DIAG_RESUME_READ_MS`, the tick and the flush hold their pieces: this
+   *  copy may have been switched off elsewhere. */
+  private resuming = 0;
   private choice = 0;
   private busy = 0;
   private readonly queuedPieceLimit: number;
@@ -133,15 +151,51 @@ export class Recorder {
     }
   }
 
-  resumed(): void {
+  /** Back on screen. Another copy of the app on this device may have
+   *  switched the recording off, or started a newer one, while this copy was
+   *  away. Read the stored state again after this copy's own pending save;
+   *  if it no longer holds this recording, stop without a final piece and
+   *  without writing storage, which may hold the newer recording. When this
+   *  copy's own save failed, the store never held its recording, so what it
+   *  reads says nothing about another copy. Pieces are held until this is
+   *  decided, so none goes out after another copy's final piece. A read
+   *  that has not answered by `DIAG_RESUME_READ_MS` releases the hold, and
+   *  the copy sends what it held. The decision still waits for the answer:
+   *  a late one that no longer holds this recording stops the copy quietly,
+   *  so only pieces sent after the deadline can follow another copy's final
+   *  piece. */
+  async resumed(): Promise<void> {
     this.measure(() => { this.expired(); });
+    const { choice, state } = this;
+    if (!state) return;
+    this.resuming++;
+    let released = false;
+    let cancelDeadline = () => {};
+    const release = () => {
+      if (released) return;
+      released = true;
+      cancelDeadline();
+      this.resuming--;
+      this.measure(() => this.flush());
+    };
+    cancelDeadline = this.deps.later(DIAG_RESUME_READ_MS, release);
+    try {
+      await this.persistence;
+      if (this.confirmed !== state) return;
+      let saved: StoredDiagnostics | null;
+      try { saved = await this.deps.load(); } catch { return; }
+      if (choice !== this.choice || state !== this.state || saved?.recording === state.recording) return;
+      this.measure(() => { try { this.reset(); } finally { this.changed(); } });
+    } finally {
+      release();
+    }
   }
 
   record(event: DiagEvent): void {
     this.measure(() => {
       if (!this.state || this.deps.now() >= this.state.until) return;
       const timed = { ...event, t: Math.round(this.deps.clock() - this.origin) };
-      const bytes = eventBytes(timed) + 1;
+      const bytes = valueBytes(timed) + 1;
       if (envelopeBytes + bytes > Math.min(this.pieceBytes, this.bufferBytes)) {
         this.drop(1, 0);
         return;
@@ -155,6 +209,13 @@ export class Recorder {
       while (this.bufferedBytes > this.bufferBytes || this.queue.length > this.queuedPieceLimit) {
         const oldest = this.shift()!;
         this.drop(oldest.events.length, 1);
+      }
+      // A hidden app may be closed before its next tick: send what it holds
+      // now, unless a resume in progress holds it until the resume decides or
+      // its deadline passes.
+      if (timed.kind === 'lifecycle' && (timed.change === 'hidden' || timed.change === 'pagehide')) {
+        this.seal();
+        this.flush();
       }
     });
   }
@@ -188,16 +249,8 @@ export class Recorder {
 
   dispose(): void {
     this.choice++;
-    this.cancelTick?.();
-    this.cancelExpiry?.();
-    this.state = null;
-    this.queue = [];
-    this.queuedBytes = 0;
-    this.pending = emptyChunk();
     this.listeners.clear();
-    const detach = this.detach;
-    this.detach = undefined;
-    this.measure(() => detach?.());
+    this.measure(() => this.reset());
   }
 
   private async start(saved: StoredDiagnostics): Promise<void> {
@@ -215,7 +268,9 @@ export class Recorder {
   }
 
   private persist(state: StoredDiagnostics | null): Promise<void> {
-    this.persistence = this.persistence.then(() => this.deps.save(state)).catch(() => {});
+    this.persistence = this.persistence
+      .then(() => this.deps.save(state))
+      .then(() => { this.confirmed = state; }, () => { this.confirmed = undefined; });
     return this.persistence;
   }
 
@@ -233,7 +288,7 @@ export class Recorder {
         if (!this.state || this.expired()) return;
         this.armTick();
         if (this.queue.length === 0) this.seal();
-        if (this.send(this.queue[0])) this.shift();
+        this.flush();
       });
     });
   }
@@ -246,23 +301,46 @@ export class Recorder {
 
   private stop(): void {
     if (!this.state) return;
-    this.cancelTick?.();
-    this.cancelExpiry?.();
     this.seal();
-    while (this.queue.length > 1 && this.send(this.queue[0])) this.shift();
+    this.drain(1);
     if (this.queue.length <= 1) {
       this.send(this.queue[0] ?? { ...emptyChunk(), piece: this.nextPiece }, true);
     }
+    void this.persist(null);
+    try { this.reset(); } finally { this.changed(); }
+  }
+
+  /** Forget the recording and detach its sources, without sending or
+   *  writing storage. */
+  private reset(): void {
+    this.cancelTick?.();
+    this.cancelExpiry?.();
     this.state = null;
     this.queue = [];
     this.queuedBytes = 0;
     this.pending = emptyChunk();
     this.nextPiece = 0;
     this.dropped = { events: 0, pieces: 0 };
-    void this.persist(null);
     const detach = this.detach;
     this.detach = undefined;
-    try { detach?.(); } finally { this.changed(); }
+    detach?.();
+  }
+
+  /** Send sealed pieces in order while sends succeed, leaving `keep` behind.
+   *  Everything queued can go out at once because the queue (at most
+   *  `queuedPieceLimit` pieces, plus the pending piece) fits the server's
+   *  admission burst, `ADMIT_BURST` in `crates/tunel-cp/src/daemon/diagnostics.rs`.
+   *  Do not raise either alone. A `hidden` flush followed by a `pagehide`
+   *  flush from a full queue already uses that whole burst, so no further
+   *  flushing event may be added without raising both limits together. */
+  private drain(keep = 0): void {
+    while (this.queue.length > keep && this.send(this.queue[0])) this.shift();
+  }
+
+  /** The tick's and the flush's send: everything sealed, unless a resume is
+   *  still deciding whether this copy keeps recording. */
+  private flush(): void {
+    if (this.resuming === 0) this.drain();
   }
 
   private seal(): void {

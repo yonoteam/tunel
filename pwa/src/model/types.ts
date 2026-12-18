@@ -1,4 +1,4 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import type { ActivityState } from './activity.js';
 import type { FinishedState } from './finished.js';
 
@@ -304,8 +304,7 @@ export interface PreviewState {
 }
 
 /** A boundary `refused` record for signed `open_app` supplies this reason.
- * Extract it from `ConnEvent` to avoid importing the forbidden `../trace.js`
- * module into the model. */
+ * Derive it from the event that delivers the refusal. */
 export type AppBoundaryReason = Extract<ConnEvent, { kind: 'app-refused-boundary' }>['reason'];
 
 /** Frame the app on its own origin. Preserve `screen` across automatic

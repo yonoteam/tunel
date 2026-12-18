@@ -10,7 +10,7 @@ import path from 'node:path';
 import { binariesBuilt, FOUND_SCAN_MS, type Stack } from './server.js';
 import { story } from './story.js';
 import { Phone } from './phone.js';
-import type { Conn, ConnEvent } from '../../src/conn.js';
+import type { Conn, ConnEvent } from '../../src/connection/conn.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { testWindow } from '../helpers/test-window.js';
 import { killFound } from '../helpers/found-process.js';

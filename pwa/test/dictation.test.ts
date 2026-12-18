@@ -7,7 +7,7 @@ import type { CaptureSession } from '../src/audio-capture.js';
 import './helpers/jsdom-ranges.js';
 import { EditorView } from '@codemirror/view';
 import { mountEditor, type EditorHandle } from '../src/editor/editor.js';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

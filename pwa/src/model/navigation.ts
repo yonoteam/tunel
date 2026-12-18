@@ -1,4 +1,4 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import type { BackOutcome } from '../diagnostics/schema.js';
 import type { BrowseView } from '../views/types.js';
 // Share the reader's pure window arithmetic so model state and rendered

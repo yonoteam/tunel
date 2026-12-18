@@ -1,4 +1,4 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import type { AppState, Effect, LeaveTarget, NavigationState, Origin, Transition } from './types.js';
 import type { PreparedSave } from './editor-save.js';
 import { launchOutcome, type LaunchEvent } from './launch-outcome.js';
@@ -64,7 +64,7 @@ import type { FilePathRequest } from './path-links.js';
 import {
   foundAskOpened, foundAsked, foundAnswered, foundUnanswered,
 } from './found-follow.js';
-import type { FoundCursorKind } from '../conn.js';
+import type { FoundCursorKind } from '../connection/conn.js';
 import type { LaunchRow } from '../views/types.js';
 
 /** Route UI events spanning several state slices through this module

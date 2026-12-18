@@ -147,6 +147,17 @@ pub enum GrantPhase {
 }
 
 impl GrantPhase {
+    pub(crate) fn is_terminal(&self) -> bool {
+        match self {
+            Self::Effective | Self::Failed => true,
+            Self::ApprovedDesired
+            | Self::StoppingOld
+            | Self::StartingNew
+            | Self::AwaitingRegistration
+            | Self::RollingBack => false,
+        }
+    }
+
     pub fn next(self) -> Option<Self> {
         use GrantPhase as P;
         match self {
@@ -526,7 +537,7 @@ impl GrantStore {
             .values()
             .filter(|operation| {
                 operation.owner_id == owner_id
-                    && matches!(operation.phase, GrantPhase::Effective | GrantPhase::Failed)
+                    && operation.phase.is_terminal()
                     && matches!(
                         operation.outcome_notice_delivery,
                         Some(
@@ -576,7 +587,7 @@ impl GrantStore {
         let Some(current) = self.operations.get(id) else {
             return Ok(false);
         };
-        if !matches!(current.phase, GrantPhase::Effective | GrantPhase::Failed)
+        if !current.phase.is_terminal()
             || (current.outcome_notice_delivery != Some(expected)
                 && !(replay_dispatching
                     && current.outcome_notice_delivery
@@ -992,9 +1003,7 @@ fn operation_id(
 }
 
 fn validate_operation_phase(operation: &GrantOperation) -> anyhow::Result<()> {
-    if !matches!(operation.phase, GrantPhase::Effective | GrantPhase::Failed)
-        && operation.outcome_notice_delivery.is_some()
-    {
+    if !operation.phase.is_terminal() && operation.outcome_notice_delivery.is_some() {
         anyhow::bail!("only a terminal grant may carry an outcome notice state");
     }
     if operation.phase != GrantPhase::Effective && operation.registered_desired_policy.is_some() {
@@ -1522,6 +1531,21 @@ fn related_paths(root: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_effective_and_failed_grants_are_terminal() {
+        for (phase, expected) in [
+            (GrantPhase::ApprovedDesired, false),
+            (GrantPhase::StoppingOld, false),
+            (GrantPhase::StartingNew, false),
+            (GrantPhase::AwaitingRegistration, false),
+            (GrantPhase::Effective, true),
+            (GrantPhase::RollingBack, false),
+            (GrantPhase::Failed, true),
+        ] {
+            assert_eq!(phase.is_terminal(), expected, "{phase:?}");
+        }
+    }
 
     #[test]
     fn grant_classification_excludes_owner_but_keeps_intersecting_other_workspaces() {

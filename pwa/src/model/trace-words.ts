@@ -78,7 +78,7 @@ export const SPAWN_OUTCOME_PREVIEW: Readonly<Record<'launched' | 'failed' | 'ref
 };
 
 /** The preview beside "Write access" for each phase. The keys are the wire
- * words of `GRANT_PHASES` in `trace.ts`; a test compares the two lists. */
+ * words of `GRANT_PHASES` in `trace-rows.ts`; a test compares the two lists. */
 export const GRANT_PHASE_PREVIEW: Readonly<Record<
   'approved-desired' | 'stopping-old' | 'starting-new' | 'awaiting-registration' | 'rolling-back' | 'failed',
   string
@@ -92,7 +92,7 @@ export const GRANT_PHASE_PREVIEW: Readonly<Record<
 };
 
 /** The preview beside "Write access" for each outcome. The keys are the wire
- * words of `GRANT_OUTCOMES` in `trace.ts`. An expired outcome's server reason
+ * words of `GRANT_OUTCOMES` in `trace-rows.ts`. An expired outcome's server reason
  * is never drawn: the sentence already says what happened. */
 export const GRANT_OUTCOME_PREVIEW: Readonly<Record<'effective' | 'rolled-back' | 'stopped' | 'expired', string>> = {
   effective: 'On.',

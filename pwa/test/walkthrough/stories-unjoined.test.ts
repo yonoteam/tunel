@@ -16,7 +16,7 @@ import { story } from './story.js';
 import { Phone } from './phone.js';
 import { walkthroughCanRun } from './prerequisites.js';
 import { conversationChannel } from '../../src/model/workspaces.js';
-import { LEGACY_UNJOINED_TEXT } from '../../src/conn-rejoin.js';
+import { LEGACY_UNJOINED_TEXT } from '../../src/connection/conn-rejoin.js';
 import type { ClientMsg, Frame } from '../../src/wire.js';
 
 const runIf = test.runIf(walkthroughCanRun(binariesBuilt, process.env.TUNEL_REQUIRE_WALKTHROUGH === '1'));

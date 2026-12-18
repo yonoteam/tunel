@@ -11,7 +11,7 @@
 import { codeBox, el } from './parts.js';
 import { DEVICE_NAME_MAX } from '../wire.js';
 import type { PairedState } from '../store.js';
-import { PairRefusedError } from '../conn.js';
+import { PairRefusedError } from '../connection/conn.js';
 
 /** The app supplies network and persistence dependencies. */
 export interface PairingDeps {

@@ -5,22 +5,22 @@ import { conversationLinkIndicator, type ConversationLink } from './link-indicat
 // Keep page following and shell rendering together because they share state.
 import { el, dismissible, clockTime, topBar, withToneIcon } from './parts.js';
 import { traceRow, type TraceContext } from './session-parts.js';
-import { drawnEntries, EDGE_PX } from './session-tail.js';
-import { foldCompactionSummaries, toTraceItems, type TraceItem } from '../trace.js';
+import { drawnEntries } from './session-tail.js';
+import { foldCompactionSummaries, toTraceItems, type TraceItem } from '../model/trace-rows.js';
 import { FOUND_LABEL, FOUND_READ_ONLY, FOUND_REFUSAL, FOUND_TOO_LARGE } from '../model/found-words.js';
 import {
   FOUND_TRANSCRIPT_REFUSALS, type FoundTranscript, type FoundTranscriptRefusal,
 } from '../model/types.js';
 import { DEFAULT_DISPLAY_PREFS, type DisplayPrefs } from '../store.js';
 import type { Handlers, ModelRow } from './types.js';
-import type { FoundCursor, FoundCursorKind } from '../conn.js';
+import type { FoundCursor, FoundCursorKind } from '../connection/conn.js';
 import {
   historyEdge, historyBatch, trimHistoryWindow, type HistoryDirection, type HistoryGeometry, type HistoryRow,
 } from '../model/history.js';
 import { HistoryDriver } from '../model/history-driver.js';
 import { FoundHistorySource } from '../model/found-history-source.js';
 import { readHistoryBatch } from '../model/history-read.js';
-import { historyReserveNeedsPaint, pinHistoryNewest, observeHistoryWindow, paintHistoryStatus, preservesVisibleHistory, renderHistoryWindow, scheduleHistoryRetry, visibleHistoryKeys, type HistoryPaint } from './history-window.js';
+import { atHistoryBottom, EDGE_PX, historyReserveNeedsPaint, pinHistoryNewest, observeHistoryWindow, paintHistoryStatus, preservesVisibleHistory, renderHistoryWindow, scheduleHistoryRetry, visibleHistoryKeys, type HistoryPaint } from './history-window.js';
 import type { FoundAnswer, FoundAskState } from '../model/found-follow.js';
 
 /** Poll often enough to show replies promptly, using one brief worker read per
@@ -571,7 +571,7 @@ function refreshPages(shell: HTMLElement, s: FoundConversationState, h: Handlers
   const hasEarlier = s.pages.length > 0 && !(candidate?.floor ?? follow?.floor);
   if (!historyReserveNeedsPaint(tail) && s.window && prior?.window === s.window && prior.line === line && prior.hasEarlier === hasEarlier
     && prior.display.formatMessages === display.formatMessages) return true;
-  const atBottom = tail.scrollHeight - tail.scrollTop - tail.clientHeight < EDGE_PX;
+  const atBottom = atHistoryBottom(tail);
   const ctx: TraceContext = {
     modelId: s.foundId,
     h: { ...h, onApproval: () => {}, onOpenSpawnedChild: undefined, onOpenSpawnedPane: undefined },

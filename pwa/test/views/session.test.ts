@@ -29,7 +29,7 @@ const previewOf = (row: Element | null) => row?.querySelector('[data-record-prev
 const timeOf = (row: Element | null) => row?.querySelector('[data-record-time]')?.textContent;
 import { slide, tapKnob } from '../gesture.js';
 import { initialLifecycle, stopEvent, resumeEvent } from '../../src/model/lifecycle.js';
-import type { ConnEvent } from '../../src/conn.js';
+import type { ConnEvent } from '../../src/connection/conn.js';
 
 // Send and Stop require a slide. Read `aria-disabled` because the sliders
 // are not native buttons with a `disabled` property.

@@ -184,7 +184,7 @@ runIf('a command an administrator holds for a person is a card with its reason, 
   }, {}, HOME_SCREEN));
 }, 120_000);
 
-// Mutation: in `pwa/src/trace.ts`, let `withheldMode` return only `hide`, and
+// Mutation: in `pwa/src/model/trace-rows.ts`, let `withheldMode` return only `hide`, and
 // the blocked answer is drawn as an ordinary message carrying its words, so
 // no withheld bubble ever appears.
 runIf('an answer withheld by moderation is one bubble, Answer withheld: Blocked by moderation., with nothing to open', async () => {

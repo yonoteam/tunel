@@ -1,5 +1,5 @@
 import type { Frame } from './wire.js';
-import { isUnjoinedBody } from './conn-rejoin.js';
+import { isUnjoinedBody } from './connection/conn-rejoin.js';
 
 export class TraceCache {
   private rings = new Map<string, Frame[]>();

@@ -19,7 +19,7 @@ import { deviceCanRun } from './prerequisites.js';
 import { A4, PDF_PAGE_HEIGHT, PDF_PAGE_WIDTH, pdfFixture, type PageSize } from '../helpers/pdf-fixture.js';
 import { openFiles } from './reader-fixtures.js';
 import { FINGER_IDS, pinch, swipe } from './fingers.js';
-import { drawScale } from '../../src/pdf-viewer/viewer.js';
+import { BUDGET_CAPS, drawScale, planPages } from '../../src/pdf-viewer/viewer.js';
 import { CANVAS_BYTES_BOUND, PAGE_PIXELS_BOUND, canvasPeak, trackCanvasPeak } from './canvas-peak.js';
 
 afterEach(async () => {
@@ -362,13 +362,17 @@ async function expectCanvasesBounded(f: Frame, what: string): Promise<void> {
   for (const px of live) expect(px, `${what}: a page holds at most one cap`).toBeLessThanOrEqual(PAGE_PIXELS_BOUND + 4096);
 }
 
+function drawnAt(p: Drawn, width: number): boolean {
+  return p.canvas !== null && p.canvas.ink > 0 && Math.abs(p.canvas.width - width) <= 2;
+}
+
 /** Waits until every page on screen is drawn `width` px wide with ink, so the
  *  stretched drawing from before a zoom is replaced. */
 async function redrawnAt(screen: Screen, f: Frame, width: number): Promise<void> {
   await screen.waitFor(async () => {
     const z = await pages(f);
     const shown = z.pages.filter((p) => onScreen(p, z.screen));
-    return shown.length > 0 && shown.every((p) => p.canvas !== null && p.canvas.ink > 0 && Math.abs(p.canvas.width - width) <= 2);
+    return shown.length > 0 && shown.every((p) => drawnAt(p, width));
   }, `the pages on screen redrawn ${width} px wide after the pinch`);
 }
 
@@ -431,7 +435,17 @@ runIf('a pinch the browser cancels leaves the zoom and the page', async () => {
     const f = await paperAt(stack, screen, 'nu', 7);
     const mid = await middle(f);
     await pinch(f, { mid, ratio: 1.68, moves: 20, end: 'lift' });
-    await redrawnAt(screen, f, await rasterWidth(f, 1.68));
+    const width = await rasterWidth(f, 1.68);
+    await redrawnAt(screen, f, width);
+    // The comparison includes off-screen neighbours. Ask for the full span
+    // and check that this paper fits even at one canvas cap per page.
+    await screen.waitFor(async () => {
+      const z = await pages(f);
+      const { render, release } = planPages(z.pages, z.screen, z.pages.map(() => 1), Infinity);
+      expect(render.length, 'the entire span of this paper fits the canvas budget').toBeLessThanOrEqual(BUDGET_CAPS);
+      return render.length > 0 && render.every((i) => drawnAt(z.pages[i]!, width))
+        && release.every((i) => z.pages[i]!.canvas === null);
+    }, 'all retained pages redrawn at 168% before cancelling the next pinch');
     // Each page's drawing and its laid-out width.
     const widths = async () => {
       const drawn = (await pages(f)).pages.map((p) => p.canvas?.width ?? 0);

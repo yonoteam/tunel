@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest';
 import { ResidentHistorySource } from '../../src/model/resident-history-source.js';
 import { historyStatus } from '../../src/model/history.js';
-import type { HistoryPage } from '../../src/conn.js';
+import type { HistoryPage } from '../../src/connection/conn.js';
 import type { Frame } from '../../src/wire.js';
 
 const channel = 'trace/m1';

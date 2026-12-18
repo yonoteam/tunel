@@ -9,7 +9,7 @@ import { test, expect, vi, describe, it } from 'vitest';
 import { MAX_IDS_PER_REQUEST } from '../src/model/bulk-removal.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import 'fake-indexeddb/auto';
-import { Conn, pairCodeWaitMs, PairRefusedError, type Transport, type ConnEvent } from '../src/conn.js';
+import { Conn, pairCodeWaitMs, PairRefusedError, type Transport, type ConnEvent } from '../src/connection/conn.js';
 import { TraceCache } from '../src/cache.js';
 import { generateDeviceKeys, hex } from '../src/identity.js';
 import { XXInitiator } from '../src/noise.js';
@@ -2618,7 +2618,7 @@ describe('every signed command the app sends says when it was signed', () => {
   // `issued_at` unnoticed.
   it('the source itself has no signing site that skips the stamp', () => {
     // The connection and each of its request families, which sign with the core's keys.
-    const dir = new URL('../src/', import.meta.url);
+    const dir = new URL('../src/connection/', import.meta.url);
     const files = readdirSync(dir).filter((name) => /^conn(-[\w-]+)?\.ts$/.test(name));
     const markers = ['signedBody(this.keys, {', 'signedBody(this.core.keys, {'];
     const literals: string[] = [];

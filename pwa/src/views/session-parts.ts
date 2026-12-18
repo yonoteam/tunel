@@ -9,7 +9,7 @@ import type { Frame } from '../wire.js';
 import type {
   ActivityRow, CoordinatorProjection, NativeCancellationStatus, NativeControls,
 } from '../model/types.js';
-import { failureLead, type ApprovalOutcome, type TraceItem } from '../trace.js';
+import { failureLead, type ApprovalOutcome, type TraceItem } from '../model/trace-rows.js';
 import type { DisplayPrefs } from '../store.js';
 import { pathCandidates, renderMarkdown, upgradeMarkdownPaths, type MarkdownOptions } from './markdown.js';
 import { noteMessage, resolvedFor, type PathMessageCache } from '../model/path-links.js';

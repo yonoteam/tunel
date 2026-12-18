@@ -1,6 +1,6 @@
 import { test, expect, vi } from 'vitest';
 import type { Frame } from '../src/wire.js';
-import { LEGACY_UNJOINED_TEXT } from '../src/conn-rejoin.js';
+import { LEGACY_UNJOINED_TEXT } from '../src/connection/conn-rejoin.js';
 import { pairedConn, clientReader, serverSend } from './helpers/conn-fixture.js';
 
 const channel = 'trace/m1';

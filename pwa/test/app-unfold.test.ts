@@ -3,7 +3,7 @@
 // forgets it after a render that no longer draws that message, so the same
 // message appearing again later starts closed.
 import { test, expect, vi, afterEach } from 'vitest';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
 import { unfold } from '../src/views/parts.js';
@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   onCb: undefined as ((e: ConnEvent) => void) | undefined,
 }));
 
-vi.mock('../src/conn.js', () => ({
+vi.mock('../src/connection/conn.js', () => ({
   Conn: class {
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }

@@ -11,7 +11,7 @@ import {
   TUNEL_SUBTYPES,
   toTraceItems,
   type TraceItem,
-} from '../src/trace.js';
+} from '../src/model/trace-rows.js';
 import { rootInnerString, ROOT_INNER_ACTION } from '../src/deploy-identity.js';
 import { APP_REFUSAL_SENTENCE, commandWord, refusalSentence, REFUSAL_SENTENCE } from '../src/model/refusals.js';
 import { FOUND_REFUSAL } from '../src/model/found-words.js';
@@ -557,7 +557,7 @@ describe('conformance vectors', () => {
           if (typeof word !== 'string') continue;
           minted[field as keyof typeof minted].add(word);
           if (!table.published.includes(word)) {
-            unknown.push(`${file}: ${c.id} is minted with \`${field}: ${word}\`, which \`trace.ts\` publishes no word for`);
+            unknown.push(`${file}: ${c.id} is minted with \`${field}: ${word}\`, which \`trace-rows.ts\` publishes no word for`);
           }
           if (table.sentence(word) === undefined) {
             unknown.push(`${file}: ${c.id} is minted with \`${field}: ${word}\`, which \`model/refusals.ts\` has no sentence for`);

@@ -7,7 +7,7 @@ import { UNKNOWN_QUOTE_CHARS } from '../../src/views/session-parts.js';
 import { positionHistoryRows } from '../helpers/history-geometry.js';
 import { measured } from '../helpers/measured.js';
 import type { Handlers } from '../../src/views/types.js';
-import type { HistoryPage } from '../../src/conn.js';
+import type { HistoryPage } from '../../src/connection/conn.js';
 import type { Frame } from '../../src/wire.js';
 import {
   PathMessageCache, initialPathLinks, nextCandidates, pathRequestAllowed, pathRequested, pathAnswered,

@@ -9,7 +9,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import path from 'node:path';
 import { crossStackBinaries } from '../helpers/cross-stack-binaries.js';
-import { Conn } from '../../src/conn.js';
+import { Conn } from '../../src/connection/conn.js';
 import { generateDeviceKeys } from '../../src/identity.js';
 import { TraceCache } from '../../src/cache.js';
 import { wsTransport } from '../integration/ws-transport.js';

@@ -1182,7 +1182,7 @@ export function parseUsageLimits(body: unknown): Parsed<UsageLimits> {
  * invalid listing is appropriate, but dropping a heartbeat loses liveness
  * evidence.
  *
- * Trace records are parsed by `trace.ts`, which displays unknown records
+ * Trace records are parsed by `trace-rows.ts`, which displays unknown records
  * as raw text instead of rejecting them. Split-record fragments
  * (`{"chunk": …}`) are rejoined before body parsing. A parser given a fragment
  * would reject it, so a large record would display after the session is

@@ -1,4 +1,4 @@
-import { independentDecisionReachable, independentPossiblyAlive } from './model/lifecycle-facts.js';
+import { independentDecisionReachable, independentPossiblyAlive } from './lifecycle-facts.js';
 
 /** Screens share lifecycle presentation rules so new states cannot be classified
  * differently by different screens. */

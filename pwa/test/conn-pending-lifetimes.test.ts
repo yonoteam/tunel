@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Conn, type ConnEvent, type Transport } from '../src/conn.js';
+import { Conn, type ConnEvent, type Transport } from '../src/connection/conn.js';
 import { TraceCache } from '../src/cache.js';
 import { generateDeviceKeys, hex } from '../src/identity.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
 import { x25519 } from '@vendor/@noble/curves/ed25519.js';
 import { IKResponder } from './helpers/ik-responder.js';
-import { PendingRequests } from '../src/conn-correlate.js';
+import { PendingRequests } from '../src/connection/conn-correlate.js';
 const at = (o: any, p: string): any => { const k = p.split('.'); const last = k.pop()!; const owner = k.reduce((v, key) => v[key], o); const value = owner[last]; return typeof value === 'function' ? value.bind(owner) : value; };
 
 function fixture() {

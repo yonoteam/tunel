@@ -13,7 +13,7 @@
 //      entries permit value imports of pure data, types and arithmetic.
 //      The `ALLOWED_TYPE_ONLY` entries require a whole `import type` statement.
 //      A mixed `import { type A, B }` emits a runtime import and is refused
-//      for those entries. Importing `../conn.js` for value loads connection
+//      for those entries. Importing `../connection/conn.js` for value loads connection
 //      code and its storage and codec dependencies into the model.
 //      A whitelist prevents indirect effects through
 //      unscanned dependencies, such as IndexedDB access via `../store.js`.
@@ -63,7 +63,7 @@ const scanRoot = process.argv[2]
 // They live beside the reader that applies them on scroll, but must stay
 // independent of the DOM.
 const ALLOWED_ALWAYS = [
-  '../frame-body.js', '../state.js', '../views/reader-span.js', '../views/reader-limits.js',
+  '../frame-body.js', '../views/reader-span.js', '../views/reader-limits.js',
 ];
 // Require whole `import type` statements to avoid loading connection,
 // renderer or codec code at runtime. In particular, `../wire.js` exports wire
@@ -71,7 +71,7 @@ const ALLOWED_ALWAYS = [
 // Model modules may describe received data without loading that codec.
 // The diagnostics schema declares the recorder's closed word lists once; the
 // model names its decisions with them without loading the recorder.
-const ALLOWED_TYPE_ONLY = ['../views/types.js', '../conn.js', '../wire.js', '../diagnostics/schema.js'];
+const ALLOWED_TYPE_ONLY = ['../views/types.js', '../connection/conn.js', '../wire.js', '../diagnostics/schema.js'];
 
 const allowedAlwaysPaths = new Set(ALLOWED_ALWAYS.map((s) => resolve(scanRoot, s)));
 const allowedTypeOnlyPaths = new Set(ALLOWED_TYPE_ONLY.map((s) => resolve(scanRoot, s)));

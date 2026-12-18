@@ -5,7 +5,7 @@ import { test, expect, describe } from 'vitest';
 import { initialState, apply } from '../../src/model/app-model.js';
 import { harnessModelEvent, initialLifecycle } from '../../src/model/lifecycle.js';
 import { pendingHarnessModel, expireModelSwitch } from '../../src/model/harness-model.js';
-import type { ConnEvent } from '../../src/conn.js';
+import type { ConnEvent } from '../../src/connection/conn.js';
 import type { AppState } from '../../src/model/types.js';
 
 function ev(

@@ -3,7 +3,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, openSync, closeSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import 'fake-indexeddb/auto';
-import { Conn } from '../../src/conn.js';
+import { Conn } from '../../src/connection/conn.js';
 import { generateDeviceKeys } from '../../src/identity.js';
 import { PROTO_V, type Frame } from '../../src/wire.js';
 import { ResidentHistorySource } from '../../src/model/resident-history-source.js';

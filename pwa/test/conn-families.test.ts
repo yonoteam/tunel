@@ -1,8 +1,8 @@
 import { expect, it } from 'vitest';
-import { Conn, type Transport } from '../src/conn.js';
+import { Conn, type Transport } from '../src/connection/conn.js';
 import { TraceCache } from '../src/cache.js';
 import { generateDeviceKeys } from '../src/identity.js';
-import { PendingRequests } from '../src/conn-correlate.js';
+import { PendingRequests } from '../src/connection/conn-correlate.js';
 
 // A request family is any property of the connection that keeps its own
 // registry of request owners, so a family added later is checked without

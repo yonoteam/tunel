@@ -1,5 +1,5 @@
-import type { DeviceKeys } from './identity.js';
-import type { encodeClient } from './wire.js';
+import type { DeviceKeys } from '../identity.js';
+import type { encodeClient } from '../wire.js';
 import type { ConnEvent } from './conn.js';
 
 /** What a request family may reach in `Conn`. Every member is read at call

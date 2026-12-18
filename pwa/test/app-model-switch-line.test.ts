@@ -3,7 +3,7 @@
 // visible page. A red refusal stays until dismissed.
 import { afterEach, expect, test, vi } from 'vitest';
 import 'fake-indexeddb/auto';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import type { Handlers } from '../src/views/types.js';
 import { TraceCache } from '../src/cache.js';
 import { generateDeviceKeys } from '../src/identity.js';
@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   onEvent: undefined as ((event: ConnEvent) => void) | undefined,
   landing: vi.fn(),
 }));
-vi.mock('../src/conn.js', () => ({
+vi.mock('../src/connection/conn.js', () => ({
   Conn: class {
     on(cb: (event: ConnEvent) => void): void { mocks.onEvent = cb; }
     resume(): Promise<void> { return Promise.resolve(); }

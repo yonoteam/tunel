@@ -7,7 +7,7 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { ed25519 } from '@vendor/@noble/curves/ed25519.js';
 import { hexToBytes } from '@vendor/@noble/hashes/utils.js';
-import { Conn, type ConnEvent, type Transport } from '../src/conn.js';
+import { Conn, type ConnEvent, type Transport } from '../src/connection/conn.js';
 import { TraceCache } from '../src/cache.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { loadDeployKey } from '../src/store.js';

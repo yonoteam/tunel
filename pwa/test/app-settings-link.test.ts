@@ -3,7 +3,7 @@
 // Retain unsent device-list and usage requests and send them on the next `live` event.
 // The connection double returns `false` or `null` for these sends until a link exists.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
 
@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   limitsCarried: 0,
 }));
 
-vi.mock('../src/conn.js', () => ({
+vi.mock('../src/connection/conn.js', () => ({
   Conn: class {
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }

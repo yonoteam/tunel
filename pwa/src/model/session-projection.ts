@@ -1,6 +1,6 @@
 import type { SessionState } from '../views/types.js';
 import type { AppState } from './types.js';
-import { isLive } from '../state.js';
+import { isLive } from './state.js';
 import { directChildren, descendants, nativeControls, unidentifiedOwnerOf } from './workspaces.js';
 import { canRemoveConversation } from './removal.js';
 import { pendingHarnessModel, reportedHarnessModel } from './harness-model.js';

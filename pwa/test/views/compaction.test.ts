@@ -19,7 +19,7 @@ import { renderSessionFixture as renderSession } from '../helpers/session-fixtur
 import { renderFoundConversation, type FoundConversationState } from '../../src/views/found-conversation.js';
 import { traceRow, type TraceContext } from '../../src/views/session-parts.js';
 import { clockTime } from '../../src/views/parts.js';
-import { toTraceItems, foldCompactionSummaries, type TraceItem } from '../../src/trace.js';
+import { toTraceItems, foldCompactionSummaries, type TraceItem } from '../../src/model/trace-rows.js';
 import {
   COMPACTED_TITLE, NOT_COMPACTED_TITLE, COMPACTION_FACT, compactedPreview, tokenCount, tookSeconds,
   USAGE_LIMIT_TITLE, usageLimitPreview, MESSAGE_TITLE, UNJOINED_PREVIEW, RECORD_TITLE, EXPLAIN_LEAD,

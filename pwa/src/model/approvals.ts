@@ -1,4 +1,4 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import type { ApprovalDecision } from '../views/types.js';
 import type { ApprovalsState, Transition } from './types.js';
 

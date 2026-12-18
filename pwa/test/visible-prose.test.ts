@@ -3,7 +3,7 @@ import { afterEach, expect, test } from 'vitest';
 import { assertVisibleProse } from './walkthrough/visible-prose.js';
 import { recordBubble } from '../src/views/parts.js';
 import { chatFailureRow, traceRow, type TraceContext } from '../src/views/session-parts.js';
-import { toTraceItems, type TraceItem } from '../src/trace.js';
+import { toTraceItems, type TraceItem } from '../src/model/trace-rows.js';
 import type { Handlers } from '../src/views/types.js';
 import { DEFAULT_DISPLAY_PREFS } from '../src/store.js';
 
@@ -194,7 +194,7 @@ test.each<[string, TraceItem]>([
 });
 
 // A note the harness wrote is its text; a note the app made is the app's.
-// Mutation: drop `quoted` from the Codex warning note in `trace.ts`. The
+// Mutation: drop `quoted` from the Codex warning note in `trace-rows.ts`. The
 // warning is reported.
 test.each<[string, Record<string, unknown>]>([
   ['a warning', { method: 'warning', params: { threadId: 't', message: HARNESS } }],

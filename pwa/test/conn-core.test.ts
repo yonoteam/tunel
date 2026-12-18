@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Conn, type Transport } from '../src/conn.js';
+import { Conn, type Transport } from '../src/connection/conn.js';
 import { TraceCache } from '../src/cache.js';
 import { generateDeviceKeys } from '../src/identity.js';
 

@@ -1,10 +1,9 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import { parseAck } from '../frame-body.js';
 import type { ChatState, Transition } from './types.js';
 
-/** The chat frame type reuses the connection’s frame type to prevent drift. Import it through
- * `conn.js`, which the purity gate permits as a type-only dependency.
- * Direct `wire.js` imports are excluded by that gate. */
+/** Use the frame type delivered by ConnEvent. A type-only import keeps
+ * connection code out of the model at runtime. */
 type ChatFrame = Extract<ConnEvent, { kind: 'frame' }>['frame'];
 
 export const initialChat: ChatState = {

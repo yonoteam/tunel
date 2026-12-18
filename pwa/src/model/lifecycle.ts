@@ -1,4 +1,4 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import type { ResumeStatus } from '../views/types.js';
 import type { LifecycleState, Transition } from './types.js';
 

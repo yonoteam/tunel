@@ -6,7 +6,7 @@ import {
   renderPairing, isStandalone, randomCode, formatCode, retryDelay, PAIR_LINK_NAME, PAIR_RETRY_MAX_MS,
   type PairingDeps,
 } from '../src/views/pairing.js';
-import { PairRefusedError } from '../src/conn.js';
+import { PairRefusedError } from '../src/connection/conn.js';
 import type { PairedState } from '../src/store.js';
 
 const KEY = 'ab'.repeat(32);

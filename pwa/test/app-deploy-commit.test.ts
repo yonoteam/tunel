@@ -2,7 +2,7 @@
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
 import type { Frame } from '../src/wire.js';
@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   commits: [] as string[],
 }));
 
-vi.mock('../src/conn.js', () => ({
+vi.mock('../src/connection/conn.js', () => ({
   Conn: class {
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }

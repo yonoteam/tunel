@@ -305,7 +305,7 @@ fn body_of<P: ServerPayload>(value: P) -> Value {
 ///
 /// **Why the two vocabularies need exemplars**: the phone renders a refusal
 /// from its own tables, `REFUSED_COMMAND` and `REFUSAL_REASON` in
-/// `pwa/src/trace.ts`, and `COMMAND_WORDS` and `REASON_WORDS` in
+/// `pwa/src/model/trace-rows.ts`, and `COMMAND_WORDS` and `REASON_WORDS` in
 /// `pwa/src/model/refusals.ts`. Both tables fall back rather than refuse, so a
 /// word missing from one loses the operator's sentence and no test fails. The
 /// TypeScript walk checks the tables against one exemplar per word.

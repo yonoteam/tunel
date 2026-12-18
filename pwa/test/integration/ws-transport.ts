@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import type { Transport } from '../../src/conn.js';
+import type { Transport } from '../../src/connection/conn.js';
 
 export function wsTransport(url: string): Transport {
   const ws = new WebSocket(url);

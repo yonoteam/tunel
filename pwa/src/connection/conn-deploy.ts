@@ -1,11 +1,11 @@
-import { PROTO_V, type Frame } from './wire.js';
+import { PROTO_V, type Frame } from '../wire.js';
 import { correlate, PendingRequests } from './conn-correlate.js';
 import type { ConnCore } from './conn-core.js';
-import { signedBody, hex } from './identity.js';
-import { loadDeployKey } from './store.js';
-import { rootCommandOf, sameRootCommand, type RootCommand } from './model/root.js';
-import { unwrapDeployKey, deploySign, deployInnerString, rootInnerString } from './deploy-identity.js';
-import { parseDeployCard, parseDeployFingerprint, parseRootCard, parseRootResult } from './frame-body.js';
+import { signedBody, hex } from '../identity.js';
+import { loadDeployKey } from '../store.js';
+import { rootCommandOf, sameRootCommand, type RootCommand } from '../model/root.js';
+import { unwrapDeployKey, deploySign, deployInnerString, rootInnerString } from '../deploy-identity.js';
+import { parseDeployCard, parseDeployFingerprint, parseRootCard, parseRootResult } from '../frame-body.js';
 
 /** Deploy cards, root commands and the deploy key: enrolment, the
  * fingerprint answer, deploy and root responses, and the deploy commit. */

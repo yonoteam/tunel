@@ -4,7 +4,7 @@
 //
 // Allow one request at a time. Accept answers only for its found id and nonce.
 // Reset, close and reopen invalidate previous answers.
-import type { FoundCursorKind } from '../conn.js';
+import type { FoundCursorKind } from '../connection/conn.js';
 import type { FoundTranscript } from './types.js';
 
 export interface FoundAskState {

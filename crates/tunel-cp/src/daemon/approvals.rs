@@ -378,13 +378,7 @@ impl Cp {
             .lock()
             .expect("grant store")
             .operations()
-            .filter(|operation| {
-                operation.owner_id == model_id
-                    && !matches!(
-                        operation.phase,
-                        crate::grant::GrantPhase::Effective | crate::grant::GrantPhase::Failed
-                    )
-            })
+            .filter(|operation| operation.owner_id == model_id && !operation.phase.is_terminal())
             .map(|operation| (operation.id.clone(), operation.phase))
             .collect::<Vec<_>>();
         for (id, phase) in operations {

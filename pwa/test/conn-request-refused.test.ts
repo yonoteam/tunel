@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import { saveDeployKey } from '../src/store.js';
 import { generateDeployKey, wrapDeployKey } from '../src/deploy-identity.js';
-import type { Conn, ConnEvent } from '../src/conn.js';
+import type { Conn, ConnEvent } from '../src/connection/conn.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
 import { pairedConn, serverSend, ROOT_CARD, SNAP, rootFrame } from './helpers/conn-fixture.js';
 

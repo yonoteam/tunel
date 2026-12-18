@@ -5,7 +5,7 @@ import './helpers/jsdom-ranges.js';
 import { test, expect, vi, beforeEach } from 'vitest';
 import { stopsAppsAfterEach } from './helpers/stop-apps.js';
 import 'fake-indexeddb/auto';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
 import { modelsFrame } from './helpers/app-frames.js';
@@ -29,7 +29,7 @@ const mocks = vi.hoisted(() => ({
 
 let appRoot: HTMLElement | null = null;
 
-vi.mock('../src/conn.js', () => ({
+vi.mock('../src/connection/conn.js', () => ({
   Conn: class {
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }
@@ -634,7 +634,7 @@ test('a correlated tree removal closes its open child and keeps a refused root o
 });
 
 test('offline removal guards send nothing and arm no requests', async () => {
-  const {Conn} = await vi.importActual<typeof import('../src/conn.js')>('../src/conn.js');
+  const {Conn} = await vi.importActual<typeof import('../src/connection/conn.js')>('../src/connection/conn.js');
   const events: ConnEvent[] = [];
   const conn = new Conn({keys: generateDeviceKeys(), cache: new TraceCache(512),
     connect: () => {throw new Error('offline send tried to connect');}});

@@ -303,7 +303,7 @@ fn the_one_mark_with_an_account() -> (MarkKind, Option<&'static str>) {
 /// An exhaustive cross-product is unnecessary for independent word lookup.
 /// Keep trace exemplars here and control-frame exemplars in the proto
 /// generator: the app reads control refusals through `parseRefused` and
-/// `model/refusals.ts`, and trace refusals through `trace.ts`. Coverage of
+/// `model/refusals.ts`, and trace refusals through `model/trace-rows.ts`. Coverage of
 /// one reader does not establish coverage of the other. Each generator
 /// owns its data because one cannot import another's integration-test binary.
 fn refusal_pairs() -> Vec<(&'static str, RefusedCommand, RefusalReason)> {
@@ -820,7 +820,7 @@ struct SuiteSpec {
 }
 
 /// Declare TypeScript differences here because this process cannot execute
-/// `trace.ts`. The PWA vector test runs the real app readers and checks
+/// `model/trace-rows.ts`. The PWA vector test runs the real app readers and checks
 /// each declared verdict and asymmetry. Coverage tests also reject rows
 /// that no generated case exercises.
 /// Use one row per shape/path, as required by the asymmetry keys. Narrow

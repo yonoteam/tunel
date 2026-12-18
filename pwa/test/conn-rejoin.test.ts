@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { rejoin, type Pieces } from '../src/conn-rejoin.js';
+import { rejoin, type Pieces } from '../src/connection/conn-rejoin.js';
 import type { Frame } from '../src/wire.js';
 
 const piece = (seq: number, part: number, parts: number, chunk: string): Frame =>

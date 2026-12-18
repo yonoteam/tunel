@@ -3,7 +3,7 @@
  * client requests and encrypt replies over a fake transport.
  */
 import { expect } from 'vitest';
-import { Conn, type Transport, type ConnEvent } from '../../src/conn.js';
+import { Conn, type Transport, type ConnEvent } from '../../src/connection/conn.js';
 import { TraceCache } from '../../src/cache.js';
 import { generateDeviceKeys } from '../../src/identity.js';
 import { XXInitiator } from '../../src/noise.js';

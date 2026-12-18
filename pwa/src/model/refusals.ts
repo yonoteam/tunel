@@ -1,4 +1,4 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import type { Transition } from './types.js';
 import { EXPLAIN_LEAD } from './explain-lead.js';
 

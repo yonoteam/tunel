@@ -969,6 +969,21 @@ fn launching_harness(
     (cp, proj, tmp)
 }
 
+#[test]
+fn a_refused_pick_up_can_be_retried_after_sandbox_repair() {
+    let launcher = SwitchedSandboxLauncher::new(Liveness::Gone);
+    let (cp, _proj, _tmp) = launching_harness(launcher.clone());
+    register_stopped(&cp, "proj-aaaa", Some("sess-retry"));
+
+    assert_eq!(
+        cp.resume_resident("proj-aaaa", None).unwrap(),
+        "sandbox-unavailable"
+    );
+    launcher.give_back();
+    assert_eq!(cp.resume_resident("proj-aaaa", None).unwrap(), "resumed");
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+}
+
 fn launch_named(cp: &TestCp, proj: &Path, name: &str, nonce: &str) {
     deliver_and_settle(
         &cp.cp,

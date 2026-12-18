@@ -6,7 +6,7 @@
 // Use deferred wrap and save promises to place stop between steps. Real Argon2id cannot
 // be paused this way.
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
 import type { Handlers } from '../src/views/types.js';
@@ -47,7 +47,7 @@ vi.mock('../src/deploy-identity.js', async (importActual) => ({
   wrapDeployKey: (...args: unknown[]) => mocks.wrapDeployKey(...args),
 }));
 
-vi.mock('../src/conn.js', () => ({
+vi.mock('../src/connection/conn.js', () => ({
   Conn: class {
     on(cb: (e: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }

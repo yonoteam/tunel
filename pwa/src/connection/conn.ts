@@ -1,18 +1,18 @@
-import { diagnosticsMessage } from './diagnostics/recorder.js';
-import { DIAG_OLDER_SERVER_REFUSAL, type DiagPiece, type LinkEvent } from './diagnostics/schema.js';
-import { XXInitiator, IKInitiator, Session } from './noise.js';
-import { encodeClient, encodeHello, decodeServer, PROTO_V, type Frame, type PairPayload, type PairRequestPayload, type DeviceRow, type UsageLimits, type LaunchModelsAnswer } from './wire.js';
+import { diagnosticsMessage } from '../diagnostics/recorder.js';
+import { DIAG_OLDER_SERVER_REFUSAL, type DiagPiece, type LinkEvent } from '../diagnostics/schema.js';
+import { XXInitiator, IKInitiator, Session } from '../noise.js';
+import { encodeClient, encodeHello, decodeServer, PROTO_V, type Frame, type PairPayload, type PairRequestPayload, type DeviceRow, type UsageLimits, type LaunchModelsAnswer } from '../wire.js';
 import { rejoin as rejoinPure, isUnjoinedBody, type Pieces } from './conn-rejoin.js';
 import { correlate, PendingRequests } from './conn-correlate.js';
 import { type ConnCore } from './conn-core.js';
 import { ConnFiles } from './conn-files.js';
 import { ConnDeploy } from './conn-deploy.js';
 import { ConnLifecycle } from './conn-lifecycle.js';
-import { type DeviceKeys, signPop, signedBody, hex } from './identity.js';
-import type { PairingBundle } from './wire.js';
-import type { PairedState } from './store.js';
-import type { RootCommand } from './model/root.js';
-import type { TraceCache } from './cache.js';
+import { type DeviceKeys, signPop, signedBody, hex } from '../identity.js';
+import type { PairingBundle } from '../wire.js';
+import type { PairedState } from '../store.js';
+import type { RootCommand } from '../model/root.js';
+import type { TraceCache } from '../cache.js';
 import {
   parseCompactAck, parseHarnessModelAck,
   type FileEntry,
@@ -22,13 +22,13 @@ import {
   parseRenameRefused,
   parseRequestRefused,
   type DictationFailureStage, type DictationFailureReason,
-} from './frame-body.js';
-import type { ApprovalDecision, Harness, LaunchOn, LaunchRow } from './views/types.js';
-import type { AppRefusal } from './model/refusals.js';
-import type { RefusalReason } from './trace.js';
-import { parseDeviceList, parseRevokeAck } from './model/devices.js';
-import { MAX_RESOLVE_CANDIDATES, MAX_RESOLVE_CANDIDATE_BYTES, MAX_RESOLVE_NONCE_BYTES } from './model/path-links.js';
-import type { FoundTranscript } from './model/types.js';
+} from '../frame-body.js';
+import type { ApprovalDecision, Harness, LaunchOn, LaunchRow } from '../views/types.js';
+import type { AppRefusal } from '../model/refusals.js';
+import type { RefusalReason } from '../model/trace-rows.js';
+import { parseDeviceList, parseRevokeAck } from '../model/devices.js';
+import { MAX_RESOLVE_CANDIDATES, MAX_RESOLVE_CANDIDATE_BYTES, MAX_RESOLVE_NONCE_BYTES } from '../model/path-links.js';
+import type { FoundTranscript } from '../model/types.js';
 
 /** An absent cursor requests the transcript tail. A before cursor uses
  * a page's `from`, and an after cursor uses its `end`. */

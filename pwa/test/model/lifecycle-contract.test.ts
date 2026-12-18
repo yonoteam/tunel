@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canDecide, isLive, offersPickUp, offersStop } from '../../src/state.js';
+import { canDecide, isLive, offersPickUp, offersStop } from '../../src/model/state.js';
 import { nativeControls, spawnedStatus } from '../../src/model/workspaces.js';
 import { canRemoveConversation, canRetireResident } from '../../src/model/removal.js';
 import { closureBlocker, isBulkRemovalEligible } from '../../src/model/bulk-removal.js';

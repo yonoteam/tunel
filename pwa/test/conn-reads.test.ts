@@ -1,5 +1,5 @@
 import { test, expect, vi, describe, it, afterEach } from 'vitest';
-import type { Conn } from '../src/conn.js';
+import type { Conn } from '../src/connection/conn.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
 import {
   pairedConn, serverSend, readReader, controlRecord, connected, sentFramesIn, deliverFrameTo,

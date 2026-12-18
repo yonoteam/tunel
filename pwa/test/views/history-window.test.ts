@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, test, vi } from 'vitest';
-import { historyGeometry, historyReserveHeight, moveHistoryPane, observeHistoryWindow, paintHistoryStatus, pinHistoryNewest, renderHistoryWindow } from '../../src/views/history-window.js';
+import { atHistoryBottom, historyGeometry, historyReserveHeight, moveHistoryPane, observeHistoryWindow, paintHistoryStatus, pinHistoryNewest, renderHistoryWindow } from '../../src/views/history-window.js';
 import { EDGE_PX } from '../../src/views/session-tail.js';
 import { installTextZoom, textZoomHolds } from '../../src/views/text-zoom.js';
 import { fingersOn } from '../helpers/fingers.js';
@@ -22,6 +22,17 @@ function setup() {
   };
   return { tail, row, draw };
 }
+
+test.each([
+  { gap: 7.5, expected: true },
+  { gap: 8, expected: false },
+  { gap: 8.5, expected: false },
+])('atHistoryBottom with a $gap px gap returns $expected', ({ gap, expected }) => {
+  const { tail } = setup();
+  Object.defineProperty(tail, 'scrollHeight', { value: 500 });
+  tail.scrollTop = 400 - gap;
+  expect(atHistoryBottom(tail)).toBe(expected);
+});
 
 test('replacing the visible anchor with a folded row preserves the contributor offset', () => {
   const { tail, row, draw } = setup();
@@ -302,6 +313,72 @@ function mountedWindow() {
   const close = () => { observer.close(); tail.remove(); vi.useRealTimers(); };
   return { tail, row, paint, painted, changed, observer, scroll, settle, close };
 }
+
+test.each(['deferred', 'maintenance', 'both', 'continue', 'reverse', 'detach'])(
+  'settle reports reach the history driver before a held batch applies (%s)', async (mode) => {
+    const view = mountedWindow();
+    const { tail, paint, row, scroll, settle, observer, changed } = view;
+    try {
+      const rows = Array.from({ length: 9 }, (_, i) => row(String(i), 50));
+      paint(rows, false);
+      tail.scrollTop = 300;
+      observer.painted();
+      const request = new AbortController();
+      const reads: number[] = [];
+      let reportedRows = 0;
+      const driver = new HistoryDriver({
+        changed: vi.fn(), later: vi.fn(), cancelRead: () => request.abort(),
+        read: () => reads.push(reportedRows),
+      });
+      changed.mockImplementation((geometry, intent, reader) => queueMicrotask(() => {
+        reportedRows = geometry.drawnRows;
+        driver.approach(geometry, intent, reader);
+      }));
+      scroll(50);
+      const maintain = mode === 'maintenance' || mode === 'both';
+      if (maintain) paint(rows, true);
+      await Promise.resolve();
+      expect(reads).toEqual([9]);
+
+      let held = true;
+      const retry = vi.fn();
+      const commit = vi.fn();
+      observer.applyWhenReady(request.signal, () => {
+        if (held) return false;
+        retry();
+        if (!tail.isConnected) {
+          driver.stop();
+          return true;
+        }
+        // A short batch leaves the reader in the first third.
+        const older = rows.slice(0, mode === 'continue' ? 1 : 9).map(r => row('old-' + r.key, 50));
+        if (!paint([...older, ...rows])) return false;
+        driver.committed(false, true);
+        commit();
+        return true;
+      });
+      if (maintain) observer.maintain(() => { paint(rows, true); });
+      if (mode === 'detach') tail.remove();
+      else if (mode === 'reverse') observer.deferPaint(() => scroll(380));
+      else if (mode !== 'maintenance') observer.deferPaint(() => observer.painted());
+      held = false;
+      settle();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      if (mode === 'reverse' || mode === 'detach') {
+        if (mode === 'reverse') expect(changed).toHaveBeenCalledWith(expect.anything(), 'newer', true);
+        expect(retry).toHaveBeenCalledTimes(mode === 'reverse' ? 0 : 1);
+        expect(request.signal.aborted).toBe(true);
+        expect(driver.state.demand).toBeNull();
+        expect(commit).not.toHaveBeenCalled();
+      } else {
+        expect(commit).toHaveBeenCalledTimes(1);
+      }
+      expect(reads).toEqual(mode === 'continue' ? [9, 10] : [9]);
+    } finally { view.close(); }
+  },
+);
 
 test('an exhausted moving pane rolls back the DOM and retries the whole batch at rest', () => {
   const view = mountedWindow();

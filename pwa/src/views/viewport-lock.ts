@@ -1,5 +1,4 @@
-import { moveHistoryPane, pinHistoryNewest } from './history-window.js';
-import { EDGE_PX } from './session-tail.js';
+import { atHistoryBottom, moveHistoryPane, pinHistoryNewest } from './history-window.js';
 import { MEDIA_SETTLED_EVENT } from '../audio-capture.js';
 
 /** A viewport loss above this threshold counts as bottom coverage. The
@@ -61,8 +60,6 @@ export function readViewport(view: Window): ViewportReading | null {
   const covered = layout - height * scale > KEYBOARD_MIN_PX;
   return { height, offsetTop, covered };
 }
-
-const atNewest = (pane: HTMLElement): boolean => pane.scrollHeight - pane.scrollTop - pane.clientHeight < EDGE_PX;
 
 /** Kinds of `input` that take typed text and raise a keyboard. */
 const TYPED = new Set(['text', 'search', 'url', 'email', 'tel', 'password', 'number']);
@@ -235,7 +232,7 @@ export function attachViewportLock(view: Window): { close(): void } {
       wrote = key;
       tail = column.querySelector<HTMLElement>('.trace-tail');
       // Measure bottom pinning before relayout.
-      atBottom = tail !== null && atNewest(tail);
+      atBottom = tail !== null && atHistoryBottom(tail);
       column.style.height = `${h}px`;
       column.style.transform = y === 0 ? '' : `translateY(${y}px)`;
       // Remove home-indicator clearance when the keyboard covers the bottom.
@@ -299,7 +296,7 @@ export function attachViewportLock(view: Window): { close(): void } {
     revealed = box;
     const scroller = scrollerOf(box, held);
     if (scroller === null) { watched = null; return; }
-    const wasNewest = scroller === tail ? tailAtNewest : atNewest(scroller);
+    const wasNewest = scroller === tail ? tailAtNewest : atHistoryBottom(scroller);
     const by = (): number => revealBy(box, scroller, written());
     const move = by();
     if (move === 0) return;

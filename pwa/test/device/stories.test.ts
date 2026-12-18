@@ -4,10 +4,11 @@ import { test, expect, afterEach } from 'vitest';
 import { testWindow } from '../helpers/test-window.js';
 import { deviceStory, deviceReady, teardownLiveDeviceStory, ACTION_TIMEOUT, type Screen } from './screen.js';
 import { deviceCanRun } from './prerequisites.js';
+import { waitForHistoryReserve } from './history-spacer-proof.js';
 import path from 'node:path';
 // Use a second enrolled device to send a payload the app would not construct.
 // This checks malformed-command refusal without modifying the app build.
-import { Conn } from '../../src/conn.js';
+import { Conn } from '../../src/connection/conn.js';
 import { generateDeviceKeys } from '../../src/identity.js';
 import { TraceCache } from '../../src/cache.js';
 import { wsTransport } from '../integration/ws-transport.js';
@@ -320,6 +321,7 @@ runIf('the trace tail stays scrollable after loading earlier records', async () 
     await screen.tap('long');
     await screen.waitForText('record-600', 30_000);
 
+    await waitForHistoryReserve(screen, '[data-tail]');
     const earliestBefore = await earliestRecordNumber(screen);
     // Scroll to the oldest drawn row, the top of the rows rather than the top
     // of the pane. Above it is the history spacer's blank reserve. A reader

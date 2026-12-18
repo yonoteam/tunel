@@ -17,7 +17,7 @@ import {
 } from '../../src/model/found-words.js';
 import { FOUND_TRANSCRIPT_REFUSALS, type AppState, type FoundTranscript } from '../../src/model/types.js';
 import { apply, initialState, type AppEvent } from '../../src/model/app-model.js';
-import type { FoundCursor } from '../../src/conn.js';
+import type { FoundCursor } from '../../src/connection/conn.js';
 import type { Handlers } from '../../src/views/types.js';
 import type { Frame } from '../../src/wire.js';
 
@@ -694,21 +694,52 @@ test('a replaced found pane discards a held reply and can request the same curso
   }
 });
 
+function positionFoundWindow(tail: HTMLElement, rows: readonly { key: string }[], viewport: number) {
+  for (const { key } of rows) {
+    const row = document.createElement('div');
+    row.setAttribute('data-history-row', key);
+    tail.append(row);
+  }
+  Object.defineProperties(tail, {
+    clientHeight: { value: viewport }, scrollHeight: { value: 12_000 },
+  });
+  positionHistoryRows(tail);
+}
+
+test.each([
+  { gap: 8, live: false, end: 900, last: 'opening 299' },
+  { gap: 7.5, live: true, end: 1000, last: 'incoming 99' },
+])('live found updates that would drop visible rows at a $gap px gap leave live=$live', ({ gap, live, end, last }) => {
+  const t = follow();
+  const tail = document.createElement('div');
+  document.body.append(tail);
+  try {
+    t.answer(page(500, 900, messages('opening', 300)));
+    // A tall viewport keeps row 75 visible near the bottom. The update trims rows 0 through 99.
+    const visibleKey = t.f.state.window![75]!.key;
+    positionFoundWindow(tail, t.f.state.window!, 9000);
+    tail.scrollTop = 3000 - gap;
+    t.f.bind(tail);
+    t.tick();
+    expect(t.asks.at(-1)?.cursor).toEqual({ after: 900 });
+    t.answer(page(900, 1000, messages('incoming', 100)));
+    expect(t.f.state.live).toBe(live);
+    expect(t.f.state.followEnd).toBe(end);
+    expect(t.f.state.window?.some((row) => row.key === visibleKey)).toBe(!live);
+    expect(t.f.state.window?.at(-1)?.item).toMatchObject({ text: last });
+  } finally {
+    t.f.close();
+    tail.remove();
+  }
+});
+
 test('a late found reply cannot evict readable rows or reask on paint', async () => {
   const t = follow();
   const tail = document.createElement('div');
   document.body.append(tail);
   try {
     t.answer(page(500, 900, messages('opening', 300)));
-    for (const { key } of t.f.state.window!) {
-      const row = document.createElement('div');
-      row.setAttribute('data-history-row', key);
-      tail.append(row);
-    }
-    Object.defineProperties(tail, {
-      clientHeight: { value: 100 }, scrollHeight: { value: 12_000 },
-    });
-    positionHistoryRows(tail);
+    positionFoundWindow(tail, t.f.state.window!, 100);
     t.f.bind(tail);
     demand(t.f, 'older');
     expect(t.asks.at(-1)?.cursor).toEqual({ before: 500 });

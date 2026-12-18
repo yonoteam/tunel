@@ -12,6 +12,10 @@ export function scheduleHistoryRetry(ms: number, fn: () => void): () => void {
 /** A tail scrolled to within this many pixels of its end counts as pinned. */
 export const EDGE_PX = 8;
 
+export function atHistoryBottom(pane: HTMLElement): boolean {
+  return pane.scrollHeight - pane.scrollTop - pane.clientHeight < EDGE_PX;
+}
+
 function scrollGeometry(tail: HTMLElement) {
   return { top: tail.scrollTop, viewport: tail.clientHeight, height: tail.scrollHeight };
 }
@@ -233,7 +237,7 @@ function createPanePosition(tail: HTMLElement) {
     note = {
       back: block ? holdPlace(block, 0, top) : () => null,
       top,
-      newest: tail.scrollHeight - tail.scrollTop - tail.clientHeight < EDGE_PX,
+      newest: atHistoryBottom(tail),
       width,
     };
   }
@@ -369,6 +373,7 @@ export function observeHistoryWindow(
   let intent: HistoryDirection | null = null;
   let pending: { signal: AbortSignal; apply: () => boolean } | null = null;
   let deferredPaint: (() => void) | null = null;
+  let paintingAtRest = false;
   let maintenance: (() => void) | null = null;
   let blankAsked = false;
   let allowInitialFill = true;
@@ -392,7 +397,7 @@ export function observeHistoryWindow(
     }
     changed(geometry, intent, reader);
     // Adapters process reader intent in a microtask before a held draw can run.
-    if (pending) queueMicrotask(apply);
+    if (pending && !paintingAtRest) queueMicrotask(apply);
   };
   const scroll = () => {
     const geometry = scrollGeometry(tail);
@@ -424,18 +429,25 @@ export function observeHistoryWindow(
   tail.addEventListener('touchstart', markGesture, { passive: true });
   tail.addEventListener('wheel', markGesture, { passive: true });
   const stopSettled = position.onSettled(() => {
-    if (pending) queueMicrotask(apply);
     const paint = deferredPaint;
     deferredPaint = null;
-    if (!tail.isConnected) return;
-    if (paint) paint();
-    if (maintenance && position.needsMaintenance()) position.maintain(maintenance);
-    if (inBlank(historyGeometry(tail))) {
-      const first = tail.querySelector(':scope > [data-history-row]');
-      if (first) position.write(tail.scrollTop + first.getBoundingClientRect().top
-        - tail.getBoundingClientRect().top - tail.clientTop);
+    // Both paints can report the old window. Let adapters process both
+    // before a held batch commits and clears the outstanding demand.
+    paintingAtRest = true;
+    try {
+      if (!tail.isConnected) return;
+      if (paint) paint();
+      if (maintenance && position.needsMaintenance()) position.maintain(maintenance);
+      if (inBlank(historyGeometry(tail))) {
+        const first = tail.querySelector(':scope > [data-history-row]');
+        if (first) position.write(tail.scrollTop + first.getBoundingClientRect().top
+          - tail.getBoundingClientRect().top - tail.clientTop);
+      }
+      position.notePlace();
+    } finally {
+      paintingAtRest = false;
+      if (pending) queueMicrotask(apply);
     }
-    position.notePlace();
   });
   // A turn of the phone re-wraps the text: the place being read is put back
   // at the top, or the newest kept at the end. A width a text-zoom pinch

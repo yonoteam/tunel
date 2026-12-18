@@ -879,7 +879,7 @@ fn inbound(cp: &Arc<Cp>, device_id: String, frame: Frame) -> anyhow::Result<()> 
             let Some(slot) = cp.take_worker_slot() else {
                 // A capacity refusal is answered at once, rather than leaving
                 // the screen that asked empty until the phone's read deadline
-                // (`pendingReads` in `pwa/src/conn-files.ts`) expires.
+                // (`pendingReads` in `pwa/src/connection/conn-files.ts`) expires.
                 tracing::warn!(
                     model_id,
                     in_flight = MAX_INBOUND_WORKERS,

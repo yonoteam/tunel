@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import type { CaptureSession } from '../src/audio-capture.js';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import type { Handlers } from '../src/views/types.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
@@ -28,7 +28,7 @@ vi.mock('../src/audio-capture.js', async (importOriginal) => ({
   startPcmCapture: (onChunk: (bytes: Uint8Array) => void) => mocks.startCapture(onChunk),
 }));
 
-vi.mock('../src/conn.js', () => ({
+vi.mock('../src/connection/conn.js', () => ({
   Conn: class {
     on(cb: (event: ConnEvent) => void): void { mocks.onCb = cb; }
     resume(): Promise<void> { return Promise.resolve(); }

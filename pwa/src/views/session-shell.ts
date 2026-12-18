@@ -3,7 +3,7 @@ import { el, statePill, shortDir, dismissible, message } from './parts.js';
 import { thinkingGears } from './gears.js';
 import { setSlideAvailable, slideToConfirm } from './slider.js';
 import type { Handlers, StopStatus, ChatStatus } from './types.js';
-import { offersPickUp } from '../state.js';
+import { offersPickUp } from '../model/state.js';
 import {
   stopStatusText, stopBannerClass, resumeStatusText, resumeBannerClass, resumeBannerIcon, stopBannerIcon,
 } from './session-status.js';

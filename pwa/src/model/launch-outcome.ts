@@ -1,4 +1,4 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import { launchRefusalLine, launchStarting } from './server-words.js';
 
 // Derive launch decisions here without changing slices.

@@ -8,8 +8,8 @@ import {
 } from './store.js';
 import { generateDeployKey, wrapDeployKey, deployFingerprint, deployFingerprintOfHex } from './deploy-identity.js';
 import { TraceCache } from './cache.js';
-import { Conn, type Transport, type ConnEvent } from './conn.js';
-import { isUnjoinedBody } from './conn-rejoin.js';
+import { Conn, type Transport, type ConnEvent } from './connection/conn.js';
+import { isUnjoinedBody } from './connection/conn-rejoin.js';
 import { renderSettings } from './views/settings.js';
 import { versionLabel } from './model/version.js';
 import { Recorder } from './diagnostics/recorder.js';
@@ -53,7 +53,7 @@ import {
 } from './model/root.js';
 import { frameAffectsView, type Frame } from './wire.js';
 import { coalesceRerender } from './render-schedule.js';
-import { isLive } from './state.js';
+import { isLive } from './model/state.js';
 import { initialState, apply, type AppEvent } from './model/app-model.js';
 import {
   conversationChannel, descendants, groupWorkspaces, nativeControls, unidentifiedOwnerOf,

@@ -4,7 +4,7 @@
 import 'fake-indexeddb/auto';
 import '../helpers/jsdom-ranges.js';
 import { Agent, setGlobalDispatcher } from 'undici';
-import { Conn, type ConnEvent } from '../../src/conn.js';
+import { Conn, type ConnEvent } from '../../src/connection/conn.js';
 import { generateDeviceKeys, type DeviceKeys } from '../../src/identity.js';
 import { TraceCache } from '../../src/cache.js';
 import { wsTransport } from '../integration/ws-transport.js';

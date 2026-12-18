@@ -1,4 +1,4 @@
-import type { Frame } from './wire.js';
+import type { Frame } from '../wire.js';
 
 /** Exact body text emitted by older clients when incompatible part sets failed
  * to join. Other omission markers cannot be repaired by fetching them again. */

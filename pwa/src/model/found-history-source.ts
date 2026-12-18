@@ -1,4 +1,4 @@
-import type { FoundCursor, FoundCursorKind } from '../conn.js';
+import type { FoundCursor, FoundCursorKind } from '../connection/conn.js';
 import type { FoundAnswer } from './found-follow.js';
 import type { FoundTranscript } from './types.js';
 import type { HistoryAsk, HistoryReply, HistorySource } from './history.js';

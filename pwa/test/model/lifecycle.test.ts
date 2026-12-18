@@ -3,7 +3,7 @@ import {
   initialLifecycle, stopEvent, resumeEvent, compactEvent, harnessModelEvent,
   requestStop, requestResume, launchRequested, launchSettled,
 } from '../../src/model/lifecycle.js';
-import type { ConnEvent } from '../../src/conn.js';
+import type { ConnEvent } from '../../src/connection/conn.js';
 
 function stop(nonce: string, result: string): Extract<ConnEvent, { kind: 'stop' }> {
   return { kind: 'stop', modelId: 'm1', nonce, mode: 'stop', state: 'acknowledged', result };

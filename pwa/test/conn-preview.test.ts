@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, vi, describe, it, afterEach } from 'vitest';
-import type { Conn } from '../src/conn.js';
+import type { Conn } from '../src/connection/conn.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
 import { apply, initialState, type AppEvent } from '../src/model/app-model.js';
 import type { AppState } from '../src/model/types.js';

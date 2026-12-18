@@ -1,6 +1,6 @@
 import { startPcmCapture, type CaptureSession } from './audio-capture.js';
 import { DictationTransport, type DictationConn } from './dictation-transport.js';
-import type { ConnEvent } from './conn.js';
+import type { ConnEvent } from './connection/conn.js';
 // Types only: the editor module is loaded at run time (`/editor.js`).
 import type { EditorHandle } from './editor/editor.js';
 

@@ -10,7 +10,7 @@ import { test, expect, vi, beforeEach, afterEach, describe } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import 'fake-indexeddb/auto';
-import type { ConnEvent, Transport } from '../src/conn.js';
+import type { ConnEvent, Transport } from '../src/connection/conn.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { TraceCache } from '../src/cache.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
@@ -51,8 +51,8 @@ const mocks = vi.hoisted(() => ({
   retries: 0,
 }));
 
-vi.mock('../src/conn.js', async () => {
-  const actual = await vi.importActual<typeof import('../src/conn.js')>('../src/conn.js');
+vi.mock('../src/connection/conn.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/connection/conn.js')>('../src/connection/conn.js');
   return {
     ...actual,
     Conn: class {
@@ -101,7 +101,7 @@ vi.mock('../src/conn.js', async () => {
 });
 
 async function realConn(opts: { appOpenTimeoutMs?: number } = {}) {
-  const { Conn } = await vi.importActual<typeof import('../src/conn.js')>('../src/conn.js');
+  const { Conn } = await vi.importActual<typeof import('../src/connection/conn.js')>('../src/connection/conn.js');
   const sent: Uint8Array[] = [];
   const t: Transport = {
     send: (x) => { sent.push(x as Uint8Array); },
@@ -1279,7 +1279,7 @@ const proto = JSON.parse(readFileSync(path.join(REPO, 'crates/proto/tests/consta
 
 describe('constants', () => {
   test('the_open_deadline_exceeds_the_worst_case_open', async () => {
-    const { appOpenTimeoutMs } = await vi.importActual<typeof import('../src/conn.js')>('../src/conn.js');
+    const { appOpenTimeoutMs } = await vi.importActual<typeof import('../src/connection/conn.js')>('../src/connection/conn.js');
     const grace = constants.app_stop_grace_ms;
     const stopMargin = constants.app_stop_margin_ms;
     const query = constants.app_query_deadline_ms;

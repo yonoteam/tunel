@@ -1,11 +1,11 @@
-import { PROTO_V, type Frame } from './wire.js';
+import { PROTO_V, type Frame } from '../wire.js';
 import { correlate, PendingRequests } from './conn-correlate.js';
 import type { ConnCore } from './conn-core.js';
 import type { StopMode } from './conn.js';
-import { signedBody, hex } from './identity.js';
-import { parseAck, parseApprovalAck, parseCancelNativeAck, parseForgetManyAck } from './frame-body.js';
-import type { ApprovalDecision, Harness, LaunchOn } from './views/types.js';
-import { MAX_IDS_PER_REQUEST } from './model/bulk-removal.js';
+import { signedBody, hex } from '../identity.js';
+import { parseAck, parseApprovalAck, parseCancelNativeAck, parseForgetManyAck } from '../frame-body.js';
+import type { ApprovalDecision, Harness, LaunchOn } from '../views/types.js';
+import { MAX_IDS_PER_REQUEST } from '../model/bulk-removal.js';
 
 /** Launching, resuming, stopping and forgetting residents, cancelling a
  * native child, answering approvals and sending chat. */

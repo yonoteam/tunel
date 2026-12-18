@@ -1,6 +1,6 @@
 /** The shared view helpers supply presentation rules so views use consistent rows and labels. */
 
-import { isLive } from '../state.js';
+import { isLive } from '../model/state.js';
 
 /** The one word for something being fetched. Inside a panel it is drawn on the left,
  *  and for a whole area it is centred. */

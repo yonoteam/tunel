@@ -544,7 +544,7 @@ handle_line() {
         *use-a-tool*)
             # A tool_use record, in the exact shape the real harness emits
             # under --output-format stream-json (see target-check-harness.ts,
-            # which renders the same shape, and trace.ts's `blocks()`, which
+            # which renders the same shape, and trace-rows.ts's `blocks()`, which
             # parses it). A story that needs a disclosure on a live trace has
             # no other way to get one — the echo below only ever produces text.
             printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}\n'

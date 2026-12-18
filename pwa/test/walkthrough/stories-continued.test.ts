@@ -11,7 +11,7 @@ import { story } from './story.js';
 import { Phone } from './phone.js';
 import { added, demand, keys, start } from './history-demand.js';
 import { walkthroughCanRun } from './prerequisites.js';
-import { Conn, type ConnEvent, type Transport } from '../../src/conn.js';
+import { Conn, type ConnEvent, type Transport } from '../../src/connection/conn.js';
 import { generateDeviceKeys, signedBody, type DeviceKeys } from '../../src/identity.js';
 import { TraceCache } from '../../src/cache.js';
 import { PROTO_V, type Frame } from '../../src/wire.js';

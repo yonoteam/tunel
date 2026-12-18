@@ -3,7 +3,7 @@
 import { test, expect, vi, describe, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { launchModelsAnswerTimeoutMs, type Conn, type ConnEvent } from '../src/conn.js';
+import { launchModelsAnswerTimeoutMs, type Conn, type ConnEvent } from '../src/connection/conn.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
 import { pairedConn, serverSend } from './helpers/conn-fixture.js';
 

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isLive, offersStop, offersPickUp } from '../src/state.js';
+import { isLive, offersStop, offersPickUp } from '../src/model/state.js';
 
 const ALL = ['starting', 'running', 'handing-off', 'reconfiguring', 'handed-off', 'stopped', 'unreachable'];
 

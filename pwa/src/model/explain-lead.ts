@@ -5,7 +5,7 @@
 
 /** The lead sentence that opens each disclosure, before a blank line and the
  * raw detail. It is written for the resident reading a copied explanation.
- * Failure rows take theirs from `failureLead` in `trace.ts`, and a landing
+ * Failure rows take theirs from `failureLead` in `trace-rows.ts`, and a landing
  * refusal's lead is its `refusalLine`. */
 export const EXPLAIN_LEAD = {
   'unknown-record': 'This record has no wording in this app.',

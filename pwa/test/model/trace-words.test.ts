@@ -10,7 +10,7 @@ import {
 } from '../../src/model/trace-words.js';
 import { SANDBOX_UNAVAILABLE_SENTENCE } from '../../src/model/refusals.js';
 import { FOUND_TOO_LARGE } from '../../src/model/found-words.js';
-import { GRANT_OUTCOMES, GRANT_PHASES } from '../../src/trace.js';
+import { GRANT_OUTCOMES, GRANT_PHASES } from '../../src/model/trace-rows.js';
 
 test('the conversation’s labels read in the operator’s words', () => {
   expect(UNKNOWN_RECORD_LABEL).toBe('Unknown record');

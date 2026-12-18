@@ -6,7 +6,7 @@
 import { test, expect, vi, beforeEach } from 'vitest';
 import { approvalRow, approvalResolvedRow, approvalStatusText, ANSWER_WITHHELD, OUTCOMES, type ApprovalContext } from '../../src/views/approval.js';
 import type { ApprovalItem, ApprovalResolvedItem } from '../../src/views/approval.js';
-import type { ApprovalQuestionView } from '../../src/trace.js';
+import type { ApprovalQuestionView } from '../../src/model/trace-rows.js';
 import type { ApprovalStatus } from '../../src/views/types.js';
 
 const h = {

@@ -1,5 +1,5 @@
 import { afterEach, test, expect, vi } from 'vitest';
-import { correlate, PendingRequests } from '../src/conn-correlate.js';
+import { correlate, PendingRequests } from '../src/connection/conn-correlate.js';
 
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 

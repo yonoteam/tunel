@@ -1,6 +1,6 @@
-import type { ConnEvent } from '../conn.js';
+import type { ConnEvent } from '../connection/conn.js';
 import type { ListView, ModelRow } from '../views/types.js';
-import { isLive } from '../state.js';
+import { isLive } from './state.js';
 import type { RemovalState, Transition } from './types.js';
 import type { ActivityRow } from './types.js';
 import { descendants } from './workspaces.js';

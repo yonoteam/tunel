@@ -16,7 +16,7 @@ import { story } from './story.js';
 import { Phone } from './phone.js';
 import { launchFromTheApp } from './flows.js';
 import { walkthroughCanRun } from './prerequisites.js';
-import { Conn } from '../../src/conn.js';
+import { Conn } from '../../src/connection/conn.js';
 import { type Frame } from '../../src/wire.js';
 import { testWindow } from '../helpers/test-window.js';
 import { GRANT_PHASE_PREVIEW } from '../../src/model/trace-words.js';

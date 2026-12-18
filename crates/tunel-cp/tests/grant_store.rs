@@ -707,6 +707,68 @@ fn covering_restricted_non_codex_policy_is_not_rejected_as_a_codex_gate() {
 }
 
 #[test]
+fn competing_grant_is_rejected_at_every_unresolved_phase() {
+    use GrantPhase::*;
+    use GrantTransitionEvidence::*;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let mut store = GrantStore::open(&base.join("store")).unwrap();
+    let first = operation(base);
+    store.request(first.clone()).unwrap();
+    register_effective(&mut store, &first.id, "generation-2");
+
+    // Both requests extend the same valid head, so a stale generation cannot explain a refusal.
+    let head = store
+        .get(&first.id)
+        .unwrap()
+        .registered_desired_policy
+        .clone()
+        .unwrap();
+    let extend = |path: &str, generation: &str| {
+        GrantOperation::new(
+            first.owner_id.clone(),
+            "generation-2".into(),
+            base.join(path),
+            head.revision.clone(),
+            head.clone(),
+            vec![],
+            first.owner_harness,
+            generation.into(),
+        )
+        .unwrap()
+    };
+    let pending = extend("second", "generation-3");
+    let competitor = extend("third", "generation-4");
+    store.request(pending.clone()).unwrap();
+    let check = |store: &mut GrantStore| {
+        let error = store.request(competitor.clone()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unresolved write-grant operation"),
+            "{error}"
+        );
+    };
+    check(&mut store);
+    for (from, to, evidence) in [
+        (ApprovedDesired, StoppingOld, NoAdditionalEvidence),
+        (StoppingOld, StartingNew, OldGenerationStopped),
+        (StartingNew, AwaitingRegistration, ReplacementMayHaveStarted),
+        (
+            AwaitingRegistration,
+            RollingBack,
+            HarnessConfigurationChanged,
+        ),
+    ] {
+        store
+            .compare_and_set(&pending.id, from, to, evidence)
+            .unwrap();
+        check(&mut store);
+    }
+}
+
+#[test]
 fn sequential_effective_grants_extend_only_the_current_durable_head_after_reload() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().join("home");

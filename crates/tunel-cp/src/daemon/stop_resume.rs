@@ -1,6 +1,8 @@
 //! Stopping, resuming and handing off a resident: the kill path, the
 //! in-flight mark, and the terminal resume command.
 
+mod decisions;
+
 use super::{
     launch_refusal, session_in_use, Cp, HolderRule, LaunchOptions, LifecycleClaim, StopMode, Trace,
     PICK_UP_STOP_FIRST,
@@ -154,15 +156,8 @@ impl Cp {
             }
             return Ok("not-found");
         };
-        let declare = match (mode, declare) {
-            (_, Some(ev)) => Some(ev),
-            // Without a reported session, a relaunch would start new work with
-            // no context, so there is no restart to declare.
-            (StopMode::Interrupt, None) if rec.session_id.is_some() => {
-                Some(lifecycle::Event::RestartDeclared)
-            }
-            _ => None,
-        };
+        let decisions::StopPlan { declare, relaunch } =
+            decisions::stop_plan(mode, declare, rec.session_id.as_deref());
         if let Some(ev) = &declare {
             self.registry.with(|registry| {
                 if registry.apply(model_id, ev)?.is_some() {
@@ -285,20 +280,14 @@ impl Cp {
                 Ok("failed")
             }
             StopOutcome::Stopped => {
-                let relaunch = match mode {
-                    StopMode::Stop => None,
-                    StopMode::Interrupt => {
-                        if rec.session_id.is_none() {
-                            tracing::info!(
-                                model_id,
-                                unit = %rec.unit,
-                                "the resident was stopped and not brought back: it had reported no session to resume"
-                            );
-                        }
-                        rec.session_id.clone()
-                    }
-                };
                 let Some(session_id) = relaunch else {
+                    if mode == StopMode::Interrupt {
+                        tracing::info!(
+                            model_id,
+                            unit = %rec.unit,
+                            "the resident was stopped and not brought back: it had reported no session to resume"
+                        );
+                    }
                     self.apply_confirmed_owner_outcome(
                         claim,
                         &confirmed_event,
@@ -347,7 +336,7 @@ impl Cp {
                     rec.harness,
                     LaunchOptions {
                         prompt: None,
-                        resume: Some(session_id),
+                        resume: Some(session_id.to_owned()),
                         harness_model: rec.harness_model.clone(),
                         provider: rec.provider,
                         authority_generation,
@@ -538,33 +527,25 @@ impl Cp {
         ));
         if let Err(err) = launched {
             tracing::warn!(model_id, error = %err, "the resident could not be brought back");
-            // A separate word, so the phone can say what to do: the fix is at
-            // the desk, and another pick-up would fail on the same sandbox.
-            let word = if crate::sandbox_policy::SandboxUnavailable::in_chain(&err) {
-                "sandbox-unavailable"
-            } else {
-                "failed"
-            };
+            let sandbox = crate::sandbox_policy::SandboxUnavailable::in_chain(&err);
             // The probe runs before the transaction, because the registry lock
             // blocks every other writer, in this process and in any one-shot
             // CLI, for as long as it is held.
             let liveness = self.launcher.liveness(&rec.unit);
-            let confirmed_gone = liveness == Liveness::Gone;
-            let event = lifecycle::Event::StartupDeadlinePassed { liveness };
-            let result = if confirmed_gone {
+            let (word, recovery) = decisions::pick_up_failure(sandbox, liveness);
+            let result = match recovery {
                 // Nothing started, so the session returns to its state before
                 // the pick-up: its state, label and history stay, and the trace
                 // records why it did not resume. "Never started" would be true
                 // of this attempt and false of the session.
-                let because = if word == "sandbox-unavailable" {
-                    launch_refusal::SANDBOX
-                } else {
-                    launch_refusal::FAILED
-                };
-                self.restore_refused_pick_up(claim, &rec, because)
-            } else {
-                self.registry
-                    .with(|r| r.apply(model_id, &event).map(|_| ()))
+                decisions::Recovery::Restore(reason) => {
+                    self.restore_refused_pick_up(claim, &rec, reason)
+                }
+                decisions::Recovery::Deadline(liveness) => {
+                    let event = lifecycle::Event::StartupDeadlinePassed { liveness };
+                    self.registry
+                        .with(|r| r.apply(model_id, &event).map(|_| ()))
+                }
             };
             if let Err(err) = result {
                 tracing::warn!(

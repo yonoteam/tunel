@@ -15,11 +15,11 @@
 
 import { clockTime, dismissible, el, triIcon, unfold, withToneIcon } from './parts.js';
 import { EXPLAIN_LEAD } from '../model/trace-words.js';
-import { canDecide } from '../state.js';
+import { canDecide } from '../model/state.js';
 import type { ApprovalDecision, ApprovalStatus, Handlers } from './types.js';
 import {
   detailOf, type ApprovalCardView, type ApprovalOutcome, type ApprovalQuestionView, type TraceItem,
-} from '../trace.js';
+} from '../model/trace-rows.js';
 
 /** Derive item types from `TraceItem` so they remain consistent with parser output. */
 export type ApprovalItem = Extract<TraceItem, { kind: 'approval' }>;

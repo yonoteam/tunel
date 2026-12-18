@@ -100,7 +100,7 @@ pub fn cache_ms_for(debug_build: bool, raw: Option<&str>) -> i64 {
 /// a slow network round trip to the account service. The harnesses run
 /// concurrently, so a check that reaches this limit ends about [`DEADLINE_MS`]
 /// after it starts. The phone stops waiting after `usageAnswerTimeoutMs`
-/// (default 20 000 ms, in `pwa/src/conn.ts`). That the check ends inside that
+/// (default 20 000 ms, in `pwa/src/connection/conn.ts`). That the check ends inside that
 /// wait is an expectation from the two constants, not a measurement.
 pub const DEADLINE_MS: i64 = 10_000;
 

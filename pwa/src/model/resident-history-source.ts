@@ -1,4 +1,4 @@
-import type { Conn } from '../conn.js';
+import type { Conn } from '../connection/conn.js';
 import type { Frame } from '../wire.js';
 import { HISTORY_RANGE_RECORDS, type HistoryAsk, type HistoryReply, type HistorySource } from './history.js';
 

@@ -1,5 +1,5 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { Conn, foundTranscriptTimeoutMs } from '../src/conn.js';
+import { Conn, foundTranscriptTimeoutMs } from '../src/connection/conn.js';
 import { TraceCache } from '../src/cache.js';
 import { generateDeviceKeys } from '../src/identity.js';
 import { PROTO_V, type Frame } from '../src/wire.js';

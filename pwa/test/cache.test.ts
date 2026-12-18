@@ -1,7 +1,7 @@
 import { test, expect } from 'vitest';
 import { TraceCache } from '../src/cache.js';
 import type { Frame } from '../src/wire.js';
-import { LEGACY_UNJOINED_TEXT } from '../src/conn-rejoin.js';
+import { LEGACY_UNJOINED_TEXT } from '../src/connection/conn-rejoin.js';
 
 const f = (seq: number, channel = 'trace/m1'): Frame => ({
   v: 1, channel, model_id: channel.slice('trace/'.length), seq, ts: seq,

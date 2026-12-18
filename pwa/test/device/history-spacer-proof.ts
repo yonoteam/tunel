@@ -1,10 +1,20 @@
 import { expect } from 'vitest';
 import type { Screen } from './screen.js';
 
+// Cached rows can appear before the opening subscription confirms earlier history.
+export async function waitForHistoryReserve(screen: Screen, paneSelector: string): Promise<void> {
+  const pane = screen.page.locator(paneSelector);
+  await screen.waitFor(() => pane.evaluate((node) => {
+    const spacer = node.querySelector(':scope > [data-history-spacer]');
+    return (spacer?.getBoundingClientRect().height ?? 0) > 0;
+  }), `a positive history reserve in ${paneSelector}`);
+}
+
 export async function assertEarlierSpacerSwap(
   screen: Screen, paneSelector: string, keyAttribute = 'data-history-row',
 ): Promise<{ added: number; height: number }> {
   expect(screen.page.viewportSize()).toEqual({ width: 414, height: 896 });
+  await waitForHistoryReserve(screen, paneSelector);
   const pane = screen.page.locator(paneSelector);
   const before = await pane.evaluate((node, key) => {
     const tail = node as HTMLElement;

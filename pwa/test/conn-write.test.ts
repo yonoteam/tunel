@@ -1,5 +1,5 @@
 import { test, expect, vi, describe, afterEach } from 'vitest';
-import type { ConnEvent } from '../src/conn.js';
+import type { ConnEvent } from '../src/connection/conn.js';
 import { PROTO_V, type Frame } from '../src/wire.js';
 import { EDIT_MAX_BYTES, WRITE_PART_FRAME_BYTES } from '../src/model/editor-limits.js';
 import { splitForUpload, fitsWithWorstCase } from '../src/upload.js';

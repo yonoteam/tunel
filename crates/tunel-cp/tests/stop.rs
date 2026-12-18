@@ -1001,6 +1001,30 @@ fn hard_stop_still_stops_reconfiguring() {
     );
 }
 
+#[test]
+fn interrupt_with_a_session_does_not_relaunch_a_missing_unit() {
+    let (cp, launcher) = harness_with_stop_outcome(StopOutcome::NotFound);
+    register(
+        &cp,
+        "proj-aaaa",
+        ResidentState::Running,
+        Some("sess-missing-unit"),
+    );
+
+    assert_eq!(
+        cp.cp
+            .stop_resident("proj-aaaa", StopMode::Interrupt)
+            .unwrap(),
+        "not-found"
+    );
+    assert_eq!(launcher.stop_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(launcher.launch_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        cp.cp.registry_state("proj-aaaa").unwrap(),
+        ResidentState::Stopped
+    );
+}
+
 /// The control plane stamps the restart before killing and never writes
 /// `Stopped` before relaunch. That state authorizes irreversible forget, which
 /// a separate CLI/daemon process cannot serialize using the local gate alone.

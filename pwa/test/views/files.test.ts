@@ -652,7 +652,11 @@ describe('the reader as a span', () => {
     const root = mountWith({ ...h, onReadWindow: spy },
       readerView({ total: 40000, windows: [{ offset: 0, length: 9000, text: 'x' }] }));
     const sc = root.querySelector('[data-reader-scroll]') as HTMLElement;
-    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 1500 });
+    // Prefetch starts one viewport before the end, well before the conversation follow threshold.
+    giveGeometry(sc, { clientHeight: 600, scrollHeight: 2000, scrollTop: 799 });
+    sc.dispatchEvent(new Event('scroll'));
+    expect(spy).not.toHaveBeenCalled();
+    sc.scrollTop = 800;
     sc.dispatchEvent(new Event('scroll'));
     expect(spy).toHaveBeenCalledWith('m1', 'f.md', 9000);
   });

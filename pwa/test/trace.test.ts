@@ -6,7 +6,7 @@ import { test, expect, vi } from 'vitest';
 import {
   toTraceItems, suggestionLabel, RECORD_TYPES, TUNEL_SUBTYPES, APPROVAL_OUTCOMES,
   type TraceItem,
-} from '../src/trace.js';
+} from '../src/model/trace-rows.js';
 import { traceRow, type TraceContext } from '../src/views/session-parts.js';
 import { type SessionState } from '../src/views/session.js';
 import { renderSessionFixture as renderSession } from './helpers/session-fixture.js';
@@ -14,7 +14,7 @@ import type { Frame } from '../src/wire.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { clockTime } from '../src/views/parts.js';
-import { failureLead } from '../src/trace.js';
+import { failureLead } from '../src/model/trace-rows.js';
 import { GRANT_OUTCOME_PREVIEW, GRANT_PHASE_PREVIEW, GRANT_REASON_SENTENCE, NOTE_TITLE, RECORD_TITLE, STARTED_TITLE, recordPreview } from '../src/model/trace-words.js';
 
 const titleOf = (row: Element) => row.querySelector('[data-record-title]')?.textContent;

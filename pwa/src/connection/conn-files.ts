@@ -1,16 +1,16 @@
-import { PROTO_V, type Frame } from './wire.js';
+import { PROTO_V, type Frame } from '../wire.js';
 import { correlate, PendingRequests } from './conn-correlate.js';
 import type { ConnCore } from './conn-core.js';
 import type { FoundCursor, FoundCursorKind, WritePart } from './conn.js';
-import { signedBody, hex } from './identity.js';
+import { signedBody, hex } from '../identity.js';
 import {
   parseListing, parseFileListing, parseFileWindow, parseFileWrite, parsePreviewReady, parsePreviewRefused,
   parseFoundTranscript, parseAppReady, parseAppRefused, parseLaunchModelsAnswer, parseRefused,
-} from './frame-body.js';
-import type { LaunchRow } from './views/types.js';
-import { REFUSAL_REASONS, type RefusalReason } from './trace.js';
-import type { FoundTranscript } from './model/types.js';
-import { WRITE_PART_FRAME_BYTES } from './model/editor-limits.js';
+} from '../frame-body.js';
+import type { LaunchRow } from '../views/types.js';
+import { REFUSAL_REASONS, type RefusalReason } from '../model/trace-rows.js';
+import type { FoundTranscript } from '../model/types.js';
+import { WRITE_PART_FRAME_BYTES } from '../model/editor-limits.js';
 
 /** The signed fields of one part of a save, before its timestamp. */
 function writeFields(p: WritePart, nonce: string) {

@@ -9,7 +9,7 @@ import {
   parseResolvePathsAnswer,
   parseFinishedChildrenAnswer, parseAppReady,
 } from '../src/frame-body.js';
-import { rejoin, type Pieces } from '../src/conn-rejoin.js';
+import { rejoin, type Pieces } from '../src/connection/conn-rejoin.js';
 import type { Frame } from '../src/wire.js';
 
 it('app_ready carries manifest when present and omits it when absent', () => {
@@ -840,7 +840,7 @@ describe('a record delivered in pieces', () => {
 
   it('leaves the note for a set that would not rejoin intact', () => {
     // An invalid rejoined body becomes an `omitted_bytes` note displayed by
-    // `trace.ts`. A structured parser for trace records could reject and hide
+    // `trace-rows.ts`. A structured parser for trace records could reject and hide
     // that omission notice.
     const first = rejoin(new Map(), piece(5, 0, 2, 'not '));
     expect(first.frame).toBeNull();

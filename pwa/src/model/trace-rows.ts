@@ -6,14 +6,14 @@
  * harness field selects their parser. Parse control-plane records identically
  * for either harness before applying harness-specific interpretation.
  */
-import type { Harness } from './views/types.js';
-import type { CoordinatorOrigin } from './model/types.js';
+import type { Harness } from '../views/types.js';
+import type { CoordinatorOrigin } from './types.js';
 import {
   COMMAND_WORDS as REFUSED_COMMAND, REFUSAL_SENTENCE, own, refusalLabel, refusalLine,
   type RefusedCommand, type RefusalReason,
-} from './model/refusals.js';
-import { rowReasonSentence } from './model/server-words.js';
-import { EXPLAIN_LEAD, SUB_AGENT_ERROR_LABEL, SUB_AGENT_NOTICE_LABEL, type NoteTitle } from './model/trace-words.js';
+} from './refusals.js';
+import { rowReasonSentence } from './server-words.js';
+import { EXPLAIN_LEAD, SUB_AGENT_ERROR_LABEL, SUB_AGENT_NOTICE_LABEL, type NoteTitle } from './trace-words.js';
 
 /** A record too large to draw, whether the control plane refused it or
  * stored it as an omission marker. */

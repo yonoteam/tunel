@@ -2,7 +2,7 @@ import { HistoryDiagnostics } from '../diagnostics/history.js';
 import { dismissible } from './parts.js';
 import type { Handlers, Harness, ApprovalStatus } from './types.js';
 import type { Frame } from '../wire.js';
-import { foldCompactionSummaries, isNativeReceipt, toTraceItems, type ApprovalOutcome, type TraceItem } from '../trace.js';
+import { foldCompactionSummaries, isNativeReceipt, toTraceItems, type ApprovalOutcome, type TraceItem } from '../model/trace-rows.js';
 import { resolvedRepeatsCard } from './approval.js';
 import { noteMessage } from '../model/path-links.js';
 import {
@@ -14,8 +14,8 @@ import {
 import { HistoryDriver } from '../model/history-driver.js';
 import { readHistoryBatch } from '../model/history-read.js';
 import { ResidentHistorySource } from '../model/resident-history-source.js';
-import { EDGE_PX, historyReserveNeedsPaint, pinHistoryNewest, observeHistoryWindow, paintHistoryStatus, preservesVisibleHistory, renderHistoryWindow, scheduleHistoryRetry, type HistoryPaint } from './history-window.js';
-import type { Conn } from '../conn.js';
+import { atHistoryBottom, historyReserveNeedsPaint, pinHistoryNewest, observeHistoryWindow, paintHistoryStatus, preservesVisibleHistory, renderHistoryWindow, scheduleHistoryRetry, type HistoryPaint } from './history-window.js';
+import type { Conn } from '../connection/conn.js';
 import { preserveCoordinatorStage } from '../model/trace.js';
 import { DEFAULT_DISPLAY_PREFS, type DisplayPrefs } from '../store.js';
 
@@ -682,7 +682,7 @@ export class ResidentHistoryWindow {
       this.opening = true;
     }
     const wasNewest = this.driver.state.newest || this.jump;
-    const atBottom = tail.scrollHeight - tail.scrollTop - tail.clientHeight < EDGE_PX;
+    const atBottom = atHistoryBottom(tail);
     this.input = state;
     this.context = h;
     const bounds = this.conn.historyBounds(this.channel);

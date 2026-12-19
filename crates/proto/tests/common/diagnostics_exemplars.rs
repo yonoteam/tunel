@@ -145,6 +145,44 @@ pub fn events() -> Vec<(&'static str, Value)> {
             "control": "data-file-back", "rect": [8, 4, 60, 40], "hit": false}),
         ),
         (
+            "mic-tap",
+            json!({"kind": "mic", "t": 5000, "attempt": 1, "stage": "tap",
+            "since_tap_ms": 0, "target": "composer", "focused": true,
+            "activation_now": false, "activation_ever": true}),
+        ),
+        (
+            "mic-resume",
+            json!({"kind": "mic", "t": 5004, "attempt": 1, "stage": "resume",
+            "since_tap_ms": 4, "outcome": "ok", "context_before": "suspended",
+            "context": "running"}),
+        ),
+        (
+            "mic-media-failed",
+            json!({"kind": "mic", "t": 5300, "attempt": 1, "stage": "media",
+            "since_tap_ms": 300, "outcome": "failed", "error": "not-allowed"}),
+        ),
+        (
+            "mic-track",
+            json!({"kind": "mic", "t": 5310, "attempt": 2, "stage": "track",
+            "since_tap_ms": 310, "outcome": "failed", "track": "live-muted"}),
+        ),
+        (
+            "mic-worklet-timeout",
+            json!({"kind": "mic", "t": 10_400, "attempt": 2, "stage": "worklet-ready",
+            "since_tap_ms": 5400, "outcome": "timeout", "context": "interrupted",
+            "track": "live"}),
+        ),
+        (
+            "mic-preparing",
+            json!({"kind": "mic", "t": 10_000, "attempt": 2, "stage": "preparing",
+            "since_tap_ms": 5000}),
+        ),
+        (
+            "mic-cancelled",
+            json!({"kind": "mic", "t": 10_500, "attempt": 2, "stage": "cancelled",
+            "since_tap_ms": 5500, "cause": "tap"}),
+        ),
+        (
             "error-pdf",
             json!({"kind": "error", "t": 3900, "category": "pdf", "pdf_stage": "fatal"}),
         ),

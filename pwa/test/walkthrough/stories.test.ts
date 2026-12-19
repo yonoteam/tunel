@@ -1190,8 +1190,10 @@ runIf('production Spawn creates an independent child without registry edits', as
       .toContain('Fixture deterministic write-access registration test');
     const approval = grantCard?.closest('[data-approval]');
     const requestId = approval?.getAttribute('data-approval');
-    if (!requestId?.startsWith('grant-')) throw new Error('write-grant card has no durable operation identity');
-    const operationId = requestId.slice('grant-'.length);
+    const operationId = grantCard?.getAttribute('data-write-grant');
+    if (!requestId?.startsWith('grant-') || !operationId || requestId === 'grant-' + operationId) {
+      throw new Error('expected distinct offer and operation identities on the write-grant card');
+    }
     const grantStorePath = path.join(stack.dir, 'traces', 'control', 'write-grants.json');
     const registrationGatePath = path.join(stack.dir, 'mr-codex-registration-gate');
     const registrationGateWaitingPath = `${registrationGatePath}.waiting`;

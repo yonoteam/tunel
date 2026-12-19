@@ -4,6 +4,7 @@
 // The harness suggestion must be returned unchanged so rule matching succeeds.
 // Cards for ended sessions must not offer decisions for removed requests.
 import { test, expect, vi, beforeEach } from 'vitest';
+import { traceRow } from '../../src/views/session-parts.js';
 import { approvalRow, approvalResolvedRow, approvalStatusText, ANSWER_WITHHELD, OUTCOMES, type ApprovalContext } from '../../src/views/approval.js';
 import type { ApprovalItem, ApprovalResolvedItem } from '../../src/views/approval.js';
 import type { ApprovalQuestionView } from '../../src/model/trace-rows.js';
@@ -129,7 +130,7 @@ test('a write-grant card shows all typed authority facts and sends the distinct 
     '/work/other', 'tunel',
   ]) expect(visible).toContain(fact);
   expect(visible).not.toMatch(/native work|remote resident|local mount benefit/i);
-  expect(row.querySelector('[data-write-grant]')).not.toBeNull();
+  expect(row.querySelector('[data-write-grant]')?.getAttribute('data-write-grant')).toBe('grant-op-1');
   expect(row.querySelector('[data-write-grant-warning="sensitive-pins"]')).not.toBeNull();
   expect(row.querySelector('[data-write-grant-warning="other-workspace"]')).not.toBeNull();
   expect(row.querySelector('[data-write-grant-warning="home-or-root"]')).not.toBeNull();
@@ -948,4 +949,36 @@ test('an unknown card result keeps its word behind the ▸', () => {
   const other = approvalRow(permission(), 0, h, ctx({ status: { requestId: 'r1', state: 'acknowledged', result: 'surprise' } }))
     .querySelector('[data-approval-status]') as HTMLElement;
   expect(other.querySelector('details')).toBeNull();
+});
+
+test.each([
+  ['busy', 'Busy. Nothing changed. Try again.'],
+  ['invalid', 'Not accepted. Nothing changed. Still waiting.'],
+] as const)('a %s write grant can still be declined', (result, message) => {
+  const item = writeGrant();
+  const row = approvalRow(item, 0, h, ctx({
+    status: { requestId: item.requestId, state: 'acknowledged', result },
+  }));
+  expect(row.textContent).toContain(message);
+  expect(row.querySelector<HTMLButtonElement>('[data-approve]')?.disabled).toBe(false);
+  tap(row, '[data-decline]');
+  expect(h.onApproval).toHaveBeenCalledWith(
+    'tunel-abcd', item.requestId, { decision: 'decline' }, 'write_grant',
+  );
+});
+
+test('a stale answer cannot close a new offer for the same operation', () => {
+  const first = writeGrant();
+  const status: ApprovalStatus = { requestId: first.requestId, state: 'acknowledged', result: 'stale' };
+  const render = (requestId: string) => traceRow({ ...first, requestId }, 0, {
+    h, modelId: 'tunel-abcd', stateWord: 'running', settled: new Map(), offeredRule: new Set(),
+    approvals: new Map([[first.requestId, status]]), chosen: new Map(),
+    display: { formatMessages: true, thinkingAnimation: true },
+  });
+  expect(render(first.requestId).querySelector('[data-approve]')).toBeNull();
+  const fresh = render('grant-request-2');
+  tap(fresh, '[data-approve]');
+  expect(h.onApproval).toHaveBeenCalledWith(
+    'tunel-abcd', 'grant-request-2', { decision: 'allow' }, 'write_grant',
+  );
 });

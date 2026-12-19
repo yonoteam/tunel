@@ -192,6 +192,10 @@ pub enum GrantOutcomeNoticeDelivery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantOperation {
+    /// Set only by the store when a pickup changed generation without
+    /// changing authority. Pre-reader daemons reject this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_id: Option<String>,
     pub id: String,
     pub owner_id: String,
     pub owner_generation: String,
@@ -290,6 +294,7 @@ impl GrantOperation {
             &desired_policy.revision,
         );
         Ok(Self {
+            predecessor_id: None,
             id,
             owner_id,
             owner_generation,
@@ -482,10 +487,14 @@ pub struct GrantStore {
 
 #[derive(Clone, Copy)]
 struct AuthorityHead<'a> {
+    id: &'a str,
     generation: &'a str,
     revision: &'a str,
     policy: &'a AuthorityPolicy,
 }
+
+// Enable only after the watchdog's rollback build can read linked records.
+const CREATE_GRANT_LINKS: bool = true;
 
 impl GrantStore {
     pub fn path_under_store(store_dir: &Path) -> PathBuf {
@@ -511,6 +520,16 @@ impl GrantStore {
                         anyhow::bail!("write-grant store key does not match operation identity");
                     }
                     validate_operation_phase(operation)?;
+                }
+                // Check linked chains before recovery can launch any worker.
+                let linked: BTreeSet<_> = saved
+                    .operations
+                    .values()
+                    .filter(|op| op.predecessor_id.is_some())
+                    .map(|op| &op.owner_id)
+                    .collect();
+                for owner in linked {
+                    validate_linked_history(&saved.operations, owner)?;
                 }
                 saved.operations
             }
@@ -606,8 +625,51 @@ impl GrantStore {
     }
 
     pub fn request(&mut self, operation: GrantOperation) -> anyhow::Result<GrantRequestResult> {
+        self.admit(operation, false)
+    }
+
+    pub(crate) fn request_revalidated(
+        &mut self,
+        proof: crate::daemon::RevalidatedGrant<'_>,
+    ) -> anyhow::Result<GrantRequestResult> {
+        let (operation, owner) = proof.into_parts()?;
+        self.request_registered(operation, owner)
+    }
+
+    fn request_registered(
+        &mut self,
+        operation: GrantOperation,
+        owner: &crate::registry::ResidentRecord,
+    ) -> anyhow::Result<GrantRequestResult> {
+        let authority = &owner.execution.authority;
+        if owner.model_id != operation.owner_id
+            || owner.harness != operation.owner_harness
+            || owner.session_id.is_none()
+            || owner.session_id != operation.resumable_session
+            || authority.effective_generation.as_deref() != Some(&operation.owner_generation)
+            || authority.effective.as_ref() != Some(&operation.effective_policy)
+        {
+            anyhow::bail!("write grant differs from the registered owner");
+        }
+        self.admit(operation, CREATE_GRANT_LINKS)
+    }
+
+    /// Write a successor with the later release's encoding for recovery
+    /// tests. Production admission always needs the live registry proof.
+    #[cfg(feature = "testing")]
+    pub fn write_linked_fixture(&mut self, operation: GrantOperation) -> anyhow::Result<()> {
+        self.admit(operation, true)?;
+        Ok(())
+    }
+
+    fn admit(
+        &mut self,
+        mut operation: GrantOperation,
+        allow_relaunch: bool,
+    ) -> anyhow::Result<GrantRequestResult> {
         operation.validate()?;
-        if operation.phase != GrantPhase::ApprovedDesired
+        if operation.predecessor_id.is_some()
+            || operation.phase != GrantPhase::ApprovedDesired
             || operation.resolution.is_some()
             || operation.registered_desired_policy.is_some()
             || operation.registered_rollback_policy.is_some()
@@ -654,17 +716,28 @@ impl GrantStore {
             let Some(head) = current_authority_head(&owner_operations)? else {
                 anyhow::bail!("owner has no active durable write-grant authority");
             };
-            if operation.owner_generation != head.generation
-                || operation.effective_revision != head.revision
+            if operation.effective_revision != head.revision
                 || operation.effective_policy != *head.policy
             {
                 anyhow::bail!("new write grant does not extend the owner's current authority head");
+            }
+            if operation.owner_generation != head.generation {
+                if !allow_relaunch
+                    || owner_operations
+                        .iter()
+                        .any(|old| uses_generation(old, &operation.owner_generation))
+                {
+                    anyhow::bail!("write grant does not have a fresh registered generation");
+                }
+                operation.predecessor_id = Some(head.id.to_owned());
             }
         }
         let id = operation.id.clone();
         let mut proposed = self.operations.clone();
         proposed.insert(id.clone(), operation);
-        self.save_operations(&proposed)?;
+        validate_linked_history(&proposed, &proposed[&id].owner_id)?;
+        self.save_operations(&proposed)
+            .map_err(|error| GrantStoreError::Persistence(error.to_string()))?;
         self.operations = proposed;
         Ok(GrantRequestResult::Created(id))
     }
@@ -875,6 +948,8 @@ impl GrantStore {
         validate_operation_phase(&updated).map_err(|_| GrantStoreError::InvalidTransition)?;
         let mut proposed = self.operations.clone();
         proposed.insert(id.to_string(), updated);
+        validate_linked_history(&proposed, &proposed[id].owner_id)
+            .map_err(|_| GrantStoreError::InvalidTransition)?;
         self.save_operations(&proposed)
             .map_err(|error| GrantStoreError::Persistence(error.to_string()))?;
         self.operations = proposed;
@@ -921,63 +996,92 @@ impl GrantStore {
     }
 }
 
-/// Finds the one terminal authorization output that no other stored operation
-/// took as its input. An operation is linked to its predecessor by matching
-/// the complete input tuple, so `BTreeMap` iteration order cannot decide which
-/// revision is current. Several consumers of one output, or several outputs
-/// that nothing superseded, make the stored history ambiguous, and no new
-/// grant is authorized from it.
-fn current_authority_head<'a>(
-    owner_operations: &[&'a GrantOperation],
-) -> anyhow::Result<Option<AuthorityHead<'a>>> {
-    let outputs: Vec<_> = owner_operations
-        .iter()
-        .filter_map(|operation| match (operation.phase, &operation.resolution) {
-            (GrantPhase::Effective, Some(GrantResolution::DesiredRegistered)) => Some((
-                operation.id.as_str(),
-                AuthorityHead {
-                    generation: operation.replacement_generation.as_str(),
-                    revision: operation.desired_revision.as_str(),
-                    policy: operation.registered_desired_policy.as_ref()?,
-                },
-            )),
-            (GrantPhase::Failed, Some(GrantResolution::RollbackRegistered)) => Some((
-                operation.id.as_str(),
-                AuthorityHead {
-                    generation: operation.rollback_generation.as_deref()?,
-                    revision: operation.effective_revision.as_str(),
-                    policy: operation.registered_rollback_policy.as_ref()?,
-                },
-            )),
-            _ => None,
-        })
+// A later replacement or rollback nonce can invalidate an earlier link.
+// Enforce the recovery invariant before saving a changed owner's history.
+// Legacy owners without links retain their admission-time history check.
+fn validate_linked_history(
+    operations: &BTreeMap<String, GrantOperation>,
+    owner: &str,
+) -> anyhow::Result<()> {
+    let history: Vec<_> = operations
+        .values()
+        .filter(|op| op.owner_id == owner)
         .collect();
+    if history.iter().any(|op| op.predecessor_id.is_some()) {
+        current_authority_head(&history)?;
+    }
+    Ok(())
+}
 
-    let mut unsuperseded = Vec::new();
-    for (output_id, output) in outputs {
-        let consumers: Vec<_> = owner_operations
+fn uses_generation(op: &GrantOperation, generation: &str) -> bool {
+    op.owner_generation == generation
+        || op.replacement_generation == generation
+        || op.rollback_generation.as_deref() == Some(generation)
+}
+
+fn output(op: &GrantOperation) -> Option<AuthorityHead<'_>> {
+    match op.resolution.as_ref()? {
+        GrantResolution::DesiredRegistered => Some(AuthorityHead {
+            id: &op.id,
+            generation: &op.replacement_generation,
+            revision: &op.desired_revision,
+            policy: op.registered_desired_policy.as_ref()?,
+        }),
+        GrantResolution::RollbackRegistered => Some(AuthorityHead {
+            id: &op.id,
+            generation: op.rollback_generation.as_deref()?,
+            revision: &op.effective_revision,
+            policy: op.registered_rollback_policy.as_ref()?,
+        }),
+        GrantResolution::ConfirmedStopped => None,
+    }
+}
+
+/// Each owner's operations form one chain. A pending or stopped operation
+/// consumes its predecessor, but has no output from which to grant again.
+fn current_authority_head<'a>(
+    history: &[&'a GrantOperation],
+) -> anyhow::Result<Option<AuthorityHead<'a>>> {
+    let mut next = BTreeMap::new();
+    let mut root = None;
+    for &op in history {
+        let mut parents = history
             .iter()
-            .filter(|operation| {
-                operation.id != output_id
-                    && operation.owner_generation == output.generation
-                    && operation.effective_revision == output.revision
-                    && operation.effective_policy == *output.policy
+            .filter_map(|other| output(other))
+            .filter(|head| {
+                head.id != op.id
+                    && head.revision == op.effective_revision
+                    && head.policy == &op.effective_policy
+                    && match &op.predecessor_id {
+                        Some(id) => head.id == id,
+                        None => head.generation == op.owner_generation,
+                    }
+            });
+        if let Some(parent) = parents.next() {
+            if parents.next().is_some() || next.insert(parent.id, op).is_some() {
+                anyhow::bail!("ambiguous write-grant predecessor or fork");
+            }
+        } else if op.predecessor_id.is_some() || root.replace(op).is_some() {
+            anyhow::bail!("missing write-grant predecessor or multiple roots");
+        }
+    }
+    let Some(mut tip) = root else {
+        anyhow::bail!("cyclic write-grant history")
+    };
+    while let Some(child) = next.remove(tip.id.as_str()) {
+        if child.predecessor_id.is_some()
+            && history.iter().any(|other| {
+                other.id != child.id && uses_generation(other, &child.owner_generation)
             })
-            .collect();
-        if consumers.len() > 1 {
-            anyhow::bail!(
-                "owner write-grant history has multiple consumers for one authority head"
-            );
+        {
+            anyhow::bail!("linked grant reuses an owner generation");
         }
-        if consumers.is_empty() {
-            unsuperseded.push(output);
-        }
+        tip = child;
     }
-    match unsuperseded.as_slice() {
-        [] => Ok(None),
-        [head] => Ok(Some(*head)),
-        _ => anyhow::bail!("owner write-grant history has ambiguous authority heads"),
+    if !next.is_empty() {
+        anyhow::bail!("disconnected write-grant cycle");
     }
+    Ok(output(tip))
 }
 
 fn operation_id(
@@ -1531,6 +1635,347 @@ fn related_paths(root: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidate(policy: &AuthorityPolicy, generation: &str, replacement: &str) -> GrantOperation {
+        let root = policy.writable_roots[0].parent().unwrap().join(replacement);
+        let mut op = GrantOperation::new(
+            "owner".into(),
+            generation.into(),
+            root,
+            policy.revision.clone(),
+            policy.clone(),
+            vec![],
+            proto::harness::Harness::ClaudeCode,
+            replacement.into(),
+        )
+        .unwrap();
+        op.resumable_session = Some("session".into());
+        op
+    }
+
+    fn first_grant(dir: &Path) -> GrantOperation {
+        let policy = AuthorityPolicy::compile(PolicyInput {
+            writable_roots: vec![dir.join("workspace")],
+            readonly_pins: vec![],
+            permanent_exclusions: vec![],
+            sandbox: ResolvedSandbox::Unrestricted,
+        })
+        .unwrap();
+        let mut first = candidate(&policy, "initial", "registered");
+        first.phase = GrantPhase::Effective;
+        first.resolution = Some(GrantResolution::DesiredRegistered);
+        first.registered_desired_policy = Some(first.desired_policy.clone());
+        first
+    }
+
+    fn write_fixture(dir: &Path, entries: &[(&GrantOperation, Option<&str>)]) {
+        let mut operations = serde_json::Map::new();
+        for (op, parent) in entries {
+            let mut value = serde_json::to_value(op).unwrap();
+            if let Some(id) = parent {
+                value["predecessor_id"] = (*id).into();
+            }
+            operations.insert(op.id.clone(), value);
+        }
+        let path = GrantStore::path_under_store(dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            serde_json::json!({"version":2,"operations":operations}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn grant_reader_preserves_link_through_rollback_and_reopen() {
+        use GrantPhase as P;
+        use GrantTransitionEvidence as E;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = first_grant(dir);
+        let second = candidate(&first.desired_policy, "pickup", "second");
+        write_fixture(dir, &[(&first, None), (&second, Some(&first.id))]);
+        let mut store = GrantStore::open(dir).unwrap();
+        let mut other = candidate(&first.effective_policy, "another", "other");
+        other.owner_id = "another".into();
+        other.id = operation_id(
+            &other.owner_id,
+            &other.owner_generation,
+            &other.requested_root,
+            &other.effective_revision,
+            &other.desired_revision,
+        );
+        store.request(other).unwrap();
+        for (from, to, evidence) in [
+            (P::ApprovedDesired, P::StoppingOld, E::NoAdditionalEvidence),
+            (P::StoppingOld, P::StartingNew, E::OldGenerationStopped),
+            (
+                P::StartingNew,
+                P::AwaitingRegistration,
+                E::ReplacementMayHaveStarted,
+            ),
+            (
+                P::AwaitingRegistration,
+                P::RollingBack,
+                E::HarnessConfigurationChanged,
+            ),
+            (P::RollingBack, P::RollingBack, E::ReplacementStopped),
+            (
+                P::RollingBack,
+                P::RollingBack,
+                E::RollbackMayHaveStarted {
+                    generation: "rollback".into(),
+                },
+            ),
+            (
+                P::RollingBack,
+                P::Failed,
+                E::RollbackRegistered {
+                    generation: "rollback".into(),
+                    revision: second.effective_revision.clone(),
+                    sandbox: ResolvedSandbox::Unrestricted,
+                },
+            ),
+        ] {
+            store
+                .compare_and_set(&second.id, from, to, evidence)
+                .unwrap();
+        }
+        store.begin_outcome_notice_dispatch(&second.id).unwrap();
+        drop(store);
+        let mut store = GrantStore::open(dir).unwrap();
+        let mut duplicate = second.clone();
+        duplicate.replacement_generation = "retry".into();
+        assert_eq!(
+            store.request(duplicate).unwrap(),
+            GrantRequestResult::Existing(second.id.clone())
+        );
+        assert!(store
+            .request(candidate(&first.desired_policy, "registered", "stale"))
+            .is_err());
+        let next = candidate(&first.desired_policy, "rollback", "third");
+        store.request(next.clone()).unwrap();
+        drop(store);
+        let store = GrantStore::open(dir).unwrap();
+        assert_eq!(store.get(&first.id), Some(&first));
+        assert_eq!(store.get(&next.id), Some(&next));
+        assert_eq!(
+            serde_json::to_value(store.get(&second.id)).unwrap()["predecessor_id"],
+            first.id
+        );
+    }
+
+    #[test]
+    fn grant_registered_binding_precedes_even_an_existing_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = first_grant(dir);
+        let mut op = candidate(&first.desired_policy, "pickup", "second");
+        write_fixture(dir, &[(&first, None), (&op, Some(&first.id))]);
+        let mut store = GrantStore::open(dir).unwrap();
+        let mut owner: crate::registry::ResidentRecord = serde_json::from_value(serde_json::json!({
+            "model_id":"owner", "unit":"unit", "dir":dir, "mandate_path":dir, "session_id":"session",
+            "state":"running", "last_trace_ts":0, "disk_bytes":0
+        })).unwrap();
+        owner.execution.authority.effective_generation = Some("pickup".into());
+        owner.execution.authority.effective = Some(first.desired_policy.clone());
+        op.replacement_generation = "retry".into();
+        for mismatch in ["owner", "generation", "session", "harness", "policy"] {
+            let mut wrong = owner.clone();
+            match mismatch {
+                "owner" => wrong.model_id = "other".into(),
+                "generation" => {
+                    wrong.execution.authority.effective_generation = Some("stale".into())
+                }
+                "session" => wrong.session_id = Some("different".into()),
+                "harness" => wrong.harness = proto::harness::Harness::Codex,
+                _ => {
+                    wrong
+                        .execution
+                        .authority
+                        .effective
+                        .as_mut()
+                        .unwrap()
+                        .sandbox = ResolvedSandbox::Restricted {
+                        writable_roots: first.desired_policy.effective_roots().unwrap(),
+                    }
+                }
+            }
+            assert!(
+                store.request_registered(op.clone(), &wrong).is_err(),
+                "{mismatch}"
+            );
+        }
+        assert_eq!(
+            store.request_registered(op.clone(), &owner).unwrap(),
+            GrantRequestResult::Existing(op.id.clone())
+        );
+        let saved = store.get(&op.id).unwrap();
+        assert_eq!(saved.replacement_generation, "second");
+        assert_eq!(saved.predecessor_id.as_ref(), Some(&first.id));
+        op.predecessor_id = Some(first.id);
+        assert!(store.request_registered(op, &owner).is_err());
+    }
+
+    #[test]
+    fn grant_gap_requires_fresh_generation_equal_policy_and_atomic_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = first_grant(dir);
+        let policy = &first.desired_policy;
+        let op = candidate(policy, "pickup", "second");
+        write_fixture(dir, &[(&first, None)]);
+        let mut store = GrantStore::open(dir).unwrap();
+        let path = store.path.clone();
+        let before = fs::read(&path).unwrap();
+        assert!(store.request(op.clone()).is_err());
+        assert!(store
+            .admit(candidate(policy, "initial", "stale"), true)
+            .is_err());
+        let mut alternate = policy.clone();
+        alternate.sandbox = ResolvedSandbox::Restricted {
+            writable_roots: vec![dir.to_owned()],
+        };
+        assert!(store
+            .admit(candidate(&alternate, "pickup", "wrong"), true)
+            .is_err());
+        store.path = dir.to_owned();
+        let error = store.admit(op.clone(), true).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<GrantStoreError>(),
+            Some(GrantStoreError::Persistence(_))
+        ));
+        assert_eq!(store.operations().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.path = path;
+        assert_eq!(
+            store.admit(op.clone(), true).unwrap(),
+            GrantRequestResult::Created(op.id.clone())
+        );
+        let next = candidate(policy, "again", "third");
+        assert!(store.admit(next.clone(), true).is_err());
+        store
+            .compare_and_set(
+                &op.id,
+                GrantPhase::ApprovedDesired,
+                GrantPhase::Failed,
+                GrantTransitionEvidence::NoProcessesRemain,
+            )
+            .unwrap();
+        drop(store);
+        let mut store = GrantStore::open(dir).unwrap();
+        assert_eq!(
+            store.get(&op.id).unwrap().predecessor_id.as_ref(),
+            Some(&first.id)
+        );
+        assert!(store.admit(next, true).is_err());
+    }
+
+    fn linked_effective(first: &GrantOperation) -> GrantOperation {
+        let mut second = candidate(&first.desired_policy, "pickup", "second");
+        second.phase = GrantPhase::Effective;
+        second.resolution = Some(GrantResolution::DesiredRegistered);
+        second.registered_desired_policy = Some(second.desired_policy.clone());
+        second
+    }
+
+    #[test]
+    fn grant_link_reuse_in_replacement_cannot_break_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = first_grant(temp.path());
+        let second = linked_effective(&first);
+        write_fixture(temp.path(), &[(&first, None), (&second, Some(&first.id))]);
+        let mut store = GrantStore::open(temp.path()).unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let mut third = candidate(&second.desired_policy, "second", "third");
+        third.replacement_generation = second.owner_generation;
+        assert!(store.request(third.clone()).is_err());
+        assert!(store.get(&third.id).is_none());
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+        drop(store);
+        GrantStore::open(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn grant_link_reuse_in_rollback_cannot_break_reopen() {
+        use GrantPhase as P;
+        let temp = tempfile::tempdir().unwrap();
+        let first = first_grant(temp.path());
+        let second = linked_effective(&first);
+        let mut third = candidate(&second.desired_policy, "second", "third");
+        third.phase = P::RollingBack;
+        third.replacement_stopped = true;
+        write_fixture(
+            temp.path(),
+            &[(&first, None), (&second, Some(&first.id)), (&third, None)],
+        );
+        let mut store = GrantStore::open(temp.path()).unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let evidence = GrantTransitionEvidence::RollbackMayHaveStarted {
+            generation: second.owner_generation,
+        };
+        assert!(matches!(
+            store.compare_and_set(&third.id, P::RollingBack, P::RollingBack, evidence),
+            Err(GrantStoreError::InvalidTransition)
+        ));
+        assert_eq!(store.get(&third.id), Some(&third));
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+        drop(store);
+        GrantStore::open(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn grant_reader_rejects_malformed_links_before_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = first_grant(dir);
+        let child = candidate(&first.desired_policy, "pickup", "second");
+        let sibling = candidate(&first.desired_policy, "again", "third");
+        let reused = candidate(&first.desired_policy, "initial", "second");
+        let wrong = candidate(&first.effective_policy, "pickup", "wrong");
+        let mut foreign = first.clone();
+        foreign.owner_id = "other".into();
+        foreign.id = operation_id(
+            &foreign.owner_id,
+            &foreign.owner_generation,
+            &foreign.requested_root,
+            &foreign.effective_revision,
+            &foreign.desired_revision,
+        );
+        for (case, entries) in [
+            (
+                "missing",
+                vec![(&first, None), (&child, Some(sibling.id.as_str()))],
+            ),
+            (
+                "self",
+                vec![(&first, None), (&child, Some(child.id.as_str()))],
+            ),
+            (
+                "foreign",
+                vec![(&foreign, None), (&child, Some(foreign.id.as_str()))],
+            ),
+            (
+                "policy",
+                vec![(&first, None), (&wrong, Some(first.id.as_str()))],
+            ),
+            (
+                "generation",
+                vec![(&first, None), (&reused, Some(first.id.as_str()))],
+            ),
+            (
+                "fork",
+                vec![
+                    (&first, None),
+                    (&child, Some(first.id.as_str())),
+                    (&sibling, Some(first.id.as_str())),
+                ],
+            ),
+        ] {
+            write_fixture(dir, &entries);
+            assert!(GrantStore::open(dir).is_err(), "{case}");
+        }
+    }
 
     #[test]
     fn only_effective_and_failed_grants_are_terminal() {

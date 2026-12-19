@@ -1,5 +1,8 @@
 //! What the control plane does with a question a resident is blocked on.
 
+#[path = "support/rebind.rs"]
+mod rebind;
+
 use proto::testing::{window, WAIT};
 use std::io::{BufRead, BufReader};
 use std::sync::Arc;
@@ -1561,9 +1564,9 @@ fn a_pending_request_marks_the_row_and_leaves_it_the_moment_it_resolves() {
 /// and binds the adapter socket, which is what a restart of this daemon has to
 /// contend for on the second call.
 fn daemon_cp(tmp: &std::path::Path) -> Arc<Cp> {
-    CpBuilder::new(tmp)
-        .launcher(Arc::new(ChildLauncher::default()))
-        .bind()
+    // Startup cleanup can briefly retain the previous fixture's singleton.
+    let builder = CpBuilder::new(tmp).launcher(Arc::new(ChildLauncher::default()));
+    rebind::wait(|| rebind::probe(&builder.config(), builder.try_bind()))
 }
 
 /// The documented way to ship a code change is `systemctl --user restart

@@ -329,6 +329,38 @@ deletes the oldest recordings. Residents can read the directory. See
 
 ### Updating an existing install
 
+#### One-time upgrade for write grants across resident restarts
+
+**Install the reader before the writer.** This applies to existing servers
+moving from a build without grant links. The reader understands and preserves
+a grant's optional `predecessor_id` but never creates one. The writer can add
+it to `write-grants.json` after a resident restarts. Earlier control planes
+reject that field at startup. Automatic rollback restores binaries but leaves
+the grant store in place.
+
+1. Obtain both builds and their control-plane checksums. The reader source has
+   `CREATE_GRANT_LINKS` set to `false` in `crates/tunel-cp/src/grant.rs`.
+   If the reader is unavailable, postpone the upgrade.
+2. Finish pending grants and stop all residents except any resident needed to
+   stage the update. Do not approve grants during the migration. Install the
+   reader. For a phone deployment, verify **Installed** for its request and
+   serial after reconnecting. A restart or a pending confirmation is insufficient.
+3. Match both the installed and running `tunel-cp` against the reader checksum.
+   The app build ID can be identical across the two releases. Stop on any
+   mismatch, timeout or rollback. Leave the confirmed reader in place until
+   the next step.
+4. Check the stopped residents and reader bytes again. Install the writer as
+   a separate update and repeat the confirmation and checksum checks against
+   the writer. Only then resume residents and request fresh grants.
+
+This order is enforced manually. Skipping the reader can leave the watchdog
+with an incompatible rollback build. Once links exist, never downgrade below
+the reader. If an incompatible binary cannot start, reinstall a verified
+reader or newer build from the desk, preserving the complete grant store.
+Stopping residents does not remove existing links.
+
+#### Server update
+
 Run the [installation command](../README.md#install) again to update an installed
 server. It keeps settings and device pairings and replaces the installed release,
 including the updater, device-removal helper, sandbox, app and unit files.
@@ -435,6 +467,9 @@ reopened it" is not observable, and what the *server* is serving — which
 fix that did not work with one that never arrived has cost hours.
 
 ### Approving a deploy from the phone
+
+Check the [write-grant upgrade order](#one-time-upgrade-for-write-grants-across-resident-restarts)
+before moving an existing server to a build that writes grant links.
 
 `install.sh` also provisions a second root daemon, `tunel-updated`
 (`deploy/tunel-updated.service`), alongside `tunneld`. It has no config file —

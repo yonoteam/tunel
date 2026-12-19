@@ -535,6 +535,47 @@ export class Phone {
       && event.request.kind === kind).length;
   }
 
+  forgetOutcome(id: string): string | undefined {
+    const event = [...this.connEvents].reverse().find((e) => e.kind === 'forget' && e.modelId === id);
+    return event?.kind === 'forget' ? event.result ?? event.state : undefined;
+  }
+
+  /** Follow one parent's refresh from the first changed snapshot or lookup
+   * through the list reply. The two phones may receive the change in either order. */
+  watchFinishedRemoval(parentId: string, topId: string) {
+    const start = this.connEvents.length;
+    const before = this.activityRow(topId)?.finished_generation;
+    if (typeof before !== 'string') throw new Error('missing initial finished generation');
+    return () => {
+      const current = this.activityRow(topId)?.finished_generation;
+      const lists = new Set<string>();
+      const trace: string[] = [];
+      let observed = false;
+      let complete = false;
+      for (const event of this.connEvents.slice(start)) {
+        if (event.kind === 'frame' && event.frame.type === 'models') {
+          const body = event.frame.body as { models?: Record<string, unknown>[] };
+          const generation = body.models?.find((row) => row.id === topId)?.finished_generation;
+          if (generation === current && generation !== before) observed = true;
+          trace.push('map ' + generation);
+        } else if (event.kind === 'finished-children-started') {
+          const r = event.request;
+          trace.push([r.kind, r.topId, r.kind === 'list' && r.parentId, event.nonce].join(' '));
+          if (observed && r.kind === 'list' && r.parentId === parentId
+            && r.topId === topId && r.after === undefined) lists.add(event.nonce);
+        } else if (event.kind === 'finished-children') {
+          const a = event.answer;
+          trace.push([a.nonce, a.finished_generation, 'rows' in a ? a.total : 'ids'].join(' '));
+          if (a.finished_generation !== current || current === before) continue;
+          if ('entries' in a) {
+            if (a.entries.some((entry) => entry.id === parentId && 'row' in entry)) observed = true;
+          } else if (lists.has(a.nonce) && a.total === 0 && a.rows.length === 0) complete = true;
+        }
+      }
+      return { complete, before, current, events: trace.slice(-12) };
+    };
+  }
+
   /** Compare authoritative activity with the rendered shell. A live interaction
    * mode does not distinguish server states `Starting` and `Running`. */
   activityState(modelId: string): string | undefined {

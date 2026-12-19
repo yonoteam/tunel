@@ -57,6 +57,13 @@ fn diagnostics() -> serde_json::Value {
             "screen": words(diag::Screen::ALL, diag::Screen::as_wire),
             "layout_moment": words(diag::LayoutMoment::ALL, diag::LayoutMoment::as_wire),
             "file_kind": words(diag::FileKind::ALL, diag::FileKind::as_wire),
+            "mic_stage": words(diag::MicStage::ALL, diag::MicStage::as_wire),
+            "mic_outcome": words(diag::MicOutcome::ALL, diag::MicOutcome::as_wire),
+            "mic_error": words(diag::MicError::ALL, diag::MicError::as_wire),
+            "mic_context": words(diag::MicContext::ALL, diag::MicContext::as_wire),
+            "mic_track": words(diag::MicTrack::ALL, diag::MicTrack::as_wire),
+            "mic_target": words(diag::MicTarget::ALL, diag::MicTarget::as_wire),
+            "mic_cause": words(diag::MicCause::ALL, diag::MicCause::as_wire),
         },
         "exemplars": exemplars,
     })

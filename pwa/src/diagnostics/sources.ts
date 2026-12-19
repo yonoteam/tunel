@@ -1,7 +1,8 @@
 import {
   DIAG, DIAG_GAP_MS, DIAG_MAX_PX, DIAG_MAX_STRING_BYTES, DIAG_MAX_T_MS, DIAG_WORDS, type ActionName, type BackOutcome, type Browser, type Bundle, type CardChange, type CardKind,
   type DiagEvent, type ErrorCategory, type FileKind, type FocusCause, type LayoutEvent, type LayoutMoment,
-  type Pane, type PdfStage, type Rect, type ShownScreen, type StartEvent, type ViewportTrigger,
+  type MicCause, type MicContext, type MicError, type MicEvent, type MicOutcome, type MicStage, type MicTarget,
+  type MicTrack, type Pane, type PdfStage, type Rect, type ShownScreen, type StartEvent, type ViewportTrigger,
 } from './schema.js';
 import { extension, isMarkdown } from '../model/editor-doc.js';
 import { screenRoute } from '../model/navigation.js';
@@ -123,7 +124,56 @@ const hooks = new WeakMap<Document, {
   action(name: ActionName, outcome?: BackOutcome): void;
   pdf(stage: PdfStage): void;
   emit(event: DiagEvent): void;
+  mic(target: MicTarget, surface: Element): MicObserver;
 }>();
+
+/** What the microphone code reports of one step, as it saw it. The
+ *  diagnostics code turns each value into a closed word, so an error's
+ *  message, a device or a track label never reaches the recording. */
+export interface MicNote {
+  stage: Exclude<MicStage, 'tap'>;
+  outcome?: MicOutcome;
+  /** The thrown value; only its name is read, and only on a failure. */
+  error?: unknown;
+  /** `AudioContext.state` as read. */
+  context?: string;
+  contextBefore?: string;
+  /** The audio track, or null when the stream had none. */
+  track?: { readyState: string; muted: boolean } | null;
+  cause?: MicCause;
+}
+export type MicObserver = (note: MicNote) => void;
+
+/** An attempt still preparing this long after its tap is noted once. The
+ *  note changes no deadline and stops or retries nothing. */
+export const MIC_PREPARING_MS = 5_000;
+const MIC_MAX_EVENTS = 24;
+const micErrors: Record<string, MicError> = {
+  NotAllowedError: 'not-allowed', NotReadableError: 'not-readable', AbortError: 'abort',
+  InvalidStateError: 'invalid-state', SecurityError: 'security', OverconstrainedError: 'overconstrained',
+};
+
+function micError(error: unknown): MicError {
+  const name = typeof error === 'object' && error !== null ? (error as { name?: unknown }).name : undefined;
+  return typeof name === 'string' && Object.hasOwn(micErrors, name) ? micErrors[name]! : 'other';
+}
+
+function micContext(state: string): MicContext {
+  return DIAG_WORDS.mic_context.find((word) => word === state) ?? 'other';
+}
+
+function micTrack(track: { readyState: string; muted: boolean } | null): MicTrack {
+  if (track === null) return 'absent';
+  const live = track.readyState === 'live';
+  return track.muted ? (live ? 'live-muted' : 'ended-muted') : (live ? 'live' : 'ended');
+}
+
+/** Notes a dictation tap while a diagnostics recording runs, and returns the
+ *  observer for the attempt's later steps; undefined, with nothing noted and
+ *  no timer, when no recording runs. Reads focus and activation only. */
+export function startMicDiagnostics(doc: Document, target: MicTarget, surface: Element): MicObserver | undefined {
+  try { return hooks.get(doc)?.mic(target, surface); } catch { return undefined; }
+}
 
 /** Records that the named handler ran past its guards, as an `action` event
  *  of its own, so it is in the recording even when no gesture is held or the
@@ -617,8 +667,68 @@ export function attachInteractions(
   });
   listen(view, 'unhandledrejection', () => emit(DIAG.error({ t: 0, category: 'rejection' })));
 
+  // Attempts are numbered within this recording. An observer from an earlier
+  // recording, or one outliving this one, notes nothing.
+  let micAttempts = 0;
+  const micTimers = new Set<number>();
+  let micOpen = true;
+  const mic = (target: MicTarget, surface: Element): MicObserver => {
+    const attempt = ++micAttempts;
+    const tapped = view.performance.now();
+    let count = 0;
+    let firstBuffer = false;
+    let timer: number | undefined;
+    const since = () => Math.min(DIAG_MAX_T_MS, Math.max(0, Math.round(view.performance.now() - tapped)));
+    const put = (event: Omit<MicEvent, 'kind' | 't' | 'attempt'>) => {
+      if (!micOpen || count >= MIC_MAX_EVENTS) return;
+      count += 1;
+      emit(DIAG.mic({ t: 0, attempt, ...event }));
+    };
+    const settle = () => {
+      if (timer === undefined) return;
+      view.clearTimeout(timer);
+      micTimers.delete(timer);
+      timer = undefined;
+    };
+    const active = surface.ownerDocument.activeElement;
+    const activation = (view.navigator as Navigator & {
+      userActivation?: { isActive?: unknown; hasBeenActive?: unknown };
+    }).userActivation;
+    const flags = typeof activation?.isActive === 'boolean' && typeof activation.hasBeenActive === 'boolean'
+      ? { activation_now: activation.isActive, activation_ever: activation.hasBeenActive } : {};
+    put({ stage: 'tap', since_tap_ms: 0, target, focused: active !== null && surface.contains(active), ...flags });
+    timer = view.setTimeout(() => {
+      if (timer !== undefined) micTimers.delete(timer);
+      timer = undefined;
+      try { put({ stage: 'preparing', since_tap_ms: since() }); } catch { /* Observing cannot fail dictation. */ }
+    }, MIC_PREPARING_MS);
+    micTimers.add(timer);
+    return (note) => {
+      try {
+        if (!micOpen) return;
+        const { stage, outcome, error, context, contextBefore, track, cause } = note;
+        if (stage === 'first-buffer') {
+          if (firstBuffer) return;
+          firstBuffer = true;
+        }
+        if (stage === 'first-buffer' || stage === 'begin' || stage === 'cancelled'
+          || outcome === 'failed' || outcome === 'timeout') settle();
+        put({
+          stage, since_tap_ms: since(),
+          ...(outcome === undefined ? {} : { outcome }),
+          ...(outcome === 'failed' && error !== undefined ? { error: micError(error) } : {}),
+          ...(stage === 'resume' && contextBefore !== undefined ? { context_before: micContext(contextBefore) } : {}),
+          ...(context === undefined ? {} : { context: micContext(context) }),
+          ...(track === undefined ? {} : { track: micTrack(track) }),
+          ...(stage === 'cancelled' && cause !== undefined ? { cause } : {}),
+        });
+      } catch { /* Observing cannot fail dictation. */ }
+    };
+  };
+
   layout('start');
   hooks.set(doc, {
+    mic,
     action(name, outcome) {
       emit(DIAG.action({ t: 0, name, ...(name === 'back' && outcome !== undefined ? { outcome } : {}) }));
     },
@@ -669,6 +779,9 @@ export function attachInteractions(
       frames.clear();
       gestures.clear();
       cards.clear();
+      micOpen = false;
+      for (const timer of micTimers) view.clearTimeout(timer);
+      micTimers.clear();
       hooks.delete(doc);
     },
   };

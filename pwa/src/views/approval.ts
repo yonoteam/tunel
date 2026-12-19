@@ -230,7 +230,7 @@ const GRANT_FACTS_LEAD = EXPLAIN_LEAD['write-access-card'];
 
 function writeGrantDetails(requestId: string, card: Extract<ApprovalCardView, { card: 'write_grant' }>): HTMLElement {
   const block = el('section', { className: 'writegrant-details' });
-  block.setAttribute('data-write-grant', '');
+  block.setAttribute('data-write-grant', card.operationId);
   const fact = (label: string, value: string, attr: string): HTMLElement => {
     const row = el('div', { className: 'writegrant-fact' });
     row.setAttribute(attr, '');

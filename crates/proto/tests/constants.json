@@ -186,6 +186,70 @@
         "kind": "link",
         "t": 3560
       },
+      "mic-cancelled": {
+        "attempt": 2,
+        "cause": "tap",
+        "kind": "mic",
+        "since_tap_ms": 5500,
+        "stage": "cancelled",
+        "t": 10500
+      },
+      "mic-media-failed": {
+        "attempt": 1,
+        "error": "not-allowed",
+        "kind": "mic",
+        "outcome": "failed",
+        "since_tap_ms": 300,
+        "stage": "media",
+        "t": 5300
+      },
+      "mic-preparing": {
+        "attempt": 2,
+        "kind": "mic",
+        "since_tap_ms": 5000,
+        "stage": "preparing",
+        "t": 10000
+      },
+      "mic-resume": {
+        "attempt": 1,
+        "context": "running",
+        "context_before": "suspended",
+        "kind": "mic",
+        "outcome": "ok",
+        "since_tap_ms": 4,
+        "stage": "resume",
+        "t": 5004
+      },
+      "mic-tap": {
+        "activation_ever": true,
+        "activation_now": false,
+        "attempt": 1,
+        "focused": true,
+        "kind": "mic",
+        "since_tap_ms": 0,
+        "stage": "tap",
+        "t": 5000,
+        "target": "composer"
+      },
+      "mic-track": {
+        "attempt": 2,
+        "kind": "mic",
+        "outcome": "failed",
+        "since_tap_ms": 310,
+        "stage": "track",
+        "t": 5310,
+        "track": "live-muted"
+      },
+      "mic-worklet-timeout": {
+        "attempt": 2,
+        "context": "interrupted",
+        "kind": "mic",
+        "outcome": "timeout",
+        "since_tap_ms": 5400,
+        "stage": "worklet-ready",
+        "t": 10400,
+        "track": "live"
+      },
       "pdf": {
         "canvas_mib": 96,
         "change": "drawn",
@@ -496,6 +560,70 @@
             "t": 4020
           },
           {
+            "activation_ever": true,
+            "activation_now": false,
+            "attempt": 1,
+            "focused": true,
+            "kind": "mic",
+            "since_tap_ms": 0,
+            "stage": "tap",
+            "t": 5000,
+            "target": "composer"
+          },
+          {
+            "attempt": 1,
+            "context": "running",
+            "context_before": "suspended",
+            "kind": "mic",
+            "outcome": "ok",
+            "since_tap_ms": 4,
+            "stage": "resume",
+            "t": 5004
+          },
+          {
+            "attempt": 1,
+            "error": "not-allowed",
+            "kind": "mic",
+            "outcome": "failed",
+            "since_tap_ms": 300,
+            "stage": "media",
+            "t": 5300
+          },
+          {
+            "attempt": 2,
+            "kind": "mic",
+            "outcome": "failed",
+            "since_tap_ms": 310,
+            "stage": "track",
+            "t": 5310,
+            "track": "live-muted"
+          },
+          {
+            "attempt": 2,
+            "context": "interrupted",
+            "kind": "mic",
+            "outcome": "timeout",
+            "since_tap_ms": 5400,
+            "stage": "worklet-ready",
+            "t": 10400,
+            "track": "live"
+          },
+          {
+            "attempt": 2,
+            "kind": "mic",
+            "since_tap_ms": 5000,
+            "stage": "preparing",
+            "t": 10000
+          },
+          {
+            "attempt": 2,
+            "cause": "tap",
+            "kind": "mic",
+            "since_tap_ms": 5500,
+            "stage": "cancelled",
+            "t": 10500
+          },
+          {
             "category": "pdf",
             "kind": "error",
             "pdf_stage": "fatal",
@@ -723,6 +851,62 @@
         "closed",
         "resumed",
         "ack"
+      ],
+      "mic_cause": [
+        "tap",
+        "navigation",
+        "hidden",
+        "target",
+        "send",
+        "track",
+        "context",
+        "worklet",
+        "consumer"
+      ],
+      "mic_context": [
+        "running",
+        "suspended",
+        "interrupted",
+        "closed",
+        "other"
+      ],
+      "mic_error": [
+        "not-allowed",
+        "not-readable",
+        "abort",
+        "invalid-state",
+        "security",
+        "overconstrained",
+        "other"
+      ],
+      "mic_outcome": [
+        "ok",
+        "failed",
+        "timeout"
+      ],
+      "mic_stage": [
+        "tap",
+        "context",
+        "resume",
+        "media",
+        "track",
+        "worklet-load",
+        "worklet-ready",
+        "first-buffer",
+        "begin",
+        "preparing",
+        "cancelled"
+      ],
+      "mic_target": [
+        "composer",
+        "editor"
+      ],
+      "mic_track": [
+        "absent",
+        "live",
+        "live-muted",
+        "ended",
+        "ended-muted"
       ],
       "pane": [
         "resident",

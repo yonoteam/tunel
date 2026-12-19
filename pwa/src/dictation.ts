@@ -1,6 +1,8 @@
 import { startPcmCapture, type CaptureSession } from './audio-capture.js';
 import { DictationTransport, type DictationConn } from './dictation-transport.js';
 import type { ConnEvent } from './connection/conn.js';
+import { startMicDiagnostics, type MicObserver } from './diagnostics/sources.js';
+import type { MicCause } from './diagnostics/schema.js';
 // Types only: the editor module is loaded at run time (`/editor.js`).
 import type { EditorHandle } from './editor/editor.js';
 
@@ -104,11 +106,13 @@ interface Attempt {
   ceiling: ReturnType<typeof setTimeout> | null;
   progress: ReturnType<typeof setInterval> | null;
   removeListeners: () => void;
+  /** Present only while a diagnostics recording runs. */
+  mic: MicObserver | undefined;
 }
 
 interface ControllerOptions {
   conn: DictationConn;
-  capture?: (onChunk: (bytes: Uint8Array) => void) => Promise<CaptureSession>;
+  capture?: (onChunk: (bytes: Uint8Array) => void, observe?: MicObserver) => Promise<CaptureSession>;
   createTransport?: (options: { modelId: string; requestId: string; conn: DictationConn }) => TransportLike;
   requestId?: () => string;
   now?: () => number;
@@ -151,14 +155,14 @@ export class DictationController {
   private generation = 0;
   private disposed = false;
   private readonly releasedOutcomes = new Set<Attempt>();
-  private readonly capture: (onChunk: (bytes: Uint8Array) => void) => Promise<CaptureSession>;
+  private readonly capture: NonNullable<ControllerOptions['capture']>;
   private readonly createTransport: NonNullable<ControllerOptions['createTransport']>;
   private readonly makeRequestId: () => string;
   private readonly now: () => number;
   private readonly visibilityDocument: Document;
 
   constructor(private readonly options: ControllerOptions) {
-    this.capture = options.capture ?? ((onChunk) => startPcmCapture(onChunk));
+    this.capture = options.capture ?? ((onChunk, observe) => startPcmCapture(onChunk, undefined, observe));
     this.createTransport = options.createTransport
       ?? ((transportOptions) => new DictationTransport(transportOptions));
     this.makeRequestId = options.requestId ?? requestId;
@@ -199,7 +203,7 @@ export class DictationController {
       finishStarted: false, captureCleanupStarted: false, terminal: false,
       releasedPending: false, mayReportPermissionOutcome: true,
       startedAt: 0, ceiling: null, progress: null,
-      removeListeners: () => {},
+      removeListeners: () => {}, mic: undefined,
     };
     this.active = attempt;
     this.state = 'acquiring-permission';
@@ -207,12 +211,15 @@ export class DictationController {
     target.button.toggleAttribute('data-dictation-busy', true);
     this.setStatus(target, '');
     attempt.removeListeners = this.listen(attempt);
+    // Synchronous and read-only: it notes focus and activation as the tap
+    // left them, and nothing when no diagnostics recording runs.
+    attempt.mic = startMicDiagnostics(target.button.ownerDocument, target.kind, this.typingSurface(target));
 
     // Do not move this call behind an await or a promise callback: iOS binds
     // AudioContext resume and getUserMedia permission to this pointer gesture.
     let starting: Promise<CaptureSession>;
     try {
-      starting = this.capture((bytes) => this.onPcm(attempt, bytes));
+      starting = this.capture((bytes) => this.onPcm(attempt, bytes), attempt.mic);
     } catch (cause) {
       this.startFailed(attempt, cause);
       return;
@@ -255,7 +262,7 @@ export class DictationController {
     // The editor left the page under the recording (its file was read
     // again, or another one opened): its words have nowhere to go.
     if (attempt.target.kind === 'editor' && !this.validTarget(attempt)) {
-      this.cancel(attempt, '', false);
+      this.cancel(attempt, '', false, 'target');
       return;
     }
     if (event.kind === 'dictation-partial') {
@@ -299,13 +306,13 @@ export class DictationController {
   cancelForNavigation(): void {
     this.invalidateReleasedOutcomes();
     const attempt = this.active;
-    if (attempt) this.cancel(attempt, '', false);
+    if (attempt) this.cancel(attempt, '', false, 'navigation');
   }
 
   dispose(): void {
     this.invalidateReleasedOutcomes();
     const attempt = this.active;
-    if (attempt) this.cancel(attempt, '', false);
+    if (attempt) this.cancel(attempt, '', false, 'navigation');
     this.disposed = true;
   }
 
@@ -334,7 +341,7 @@ export class DictationController {
     const hidden = () => {
       if (this.visibilityDocument.visibilityState === 'hidden') {
         attempt.removeListeners();
-        this.cancel(attempt, 'Recording stopped. Edit the draft if needed.', true);
+        this.cancel(attempt, 'Recording stopped. Edit the draft if needed.', true, 'hidden');
       }
     };
     this.visibilityDocument.addEventListener('visibilitychange', hidden);
@@ -350,6 +357,7 @@ export class DictationController {
     if (!this.current(attempt) || !attempt.acceptingPcm) return;
     if (!attempt.session) {
       attempt.chunks.push(bytes.slice());
+      if (!attempt.firstPcm) attempt.mic?.({ stage: 'first-buffer' });
       attempt.firstPcm = true;
       this.maybeStartRecording(attempt);
       return;
@@ -359,7 +367,7 @@ export class DictationController {
       attempt.session.uploadSeq += 1;
     } catch {
       this.cancel(attempt, attempt.session.hasPartial
-        ? 'Final check failed. Edit the draft if needed.' : 'Recording stopped. Try again.', true);
+        ? 'Final check failed. Edit the draft if needed.' : 'Recording stopped. Try again.', true, 'send');
     }
   }
 
@@ -367,15 +375,18 @@ export class DictationController {
     if (!this.current(attempt) || !attempt.capture || !attempt.firstPcm || attempt.session) return;
     if (!this.validTarget(attempt)
       || (attempt.target.kind === 'editor' && !editorTakesText(attempt.target.shell))) {
-      this.cancel(attempt, '', false);
+      this.cancel(attempt, '', false, 'target');
       return;
     }
     const session = this.sample(attempt);
+    let begun = false;
     try {
       const transport = this.createTransport({
         modelId: attempt.modelId, requestId: attempt.requestId, conn: this.options.conn,
       });
       transport.begin(boundedContext(session.prefix, 'left'), boundedContext(session.suffix, 'right'));
+      begun = true;
+      attempt.mic?.({ stage: 'begin', outcome: 'ok' });
       attempt.transport = transport;
       attempt.session = session;
       attempt.startedAt = this.now();
@@ -394,7 +405,10 @@ export class DictationController {
         const fraction = Math.min(1, Math.max(0, (this.now() - attempt.startedAt) / RECORDING_MS));
         attempt.target.button.style.setProperty('--dictation-progress', `${fraction * 360}deg`);
       }, 250);
-    } catch {
+    } catch (error) {
+      // After the start request went out, the failure is the sound queued
+      // before it, which could not be sent.
+      attempt.mic?.(begun ? { stage: 'cancelled', cause: 'send' } : { stage: 'begin', outcome: 'failed', error });
       void attempt.capture.cancel();
       void attempt.transport?.cancel();
       this.complete(attempt, 'Recording could not start.');
@@ -462,8 +476,9 @@ export class DictationController {
     });
   }
 
-  private cancel(attempt: Attempt, status: string, mayMutate: boolean): void {
+  private cancel(attempt: Attempt, status: string, mayMutate: boolean, cause: MicCause): void {
     if (!this.current(attempt) || attempt.terminal) return;
+    attempt.mic?.({ stage: 'cancelled', cause });
     attempt.terminal = true;
     attempt.acceptingPcm = false;
     attempt.removeListeners();
@@ -530,7 +545,7 @@ export class DictationController {
     if (target.kind === 'editor') {
       if (!editorTakesText(target.shell)) {
         // A save or a conflict made the file read-only: the words cannot land.
-        this.cancel(attempt, 'Recording stopped. Edit the draft if needed.', true);
+        this.cancel(attempt, 'Recording stopped. Edit the draft if needed.', true, 'target');
         return;
       }
       if (final) {
@@ -585,7 +600,7 @@ export class DictationController {
     const attempt = this.active;
     if (!attempt || attempt.target.kind !== 'editor') return;
     this.restoreOriginal(attempt);
-    this.cancel(attempt, '', false);
+    this.cancel(attempt, '', false, 'navigation');
   }
 
   private restoreOriginal(attempt: Attempt): void {
@@ -677,10 +692,10 @@ export class DictationController {
   }
 
   private observeInterruption(attempt: Attempt): void {
-    attempt.capture!.interrupted.then(() => {
+    attempt.capture!.interrupted.then((reason) => {
       if (this.current(attempt)
         && (this.state === 'acquiring-permission' || this.state === 'recording')) {
-        this.cancel(attempt, 'Recording stopped. Edit the draft if needed.', true);
+        this.cancel(attempt, 'Recording stopped. Edit the draft if needed.', true, reason);
       }
     });
   }
@@ -689,6 +704,7 @@ export class DictationController {
    * permission promise’s first outcome for the original, still-current composer. */
   private releaseWhileAcquiring(attempt: Attempt): void {
     if (!this.current(attempt)) return;
+    attempt.mic?.({ stage: 'cancelled', cause: 'tap' });
     attempt.terminal = true;
     attempt.releasedPending = true;
     attempt.acceptingPcm = false;

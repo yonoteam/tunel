@@ -79,6 +79,14 @@ impl GrantsLocked<'_> {
         self.0.acknowledge_outcome_notice(id)
     }
 
+    pub(super) fn request_revalidated(
+        &mut self,
+        proof: super::approvals::RevalidatedGrant<'_>,
+    ) -> anyhow::Result<GrantRequestResult> {
+        self.0.request_revalidated(proof)
+    }
+
+    #[cfg(feature = "testing")]
     pub(super) fn request(
         &mut self,
         operation: GrantOperation,

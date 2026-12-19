@@ -108,6 +108,47 @@ words!(BackOutcome {
     Conflict => "conflict", Guarded => "guarded",
 });
 
+words!(
+    /// A step of starting the microphone, or a moment in an attempt.
+    MicStage {
+        Tap => "tap", Context => "context", Resume => "resume", Media => "media",
+        Track => "track", WorkletLoad => "worklet-load", WorkletReady => "worklet-ready",
+        FirstBuffer => "first-buffer", Begin => "begin", Preparing => "preparing",
+        Cancelled => "cancelled",
+    }
+);
+words!(MicOutcome { Ok => "ok", Failed => "failed", Timeout => "timeout" });
+words!(
+    /// The browser's error name, from a fixed list; never its message.
+    MicError {
+        NotAllowed => "not-allowed", NotReadable => "not-readable", Abort => "abort",
+        InvalidState => "invalid-state", Security => "security",
+        Overconstrained => "overconstrained", Other => "other",
+    }
+);
+words!(MicContext {
+    Running => "running", Suspended => "suspended", Interrupted => "interrupted",
+    Closed => "closed", Other => "other",
+});
+words!(
+    /// Whether the microphone track exists, is live, and is muted.
+    MicTrack {
+        Absent => "absent", Live => "live", LiveMuted => "live-muted", Ended => "ended",
+        EndedMuted => "ended-muted",
+    }
+);
+words!(MicTarget { Composer => "composer", Editor => "editor" });
+words!(
+    /// Why an attempt ended before or while recording: a tap while preparing,
+    /// leaving, a hidden page, a target that went away, a failed send, or the
+    /// capture's own interruption.
+    MicCause {
+        Tap => "tap", Navigation => "navigation", Hidden => "hidden", Target => "target",
+        Send => "send", Track => "track", Context => "context", Worklet => "worklet",
+        Consumer => "consumer",
+    }
+);
+
 /// A rectangle in layout-client CSS pixels: x, y, width, height. The
 /// position may be negative; the size may not.
 pub type Rect = [i32; 4];
@@ -489,6 +530,74 @@ pub enum Event {
         )]
         canvas_mib: Option<u32>,
     },
+    /// One step of a dictation attempt starting the microphone, numbered
+    /// within the recording, with the time since its tap.
+    Mic {
+        t: u32,
+        attempt: u32,
+        stage: MicStage,
+        since_tap_ms: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        outcome: Option<MicOutcome>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        error: Option<MicError>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        context_before: Option<MicContext>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        context: Option<MicContext>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        track: Option<MicTrack>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        target: Option<MicTarget>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        focused: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        activation_now: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        activation_ever: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        cause: Option<MicCause>,
+    },
     Error {
         t: u32,
         category: ErrorCategory,
@@ -767,6 +876,47 @@ impl Event {
                     && canvas_mib.is_some_and(within_px) == drawn
                     && width.is_some_and(within_px) == resize
                     && height.is_some_and(within_px) == resize
+            }
+            Event::Mic {
+                t,
+                attempt,
+                stage,
+                since_tap_ms,
+                outcome,
+                error,
+                context_before,
+                context: _,
+                track: _,
+                target,
+                focused,
+                activation_now,
+                activation_ever,
+                cause,
+            } => {
+                let tap = *stage == MicStage::Tap;
+                let step = matches!(
+                    stage,
+                    MicStage::Context
+                        | MicStage::Resume
+                        | MicStage::Media
+                        | MicStage::Track
+                        | MicStage::WorkletLoad
+                        | MicStage::WorkletReady
+                        | MicStage::Begin
+                );
+                within_t(*t)
+                    && (1..=DIAG_MAX_T_MS).contains(attempt)
+                    && within_t(*since_tap_ms)
+                    && (!tap || *since_tap_ms == 0)
+                    && outcome.is_some() == step
+                    && (*stage != MicStage::Context || *outcome == Some(MicOutcome::Failed))
+                    && (error.is_none() || *outcome == Some(MicOutcome::Failed))
+                    && (context_before.is_none() || *stage == MicStage::Resume)
+                    && target.is_some() == tap
+                    && focused.is_some() == tap
+                    && activation_now.is_some() == activation_ever.is_some()
+                    && (activation_now.is_none() || tap)
+                    && cause.is_some() == (*stage == MicStage::Cancelled)
             }
             Event::Error {
                 t,

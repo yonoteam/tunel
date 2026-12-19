@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MEDIA_SETTLED_EVENT, startPcmCapture, type CapturePlatform } from '../src/audio-capture.js';
+import type { MicNote } from '../src/diagnostics/sources.js';
 
 async function waitForListener(messages: Array<unknown>): Promise<void> {
   for (let i = 0; i < 20 && messages.length === 0; i += 1) await Promise.resolve();
@@ -176,5 +177,171 @@ describe('startPcmCapture', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('startPcmCapture observed for diagnostics', () => {
+  function observed() {
+    const x = platform();
+    const notes: MicNote[] = [];
+    return { x, notes, observe: (note: MicNote) => { notes.push(note); } };
+  }
+  const ready = (x: ReturnType<typeof platform>) =>
+    x.messages.forEach((cb) => cb({ data: { type: 'ready' } } as MessageEvent));
+
+  // Mutation: note a step before it settles, or drop the context's state before resume.
+  it('notes each step in order as it settles, with the context state before and after resume', async () => {
+    const { x, notes, observe } = observed();
+    x.context.state = 'suspended';
+    x.context.resume.mockImplementation(() => { x.context.state = 'running'; return Promise.resolve(); });
+    const pending = startPcmCapture(vi.fn(), x.p, observe);
+    expect(x.p.getUserMedia).toHaveBeenCalled();
+    expect(notes).toEqual([]);
+    await waitForListener(x.messages);
+    ready(x);
+    await pending;
+    expect(notes).toEqual([
+      { stage: 'resume', outcome: 'ok', contextBefore: 'suspended', context: 'running' },
+      { stage: 'media', outcome: 'ok' },
+      { stage: 'track', outcome: 'ok', track: x.track },
+      { stage: 'worklet-load', outcome: 'ok' },
+      { stage: 'worklet-ready', outcome: 'ok', context: 'running', track: x.track },
+    ]);
+  });
+
+  // Mutation: note the denial as some other step, or drop the thrown value.
+  it('a denial is the media step failing with the thrown value, and the capture still rejects with it', async () => {
+    const { x, notes, observe } = observed();
+    const denied = new DOMException('denied', 'NotAllowedError');
+    (x.p.getUserMedia as ReturnType<typeof vi.fn>).mockRejectedValueOnce(denied);
+    await expect(startPcmCapture(vi.fn(), x.p, observe)).rejects.toBe(denied);
+    expect(notes).toEqual([
+      { stage: 'resume', outcome: 'ok', contextBefore: 'running', context: 'running' },
+      { stage: 'media', outcome: 'failed', error: denied },
+    ]);
+  });
+
+  // Mutation: report a timeout for a step that had already settled.
+  it('a timeout names the step that had not settled and changes no deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { x, notes, observe } = observed();
+      (x.p.getUserMedia as ReturnType<typeof vi.fn>).mockReturnValueOnce(new Promise(() => {}));
+      const pending = startPcmCapture(vi.fn(), x.p, observe);
+      const assertion = expect(pending).rejects.toThrow('audio worklet timeout');
+      await vi.advanceTimersByTimeAsync(99);
+      expect(notes.map((note) => note.stage)).toEqual(['resume']);
+      await vi.advanceTimersByTimeAsync(2);
+      await assertion;
+      expect(notes).toEqual([
+        { stage: 'resume', outcome: 'ok', contextBefore: 'running', context: 'running' },
+        { stage: 'media', outcome: 'timeout' },
+      ]);
+
+      const y = observed();
+      const late = startPcmCapture(vi.fn(), y.x.p, y.observe);
+      const lateAssertion = expect(late).rejects.toThrow('audio worklet timeout');
+      await vi.advanceTimersByTimeAsync(101);
+      await lateAssertion;
+      expect(y.notes.at(-1)).toEqual({ stage: 'worklet-ready', outcome: 'timeout', context: 'running', track: y.x.track });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    ['muted', (x: ReturnType<typeof platform>) => { x.track.muted = true; }],
+    ['ended', (x: ReturnType<typeof platform>) => { x.track.readyState = 'ended'; }],
+  ] as const)('a %s track is the track step failing with its state', async (_name, change) => {
+    const { x, notes, observe } = observed();
+    change(x);
+    await expect(startPcmCapture(vi.fn(), x.p, observe)).rejects.toThrow('microphone track is not live');
+    expect(notes.at(-1)).toEqual({ stage: 'track', outcome: 'failed', track: x.track });
+  });
+
+  it('a stream with no audio track is the track step failing with none', async () => {
+    const { x, notes, observe } = observed();
+    (x.p.getUserMedia as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ getAudioTracks: () => [], getTracks: () => [] });
+    await expect(startPcmCapture(vi.fn(), x.p, observe)).rejects.toThrow('microphone track is not live');
+    expect(notes.at(-1)).toEqual({ stage: 'track', outcome: 'failed', track: null });
+  });
+
+  it('a context that is not running after resume is the context step failing with its state', async () => {
+    const { x, notes, observe } = observed();
+    x.context.state = 'interrupted';
+    await expect(startPcmCapture(vi.fn(), x.p, observe)).rejects.toThrow('audio context is not running');
+    expect(notes.at(-1)).toEqual({ stage: 'context', outcome: 'failed', context: 'interrupted' });
+  });
+
+  it('a worklet that will not load, or a browser without one, is the worklet load failing', async () => {
+    const { x, notes, observe } = observed();
+    const broken = new DOMException('x', 'AbortError');
+    x.context.audioWorklet.addModule.mockRejectedValueOnce(broken);
+    await expect(startPcmCapture(vi.fn(), x.p, observe)).rejects.toBe(broken);
+    expect(notes.at(-1)).toEqual({ stage: 'worklet-load', outcome: 'failed', error: broken });
+
+    const y = observed();
+    Reflect.deleteProperty(y.x.context, 'audioWorklet');
+    await expect(startPcmCapture(vi.fn(), y.x.p, y.observe)).rejects.toThrow('AudioWorklet is unavailable');
+    expect(y.notes.at(-1)).toEqual({ stage: 'worklet-load', outcome: 'failed' });
+  });
+
+  // Mutation: read the states in the catch, after cleanup stopped and closed them.
+  it('a worklet error before ready is the ready step failing, with the states it met before cleanup', async () => {
+    const { x, notes, observe } = observed();
+    x.track.stop.mockImplementation(() => { x.track.readyState = 'ended'; });
+    x.context.close.mockImplementation(() => { x.context.state = 'closed'; return Promise.resolve(); });
+    const pending = startPcmCapture(vi.fn(), x.p, observe);
+    await waitForListener(x.messages);
+    x.messages.forEach((cb) => cb({ data: { type: 'error' } } as MessageEvent));
+    await expect(pending).rejects.toThrow('audio capture interrupted');
+    expect(x.track.readyState).toBe('ended');
+    expect(x.context.state).toBe('closed');
+    expect(notes.filter((note) => note.stage === 'worklet-ready')).toEqual([{
+      stage: 'worklet-ready', outcome: 'failed', error: new Error('audio capture interrupted'),
+      context: 'running', track: { readyState: 'live', muted: false },
+    }]);
+  });
+
+  // Mutation: let the context failure escape asynchronously, or skip its note.
+  it('a context that cannot be made fails synchronously, as before, and is noted', () => {
+    const { x, notes, observe } = observed();
+    const unsupported = new DOMException('x', 'NotSupportedError');
+    (x.p.createAudioContext as ReturnType<typeof vi.fn>).mockImplementationOnce(() => { throw unsupported; });
+    expect(() => startPcmCapture(vi.fn(), x.p, observe)).toThrow(unsupported);
+    expect(notes).toEqual([{ stage: 'context', outcome: 'failed', error: unsupported }]);
+  });
+
+  // Mutation: drop the context's states from a resume that throws at once.
+  it('a resume that throws at once is the resume step failing with the context state before and after', async () => {
+    const { x, notes, observe } = observed();
+    const thrown = new DOMException('x', 'InvalidStateError');
+    x.context.state = 'suspended';
+    x.context.resume.mockImplementationOnce(() => { throw thrown; });
+    await expect(startPcmCapture(vi.fn(), x.p, observe)).rejects.toBe(thrown);
+    expect(notes).toEqual([
+      { stage: 'resume', outcome: 'failed', error: thrown, contextBefore: 'suspended', context: 'suspended' },
+    ]);
+    expect(x.p.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  // Mutation: read the context's state for diagnostics outside a guard.
+  it('a context whose state cannot be read for diagnostics still starts', async () => {
+    const x = platform();
+    let reads = 0;
+    Object.defineProperty(x.context, 'state', {
+      get() { reads += 1; if (reads === 1) throw new Error('test state getter'); return 'running'; },
+    });
+    const pending = startPcmCapture(vi.fn(), x.p, () => {});
+    await waitForListener(x.messages);
+    ready(x);
+    await expect(pending).resolves.toBeDefined();
+  });
+
+  // Mutation: let an observer's exception reach the capture.
+  it('a throwing observer changes nothing about the capture', async () => {
+    const x = platform();
+    const pending = startPcmCapture(vi.fn(), x.p, () => { throw new Error('test observer failure'); });
+    await waitForListener(x.messages);
+    ready(x);
+    await expect(pending).resolves.toBeDefined();
   });
 });

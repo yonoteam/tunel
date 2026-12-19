@@ -541,3 +541,44 @@ fn dropping_the_control_plane_does_not_wait_for_a_held_writer() {
     });
     drop(held);
 }
+
+/// A phone that notes microphone steps, beside one whose events this server
+/// does not know: every known event is kept as sent, the unknown one is only
+/// counted, and the piece is not lost.
+#[test]
+fn microphone_steps_are_stored_beside_older_events_and_an_unknown_one_is_counted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("d");
+    let mut store = DiagnosticsStore::open(&dir, roomy()).unwrap();
+    let mic = [
+        json!({"kind": "mic", "t": 20, "attempt": 1, "stage": "tap", "since_tap_ms": 0,
+            "target": "composer", "focused": false}),
+        json!({"kind": "mic", "t": 24, "attempt": 1, "stage": "resume", "since_tap_ms": 4,
+            "outcome": "ok", "context_before": "suspended", "context": "running"}),
+        json!({"kind": "mic", "t": 5020, "attempt": 1, "stage": "preparing",
+            "since_tap_ms": 5000}),
+        json!({"kind": "mic", "t": 5030, "attempt": 1, "stage": "media", "since_tap_ms": 5010,
+            "outcome": "timeout"}),
+    ];
+    let unknown = json!({"kind": "mic-from-a-later-phone", "t": 30, "attempt": 1});
+    let events = json!([
+        lifecycle(10),
+        mic[0],
+        mic[1],
+        unknown,
+        mic[2],
+        mic[3],
+        lifecycle(40)
+    ]);
+    assert!(matches!(
+        store.write(DEVICE, &piece(REC_A, 0, 0, events), none(), 1),
+        Written::Stored
+    ));
+    let stored = lines(&dir.join(seg(DEVICE, REC_A, 0)));
+    assert_eq!(stored[1]["server"]["invalid_events"], 1);
+    let kept = stored[1]["events"].as_array().unwrap();
+    let mut want = vec![lifecycle(10)];
+    want.extend(mic.iter().cloned());
+    want.push(lifecycle(40));
+    assert_eq!(kept, &want);
+}

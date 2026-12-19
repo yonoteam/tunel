@@ -1,6 +1,9 @@
 //! The daemon's lock order, written once, and checked at runtime in debug and
 //! test builds.
 //!
+//! The global write_offer mutex, when needed, is outermost and spans only
+//! lookup through publication. Its ordering is documented but unranked.
+//!
 //! A thread that holds more than one of these locks takes them in this order,
 //! from first to last:
 //!

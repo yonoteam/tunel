@@ -45,6 +45,9 @@ use super::{Answered, Cp, CpConfig, LaunchOptions, Resolution};
 /// `Cp::save_pending` takes that lock first and this one only long enough to
 /// copy.
 pub(crate) struct Approvals {
+    // Outermost, only for write offers. Serialize lookup through publication
+    // without holding the pending map or mirror lock across either step.
+    write_offer: Mutex<()>,
     pending: Mutex<HashMap<(String, String), PendingApproval>>,
     /// Orders local threads before the pending mirror's cross-process file
     /// lock, as `RegistryGate`'s own mutex does for the registry.
@@ -52,8 +55,21 @@ pub(crate) struct Approvals {
 }
 
 impl Approvals {
+    pub(super) fn lock_write_offer(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_offer.lock().expect("write offer")
+    }
+
+    #[cfg(feature = "testing")]
+    pub(super) fn write_offer_is_locked(&self) -> bool {
+        matches!(
+            self.write_offer.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     pub(crate) fn new(cfg: &CpConfig) -> Self {
         Self {
+            write_offer: Mutex::new(()),
             pending: Mutex::new(reload_pending(cfg)),
             pending_lock: Mutex::new(()),
         }
@@ -227,7 +243,68 @@ pub(super) struct DeviceAnswer {
     pub(super) offered: Option<serde_json::Value>,
 }
 
+/// Borrow both guards' evidence so the checked operation cannot outlive
+/// either its owner claim or the registry transaction.
+pub(crate) struct RevalidatedGrant<'a> {
+    claim: &'a LocalClaim<'a>,
+    owner: &'a crate::registry::ResidentRecord,
+    operation: crate::grant::GrantOperation,
+}
+
+impl<'a> RevalidatedGrant<'a> {
+    pub(crate) fn into_parts(
+        self,
+    ) -> anyhow::Result<(
+        crate::grant::GrantOperation,
+        &'a crate::registry::ResidentRecord,
+    )> {
+        if self.claim.model_id() != self.owner.model_id {
+            anyhow::bail!("write grant owner does not match lifecycle claim");
+        }
+        Ok((self.operation, self.owner))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GrantAdmission {
+    Accepted,
+    Stale,
+    Busy(&'static str),
+    Invalid,
+}
+
+impl GrantAdmission {
+    fn revalidation_error(reason: &anyhow::Error) -> Self {
+        if reason.is::<std::io::Error>() {
+            Self::Busy("validation-io")
+        } else {
+            Self::Stale
+        }
+    }
+
+    fn store_error(reason: &anyhow::Error) -> Self {
+        if matches!(
+            reason.downcast_ref::<crate::grant::GrantStoreError>(),
+            Some(crate::grant::GrantStoreError::Persistence(_))
+        ) {
+            Self::Busy("store-persistence")
+        } else if reason.is::<std::io::Error>() {
+            Self::Busy("store-validation-io")
+        } else {
+            Self::Invalid
+        }
+    }
+}
+
 impl Cp {
+    #[cfg(feature = "testing")]
+    pub fn grant_registry_is_locked_for_test(&self) -> bool {
+        self.registry
+            .try_with(|_| Ok(()))
+            .expect("registry probe")
+            .is_none()
+    }
+
     #[cfg(feature = "testing")]
     pub(crate) fn seed_grant_operation_for_test(
         &self,
@@ -1014,7 +1091,7 @@ impl Cp {
                 self.launcher.liveness(&record.unit),
                 crate::launcher::Liveness::Gone
             ) {
-                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = grants
+                let stopped = grants
                     .expect("daemon grant store")
                     .lock()
                     .expect("grant store")
@@ -1023,8 +1100,8 @@ impl Cp {
                         crate::grant::GrantPhase::RollingBack,
                         crate::grant::GrantPhase::Failed,
                         crate::grant::GrantTransitionEvidence::NoProcessesRemain,
-                    )
-                {
+                    );
+                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = stopped {
                     let _ = self.registry.with(|registry| {
                         registry
                             .apply(
@@ -1133,7 +1210,7 @@ impl Cp {
                 self.launcher.liveness(&record.unit),
                 crate::launcher::Liveness::Gone
             ) {
-                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = grants
+                let stopped = grants
                     .expect("daemon grant store")
                     .lock()
                     .expect("grant store")
@@ -1142,8 +1219,8 @@ impl Cp {
                         crate::grant::GrantPhase::RollingBack,
                         crate::grant::GrantPhase::Failed,
                         crate::grant::GrantTransitionEvidence::NoProcessesRemain,
-                    )
-                {
+                    );
+                if let Ok(crate::grant::GrantTransitionEffect::ConfirmedStopped) = stopped {
                     failed = true;
                     let _ = self.registry.with(|registry| {
                         registry
@@ -1285,14 +1362,54 @@ impl Cp {
             }
             return "expired";
         }
-        let operation = match self.revalidate_write_grant(
-            model_id,
-            &current_request,
-            &current_binding,
-        ) {
-            Ok(operation) => operation,
-            Err(reason) => {
-                tracing::info!(model_id, operation_id, reason = %reason, "write-grant approval became stale");
+        let Some(store) = self.daemon().ok().map(DaemonParts::grants) else {
+            return "busy";
+        };
+        let home = &self.home;
+        #[cfg(feature = "testing")]
+        let hooks = &self.test_hooks;
+        // SessionStarted can update the registry without the lifecycle gate.
+        // Hold lifecycle → registry → grant store until durable admission.
+        // Only a completed registry read can establish a stale binding.
+        // Keep errors from the closure separate from a failed registry load.
+        let admitted = self
+            .registry
+            .with(|registry| {
+                let proof = match Self::revalidate_write_grant(
+                    &_owner_gate,
+                    registry,
+                    home,
+                    &current_request,
+                    &current_binding,
+                ) {
+                    Ok(proof) => proof,
+                    Err(reason) => return Ok(GrantAdmission::revalidation_error(&reason)),
+                };
+                #[cfg(feature = "testing")]
+                hooks.grant_gate("write-grant-approval-after-revalidation");
+                Ok(
+                    match store
+                        .lock()
+                        .expect("grant store")
+                        .request_revalidated(proof)
+                    {
+                        Ok(_) => GrantAdmission::Accepted,
+                        Err(reason) => GrantAdmission::store_error(&reason),
+                    },
+                )
+            })
+            .unwrap_or(GrantAdmission::Busy("registry-unavailable"));
+        let refusal = match admitted {
+            GrantAdmission::Accepted => None,
+            GrantAdmission::Busy(cause) => Some(("busy", cause)),
+            GrantAdmission::Invalid => Some(("invalid", "store-refused")),
+            GrantAdmission::Stale => {
+                tracing::info!(
+                    model_id,
+                    operation_id,
+                    cause = "revalidation-failed",
+                    "write-grant approval became stale"
+                );
                 if self
                     .approvals
                     .remove_write_grant_request(model_id, request_id, operation_id)
@@ -1302,19 +1419,34 @@ impl Cp {
                 return "stale";
             }
         };
-        #[cfg(feature = "testing")]
-        self.test_hooks
-            .grant_gate("write-grant-approval-after-revalidation");
-        let Some(store) = self.daemon().ok().map(DaemonParts::grants) else {
-            return "busy";
-        };
-        if store
-            .lock()
-            .expect("grant store")
-            .request(operation)
-            .is_err()
-        {
-            return "stale";
+        if let Some((result, cause)) = refusal {
+            tracing::warn!(
+                model_id,
+                operation_id,
+                result,
+                cause,
+                "write-grant admission refused"
+            );
+            // A decline or expiry can win while storage is busy. Never
+            // reopen that offer, or remove a newer one for the same path.
+            let Some((_, id, stamp, live)) =
+                self.approvals.write_grant_request(model_id, request_id)
+            else {
+                return "stale";
+            };
+            if id != operation_id || stamp != current_asked_at || live != current_binding {
+                return "stale";
+            }
+            if clock().saturating_sub(stamp) < super::APPROVAL_EXPIRY.as_millis() as u64 {
+                return result;
+            }
+            if self
+                .approvals
+                .remove_write_grant_request(model_id, request_id, operation_id)
+            {
+                self.save_pending();
+            }
+            return "expired";
         }
         #[cfg(feature = "testing")]
         self.test_hooks
@@ -1333,12 +1465,14 @@ impl Cp {
         "pending"
     }
 
-    fn revalidate_write_grant(
-        &self,
-        model_id: &str,
+    fn revalidate_write_grant<'a>(
+        claim: &'a LocalClaim<'a>,
+        registry: &'a Registry,
+        home: &std::path::Path,
         request: &ApprovalRequest,
         binding: &crate::pending::PendingWriteGrant,
-    ) -> anyhow::Result<crate::grant::GrantOperation> {
+    ) -> anyhow::Result<RevalidatedGrant<'a>> {
+        let model_id = claim.model_id();
         let crate::approval::ApprovalCard::WriteGrant {
             operation_id,
             owner_id,
@@ -1383,9 +1517,8 @@ impl Cp {
         {
             anyhow::bail!("stored owner or request id does not match the authenticated target");
         }
-        let row = self
-            .registry
-            .with(|registry| Ok(registry.get(model_id).cloned()))?
+        let row = registry
+            .get(model_id)
             .ok_or_else(|| anyhow::anyhow!("grant owner no longer exists"))?;
         if row.state != ResidentState::Running
             || row.execution.kind != proto::payload::ExecutionKind::Independent
@@ -1414,19 +1547,17 @@ impl Cp {
         if path != binding.requested_root {
             anyhow::bail!("requested root no longer canonicalizes to the approved path");
         }
-        let workspaces = self.registry.with(|registry| {
-            Ok(crate::grant::classification_workspaces(
-                model_id,
-                registry
-                    .list()
-                    .into_iter()
-                    .map(|record| crate::grant::RegisteredWorkspace {
-                        resident_id: record.model_id.clone(),
-                        root: record.dir.clone(),
-                    }),
-            ))
-        })?;
-        let classification = current.classify_grant_root(&path, &self.home, &workspaces)?;
+        let workspaces = crate::grant::classification_workspaces(
+            model_id,
+            registry
+                .list()
+                .into_iter()
+                .map(|record| crate::grant::RegisteredWorkspace {
+                    resident_id: record.model_id.clone(),
+                    root: record.dir.clone(),
+                }),
+        );
+        let classification = current.classify_grant_root(&path, home, &workspaces)?;
         if classification.already_authorized
             || classification.refusal.is_some()
             || classification
@@ -1469,7 +1600,11 @@ impl Cp {
         {
             anyhow::bail!("the approved operation or desired revision no longer matches");
         }
-        Ok(operation)
+        Ok(RevalidatedGrant {
+            claim,
+            owner: row,
+            operation,
+        })
     }
 
     /// Counts how many requests each resident is blocked on. Read-only, and
@@ -2553,6 +2688,33 @@ fn reload_pending(cfg: &CpConfig) -> HashMap<(String, String), PendingApproval> 
 mod existing_write_grant_tests {
     use super::*;
 
+    #[test]
+    fn grant_refusal_distinguishes_storage_from_invalid_requests() {
+        use crate::grant::GrantStoreError;
+        let io = anyhow::Error::from(std::io::Error::other("disk")).context("validation");
+        let invalid = anyhow::anyhow!("changed binding");
+        assert_eq!(
+            GrantAdmission::revalidation_error(&io),
+            GrantAdmission::Busy("validation-io")
+        );
+        assert_eq!(
+            GrantAdmission::revalidation_error(&invalid),
+            GrantAdmission::Stale
+        );
+        assert_eq!(
+            GrantAdmission::store_error(&io),
+            GrantAdmission::Busy("store-validation-io")
+        );
+        assert_eq!(
+            GrantAdmission::store_error(&GrantStoreError::Persistence("disk".into()).into()),
+            GrantAdmission::Busy("store-persistence")
+        );
+        assert_eq!(
+            GrantAdmission::store_error(&invalid),
+            GrantAdmission::Invalid
+        );
+    }
+
     fn pending(binding: crate::pending::PendingWriteGrant, asked_at: u64) -> PendingApproval {
         let request = ApprovalRequest {
             request_id: format!("grant-{}", binding.operation_id),
@@ -2619,6 +2781,7 @@ mod existing_write_grant_tests {
         let expiry = super::super::APPROVAL_EXPIRY.as_millis() as u64;
         let asked_at = 10_000;
         let approvals = Approvals {
+            write_offer: Mutex::new(()),
             pending: Mutex::new(HashMap::from([(
                 ("owner".into(), "grant-op-1".into()),
                 pending(binding.clone(), asked_at),

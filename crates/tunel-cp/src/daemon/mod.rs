@@ -68,6 +68,7 @@ use crate::lockfile::FileLock;
 use crate::registry::{ResidentRecord, ResidentState};
 use crate::store::{TraceStore, MAX_CHUNKED_BYTES};
 use approvals::Approvals;
+pub(crate) use approvals::RevalidatedGrant;
 pub use config::{unrecognised_config_keys, CpConfig, HEARTBEAT_MAX_MS, HEARTBEAT_MIN_MS};
 use daemon_parts::{DaemonParts, DaemonTuning, NotInOneShot};
 use dispatch_state::Dispatch;

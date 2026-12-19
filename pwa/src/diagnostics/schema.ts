@@ -27,6 +27,16 @@ export const DIAG_WORDS = {
     'pagehide', 'pagehide-persisted', 'controller-changed', 'reload',
   ],
   link_change: ['attempt', 'timeout', 'opened', 'closed', 'resumed', 'ack'],
+  mic_cause: ['tap', 'navigation', 'hidden', 'target', 'send', 'track', 'context', 'worklet', 'consumer'],
+  mic_context: ['running', 'suspended', 'interrupted', 'closed', 'other'],
+  mic_error: ['not-allowed', 'not-readable', 'abort', 'invalid-state', 'security', 'overconstrained', 'other'],
+  mic_outcome: ['ok', 'failed', 'timeout'],
+  mic_stage: [
+    'tap', 'context', 'resume', 'media', 'track', 'worklet-load', 'worklet-ready',
+    'first-buffer', 'begin', 'preparing', 'cancelled',
+  ],
+  mic_target: ['composer', 'editor'],
+  mic_track: ['absent', 'live', 'live-muted', 'ended', 'ended-muted'],
   pane: ['resident', 'subagent', 'found', 'file'],
   pdf_change: ['zoom', 'resize', 'drawn'],
   pdf_stage: ['ready', 'rendered', 'fatal'],
@@ -56,6 +66,13 @@ export type HistoryPhase = typeof DIAG_WORDS.history_phase[number];
 export type LayoutMoment = typeof DIAG_WORDS.layout_moment[number];
 export type LifecycleChange = typeof DIAG_WORDS.lifecycle_change[number];
 export type LinkChange = typeof DIAG_WORDS.link_change[number];
+export type MicCause = typeof DIAG_WORDS.mic_cause[number];
+export type MicContext = typeof DIAG_WORDS.mic_context[number];
+export type MicError = typeof DIAG_WORDS.mic_error[number];
+export type MicOutcome = typeof DIAG_WORDS.mic_outcome[number];
+export type MicStage = typeof DIAG_WORDS.mic_stage[number];
+export type MicTarget = typeof DIAG_WORDS.mic_target[number];
+export type MicTrack = typeof DIAG_WORDS.mic_track[number];
 export type Pane = typeof DIAG_WORDS.pane[number];
 export type PdfChange = typeof DIAG_WORDS.pdf_change[number];
 export type PdfStage = typeof DIAG_WORDS.pdf_stage[number];
@@ -282,6 +299,33 @@ export interface ErrorEvent {
   pdf_stage?: PdfStage;
 }
 
+/** One step of a dictation attempt starting the microphone, numbered within
+ *  the recording, with the time since its tap. Words, flags and times only:
+ *  never an error message, a device, sound, or the words dictated. */
+export interface MicEvent {
+  kind: 'mic';
+  t: number;
+  attempt: number;
+  stage: MicStage;
+  since_tap_ms: number;
+  /** On each step (`context` to `begin`); `context` is noted only failing. */
+  outcome?: MicOutcome;
+  /** Only on a failure. */
+  error?: MicError;
+  /** Only on `resume`: the context's state before it was resumed. */
+  context_before?: MicContext;
+  context?: MicContext;
+  track?: MicTrack;
+  /** The tap's own fields: the target and whether its field had focus. */
+  target?: MicTarget;
+  focused?: boolean;
+  /** Both or neither, on a tap where the browser reports user activation. */
+  activation_now?: boolean;
+  activation_ever?: boolean;
+  /** Only on `cancelled`. */
+  cause?: MicCause;
+}
+
 export type DiagEvent =
   | StartEvent
   | ScrollEvent
@@ -299,7 +343,8 @@ export type DiagEvent =
   | CardEvent
   | RenderEvent
   | PdfEvent
-  | ErrorEvent;
+  | ErrorEvent
+  | MicEvent;
 
 export const DIAG = {
   start(fields: Omit<StartEvent, 'kind'>): StartEvent {
@@ -352,5 +397,8 @@ export const DIAG = {
   },
   error(fields: Omit<ErrorEvent, 'kind'>): ErrorEvent {
     return { ...fields, kind: 'error' };
+  },
+  mic(fields: Omit<MicEvent, 'kind'>): MicEvent {
+    return { ...fields, kind: 'mic' };
   },
 };

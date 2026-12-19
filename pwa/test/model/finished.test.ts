@@ -17,6 +17,7 @@ import {
 } from '../../src/model/finished.js';
 import type { AppState } from '../../src/model/types.js';
 import { activityRow } from '../helpers/activity-row.js';
+import { headerTreeRequest } from '../helpers/tree-removal-state.js';
 
 const listAnswer = (
   nonce: string, generation: string, rows = [activityRow('child', {
@@ -398,4 +399,130 @@ test('snapshot_cleanup_retires_a_tree_known_only_by_a_timed_out_walk', () => {
   expect(changed.state.finished.walks.size).toBe(0);
   expect(changed.effects.some((effect) => effect.kind === 'send-finished-list'
     || effect.kind === 'send-finished-ids')).toBe(false);
+});
+
+function nestedPane(): AppState {
+  const parent = activityRow('parent', { parent_id: 'root', execution_kind: 'native', finished_children: 2 });
+  const children = ['removed', 'sibling'].map((id) => activityRow(id, { parent_id: parent.id }));
+  let finished = pageArrived(startWalk(initialFinished, 'root', 'parents'), 'parents',
+    listAnswer('parents', 'g1', [parent])).state;
+  finished = pageArrived(startWalk(finished, parent.id, 'kids', undefined, 'root'), 'kids',
+    listAnswer('kids', 'g1', children)).state;
+  return { ...initialState, finished: startIds(finished, 'root', [parent.id], 'lookup'),
+    activity: { models: [activityRow('root', { finishedGeneration: 'g1' })] },
+    navigation: { ...initialState.navigation, openModel: parent.id, spawnedStack: ['root'],
+      conversationPane: 'spawned' } };
+}
+
+const lookup = (generation = 'g2') => ({
+  kind: 'finished-children' as const, answer: idsAnswer('lookup', generation, [
+    { id: 'parent', row: activityRow('parent', { parent_id: 'root', execution_kind: 'native', finished_children: 1 }) },
+  ]),
+});
+
+test.each(['map', 'lookup'])('refresh the surviving sibling once with %s first', (order) => {
+  const map = { kind: 'frame', frame: {
+    v: 1, channel: 'control', type: 'models', seq: 2, ts: 2, content_type: 'application/json',
+    body: { models: [{ id: 'root', state: 'running', last_activity: 2, finished_generation: 'g2' }] },
+  } } as const;
+  const first = apply(nestedPane(), order === 'map' ? map : lookup());
+  const second = apply(first.state, order === 'map' ? lookup() : map);
+  expect([...first.effects, ...second.effects].filter((e) => e.kind === 'send-finished-list'))
+    .toEqual([{ kind: 'send-finished-list', parentId: 'parent', topId: 'root' }]);
+  const started = apply(second.state, { kind: 'finished-children-started', nonce: 'refresh',
+    request: { kind: 'list', parentId: 'parent', topId: 'root' } });
+  const sibling = activityRow('sibling', { parent_id: 'parent' });
+  const result = apply(started.state, { kind: 'finished-children',
+    answer: listAnswer('refresh', 'g2', [sibling]) });
+  expect(result.state.finished.rows.get('sibling')).toEqual(sibling);
+  expect(result.state.finished.rows.has('removed')).toBe(false);
+});
+
+test('only an accepted advance for the open Spawned tree refreshes the list', () => {
+  const s = nestedPane();
+  const lists = (state: AppState, event = lookup()) =>
+    apply(state, event).effects.filter((e) => e.kind === 'send-finished-list');
+  expect(lists(s, lookup('g1'))).toEqual([]);
+  expect(lists({ ...s, finished: { ...s.finished, generations: new Map() } })).toEqual([]);
+  expect(lists({ ...s, navigation: { ...s.navigation, conversationPane: 'conversation' } })).toEqual([]);
+  expect(lists(s, { ...lookup(), answer: idsAnswer('lookup', 'g2', []) })).toEqual([]);
+  expect(lists(s, { ...lookup(), answer: idsAnswer('lookup', 'g2', [
+    { id: 'parent', absent: true },
+  ]) })).toEqual([]);
+  const other = startIds({ ...s.finished, generations: new Map([['other', 'g1']]) },
+    'other', ['x'], 'another');
+  expect(lists({ ...s, finished: other }, { ...lookup(), answer: idsAnswer('another', 'g2', [
+    { id: 'x', absent: true },
+  ]) })).toEqual([]);
+});
+
+test('a lookup invalidates unsigned header confirmation and landing collection on the changed tree', () => {
+  const s = headerTreeRequest();
+  const tree = { ...s.removal.tree, request: undefined, confirming: true };
+  const state: AppState = { ...s, removal: { ...s.removal, tree, confirming: 'root' },
+    bulkRemoval: { ...tree, confirming: false, tree: { ...tree.tree!,
+      pending: [{ parentId: 'child', topId: 'root' }] } },
+    finished: startIds({ ...initialFinished, generations: new Map([['root', 'g1']]) },
+      'root', ['child'], 'lookup') };
+  const answer = (generation: string) => apply(state, { kind: 'finished-children',
+    answer: idsAnswer('lookup', generation, [{ id: 'child', row: s.activity.models[1]! }]) }).state;
+  const unchanged = answer('g1');
+  expect(unchanged.removal.confirming).toBe('root');
+  expect(unchanged.bulkRemoval.tree).toBeDefined();
+  const changed = answer('g2');
+  expect(changed.removal.confirming).toBeNull();
+  expect(changed.removal.tree.tree).toBeUndefined();
+  expect(changed.bulkRemoval.tree).toBeUndefined();
+});
+
+test('a lookup cannot discard a signed tree when its root has disappeared', () => {
+  const s = headerTreeRequest();
+  const state = { ...s, activity: { models: [] },
+    finished: startIds({ ...initialFinished, generations: new Map([['root', 'g1']]) },
+      'root', ['child'], 'lookup') };
+  const result = apply(state, { kind: 'finished-children',
+    answer: idsAnswer('lookup', 'g2', [{ id: 'child', absent: true }]) });
+  expect(result.state.removal.tree.tree).toEqual(s.removal.tree.tree);
+  expect(result.state.removal.tree.request).toEqual(s.removal.tree.request);
+  expect(result.state.pendingHeaderRemovalIds).toEqual(s.pendingHeaderRemovalIds);
+});
+
+test('a map followed by the last child count restores the outer conversation', () => {
+  const change = apply(nestedPane(), { kind: 'frame', frame: {
+    v: 1, channel: 'control', type: 'models', seq: 2, ts: 2, content_type: 'application/json',
+    body: { models: [{ id: 'root', state: 'running', last_activity: 2, finished_generation: 'g2' }] },
+  } });
+  expect(change.state.navigation.conversationPane).toBe('spawned');
+  const pending = apply(change.state, { kind: 'finished-children-started', nonce: 'retained',
+    request: { kind: 'ids', topId: 'root', ids: ['parent'] } });
+  const reply = (count: number) => apply(pending.state, { kind: 'finished-children',
+    answer: idsAnswer('retained', 'g2', [{ id: 'parent',
+      row: activityRow('parent', { parent_id: 'root', execution_kind: 'native', finished_children: count }) }]) });
+  expect(reply(1).state.navigation.conversationPane).toBe('spawned');
+  expect(reply(0).state.navigation).toMatchObject({
+    openModel: 'parent', spawnedStack: ['root'], conversationPane: 'conversation',
+  });
+});
+
+test('lookup fallback requires the open parent row and no remaining children', () => {
+  const s = nestedPane();
+  const answer = (entries: Parameters<typeof idsAnswer>[2]) => apply(s, {
+    kind: 'finished-children', answer: idsAnswer('lookup', 'g1', entries),
+  });
+  const parent = activityRow('parent', { parent_id: 'root', execution_kind: 'native', finished_children: 0 });
+  expect(answer([{ id: 'parent', row: parent }]).state.navigation).toEqual(s.navigation);
+  expect(answer([{ id: 'parent', absent: true }]).state.navigation).toEqual(s.navigation);
+  expect(answer([{ id: 'parent', retry: true }]).state.navigation).toEqual(s.navigation);
+  const other = startIds(s.finished, 'root', ['other'], 'other');
+  const result = apply({ ...s, finished: other }, { kind: 'finished-children',
+    answer: idsAnswer('other', 'g2', [{ id: 'other', row: activityRow('other') }]) });
+  expect(result.state.navigation).toEqual(s.navigation);
+});
+
+test('a new generation with only a retry asks for the open parent again before listing', () => {
+  const s = nestedPane();
+  const result = apply(s, { kind: 'finished-children',
+    answer: idsAnswer('lookup', 'g2', [{ id: 'parent', retry: true }]) });
+  expect(result.effects).toEqual([{ kind: 'send-finished-ids', topId: 'root', ids: ['parent'] }]);
+  expect(result.state.navigation).toEqual(s.navigation);
 });

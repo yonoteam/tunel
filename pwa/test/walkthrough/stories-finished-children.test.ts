@@ -243,12 +243,23 @@ runIf('second-device-removes-a-hidden-grandchild', async () => {
     await second.until('the leaf has a Remove action', () => second.$('[data-session-remove]'), 10000);
     second.tap('[data-session-remove]');
     await second.until('the confirmation appears', () => second.$('[data-confirm-forget]'), 10000);
+    const refresh = first.watchFinishedRemoval(ids.outer!, owner);
+    const outcome = () => second.forgetOutcome(ids.grandchild!);
+    expect(first.$(`[data-session="${ids.outer}"] [data-session-pane="spawned"][aria-selected="true"]`))
+      .not.toBeNull();
     second.tap('[data-confirm-yes]');
-    await first.until('the changed generation re-lists the open Spawned pane', () =>
-      first.finishedRequestCount('list') > listAsksBeforeRemoval, 20000);
-    await first.until('the first phone re-walk removes the grandchild', () =>
-      first.$(`[data-open-spawned-child="${ids.grandchild}"]`) === null
-      && first.$('[data-finished-children]') === null, 25000);
+    try {
+      await first.until('the changed generation re-lists the open Spawned pane', () =>
+        first.finishedRequestCount('list') > listAsksBeforeRemoval && refresh().complete
+        && outcome() === 'forgotten', 20000);
+      await first.until('the first phone re-walk removes the grandchild', () =>
+        first.$(`[data-session="${ids.outer}"] [data-native-read-only-slot]:not([hidden]) [data-native-read-only]`)
+        && first.$(`[data-session="${ids.outer}"] [data-spawned-pane][hidden]`)
+        && first.$(`[data-open-spawned-child="${ids.grandchild}"]`) === null
+        && first.$('[data-finished-children]') === null, 25000);
+    } catch (error) {
+      throw new Error(`${error}\n${JSON.stringify({ ...refresh(), removal: outcome() })}`, { cause: error });
+    }
   });
 }, 150000);
 

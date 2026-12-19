@@ -550,3 +550,229 @@ fn optional_fields_are_absent_never_null_and_integers_have_no_fraction() {
         "a None field is absent"
     );
 }
+
+/// A microphone attempt is stage and outcome words, elapsed times, flags and
+/// a recording-local number: no error text, device, audio or editor content.
+#[test]
+fn a_microphone_event_is_stages_outcomes_and_closed_words_only() {
+    for stage in [
+        "context",
+        "resume",
+        "media",
+        "track",
+        "worklet-load",
+        "worklet-ready",
+        "begin",
+    ] {
+        for outcome in ["ok", "failed", "timeout"] {
+            let edits = json!({"stage": stage, "outcome": outcome, "error": null});
+            if stage == "context" && outcome != "failed" {
+                rejects(
+                    "mic-media-failed",
+                    edits,
+                    "a context step is noted only when it fails",
+                );
+            } else {
+                accepts("mic-media-failed", edits, "a step and its outcome");
+            }
+        }
+        rejects(
+            "mic-media-failed",
+            json!({"stage": stage, "outcome": null, "error": null}),
+            "a step without an outcome",
+        );
+    }
+    for stage in ["first-buffer", "preparing"] {
+        accepts(
+            "mic-preparing",
+            json!({"stage": stage}),
+            "a moment with no outcome",
+        );
+        rejects(
+            "mic-preparing",
+            json!({"stage": stage, "outcome": "ok"}),
+            "a moment with an outcome",
+        );
+    }
+    for error in [
+        "not-allowed",
+        "not-readable",
+        "abort",
+        "invalid-state",
+        "security",
+        "overconstrained",
+        "other",
+    ] {
+        accepts(
+            "mic-media-failed",
+            json!({"error": error}),
+            "a closed error name",
+        );
+    }
+    rejects(
+        "mic-media-failed",
+        json!({"error": "NotAllowedError"}),
+        "the browser's own error name",
+    );
+    rejects(
+        "mic-media-failed",
+        json!({"error": "Permission denied by system"}),
+        "error text",
+    );
+    rejects(
+        "mic-media-failed",
+        json!({"outcome": "timeout"}),
+        "an error on a timeout",
+    );
+    accepts(
+        "mic-media-failed",
+        json!({"error": null}),
+        "a failure with no error to name",
+    );
+    for state in ["running", "suspended", "interrupted", "closed", "other"] {
+        accepts(
+            "mic-resume",
+            json!({"context": state, "context_before": state}),
+            "a context state",
+        );
+    }
+    rejects(
+        "mic-resume",
+        json!({"context": "Running"}),
+        "an open context state",
+    );
+    rejects(
+        "mic-media-failed",
+        json!({"context_before": "suspended"}),
+        "the state before resume outside resume",
+    );
+    for track in ["absent", "live", "live-muted", "ended", "ended-muted"] {
+        accepts("mic-track", json!({"track": track}), "a track state");
+    }
+    rejects(
+        "mic-track",
+        json!({"track": "muted"}),
+        "an open track state",
+    );
+    rejects(
+        "mic-track",
+        json!({"track_label": "iPhone Microphone"}),
+        "a device name",
+    );
+
+    accepts(
+        "mic-tap",
+        json!({"activation_now": null, "activation_ever": null}),
+        "a browser without user activation",
+    );
+    rejects(
+        "mic-tap",
+        json!({"activation_ever": null}),
+        "only one activation flag",
+    );
+    accepts(
+        "mic-tap",
+        json!({"target": "editor", "focused": false}),
+        "the editor target",
+    );
+    rejects(
+        "mic-tap",
+        json!({"target": null}),
+        "a tap without its target",
+    );
+    rejects(
+        "mic-tap",
+        json!({"focused": null}),
+        "a tap without its focus",
+    );
+    rejects("mic-tap", json!({"target": "data-chat"}), "an open target");
+    rejects(
+        "mic-tap",
+        json!({"since_tap_ms": 1}),
+        "a tap is the attempt's origin",
+    );
+    rejects("mic-tap", json!({"outcome": "ok"}), "a tap has no outcome");
+    for (field, value) in [
+        ("target", json!("composer")),
+        ("focused", json!(true)),
+        ("activation_now", json!(true)),
+        ("cause", json!("tap")),
+        ("context_before", json!("running")),
+    ] {
+        rejects(
+            "mic-preparing",
+            json!({ field: value }),
+            &format!("{field} outside its stage"),
+        );
+    }
+
+    for cause in [
+        "tap",
+        "navigation",
+        "hidden",
+        "target",
+        "send",
+        "track",
+        "context",
+        "worklet",
+        "consumer",
+    ] {
+        accepts(
+            "mic-cancelled",
+            json!({"cause": cause}),
+            "a closed cancel cause",
+        );
+    }
+    rejects(
+        "mic-cancelled",
+        json!({"cause": null}),
+        "a cancel without its cause",
+    );
+    rejects(
+        "mic-cancelled",
+        json!({"cause": "timeout"}),
+        "an open cancel cause",
+    );
+    rejects(
+        "mic-cancelled",
+        json!({"outcome": "failed"}),
+        "a cancel has no outcome",
+    );
+
+    rejects("mic-tap", json!({"attempt": 0}), "attempts count from one");
+    rejects(
+        "mic-preparing",
+        json!({"since_tap_ms": 86_400_001u32}),
+        "since_tap_ms over a day",
+    );
+    rejects(
+        "mic-preparing",
+        json!({"stage": "chunk"}),
+        "a per-chunk stage",
+    );
+    rejects("mic-preparing", json!({"level": 12}), "a sound level");
+    rejects("mic-preparing", json!({"text": "hello"}), "dictated text");
+    rejects(
+        "mic-preparing",
+        json!({"request_id": "0123456789abcdef"}),
+        "a session identifier",
+    );
+}
+
+/// A recording from a phone that knows microphone events, read by a server
+/// that does not, keeps every event the older server knows.
+#[test]
+fn an_unknown_event_kind_costs_only_itself() {
+    let mut unknown = exemplar("mic-tap");
+    unknown["kind"] = json!("mic-from-a-later-phone");
+    assert!(Event::parse(&unknown).is_none());
+    let mut piece = exemplars::piece();
+    piece["events"].as_array_mut().unwrap().push(unknown);
+    let parsed = Piece::parse(&piece).expect("the envelope stays valid");
+    let valid = parsed
+        .events
+        .iter()
+        .filter(|e| Event::parse(e).is_some())
+        .count();
+    assert_eq!(valid, exemplars::events().len());
+}

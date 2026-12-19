@@ -2086,7 +2086,7 @@ fn settling_one_write_grant_releases_exactly_one_capacity_slot() {
         tunel_cp::testing::approve_write_grant(
             &cp,
             &owner,
-            &format!("grant-{operation_id}"),
+            &offered_card(tmp.path(), &operation_id),
             &operation_id,
             "decline",
         ),
@@ -2208,7 +2208,7 @@ fn hard_stop_before_approval_revalidation_makes_allow_stale_without_recovery_lau
         tunel_cp::adapter::McpResponse::Pending { operation_id } => operation_id,
         other => panic!("expected a pending grant, got {other:?}"),
     };
-    let request_id = format!("grant-{operation_id}");
+    let request_id = offered_card(tmp.path(), &operation_id);
     let (events_tx, events_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let release_rx = Arc::new(Mutex::new(release_rx));
@@ -2280,7 +2280,7 @@ fn hard_stop_waits_for_revalidated_allow_and_settles_inserted_operation() {
         tunel_cp::adapter::McpResponse::Pending { operation_id } => operation_id,
         other => panic!("expected a pending grant, got {other:?}"),
     };
-    let request_id = format!("grant-{operation_id}");
+    let request_id = offered_card(tmp.path(), &operation_id);
     let (events_tx, events_rx) = std::sync::mpsc::channel();
     let (approval_release_tx, approval_release_rx) = std::sync::mpsc::channel();
     let approval_release_rx = Arc::new(Mutex::new(approval_release_rx));
@@ -2371,7 +2371,7 @@ fn hard_stop_waits_until_allow_removes_card_after_operation_insertion() {
         tunel_cp::adapter::McpResponse::Pending { operation_id } => operation_id,
         other => panic!("expected a pending grant, got {other:?}"),
     };
-    let request_id = format!("grant-{operation_id}");
+    let request_id = offered_card(tmp.path(), &operation_id);
     let (events_tx, events_rx) = std::sync::mpsc::channel();
     let (approval_release_tx, approval_release_rx) = std::sync::mpsc::channel();
     let approval_release_rx = Arc::new(Mutex::new(approval_release_rx));
@@ -2462,7 +2462,7 @@ fn connected_pending_grant(
         tunel_cp::adapter::McpResponse::Pending { operation_id } => operation_id,
         other => panic!("expected a pending grant, got {other:?}"),
     };
-    let request_id = format!("grant-{operation_id}");
+    let request_id = offered_card(tmp, &operation_id);
     let pending =
         PendingStore::load_or_create(&tunel_cp::pending::path_beside(&tmp.join("registry.json")))
             .unwrap();
@@ -2485,7 +2485,7 @@ fn write_grant_allow_is_expired_at_the_exact_boundary_without_authority_effect()
     let outcome = tunel_cp::testing::approve_write_grant_at(
         &cp,
         &owner,
-        &format!("grant-{operation_id}"),
+        &offered_card(tmp.path(), &operation_id),
         &operation_id,
         "allow",
         asked_at + tunel_cp::daemon::APPROVAL_EXPIRY.as_millis() as u64,
@@ -2510,7 +2510,7 @@ fn write_grant_allow_one_millisecond_before_expiry_remains_answerable() {
     let outcome = tunel_cp::testing::approve_write_grant_at(
         &cp,
         &owner,
-        &format!("grant-{operation_id}"),
+        &offered_card(tmp.path(), &operation_id),
         &operation_id,
         "allow",
         asked_at + tunel_cp::daemon::APPROVAL_EXPIRY.as_millis() as u64 - 1,
@@ -2546,6 +2546,7 @@ fn write_grant_allow_rechecks_expiry_after_waiting_for_owner_gate() {
         }),
     );
 
+    let request_id = offered_card(tmp.path(), &operation_id);
     let result = tunel_cp::testing::with_stop_gate_held(&cp, &owner, || {
         let cp = cp.clone();
         let owner = owner.clone();
@@ -2554,7 +2555,7 @@ fn write_grant_allow_rechecks_expiry_after_waiting_for_owner_gate() {
             tunel_cp::testing::approve_write_grant_at_readings(
                 &cp,
                 &owner,
-                &format!("grant-{operation_id}"),
+                &request_id,
                 &operation_id,
                 "allow",
                 boundary - 1,
@@ -2863,4 +2864,546 @@ fn a_rollback_refused_for_the_sandbox_after_the_grant_moved_on_records_nothing()
         "this case exercises a grant that moved on"
     );
     assert_eq!(grant_phase_records(tmp.path(), &owner), []);
+}
+
+fn offered_card(tmp: &std::path::Path, operation_id: &str) -> String {
+    let store =
+        PendingStore::load_or_create(&tunel_cp::pending::path_beside(&tmp.join("registry.json")))
+            .unwrap();
+    let mut matching = store
+        .records()
+        .iter()
+        .filter(|r| r.operation_id.as_deref() == Some(operation_id));
+    let record = matching.next().expect("pending grant");
+    assert_eq!(record.request_id, record.request.request_id);
+    assert!(
+        matching.next().is_none(),
+        "multiple offers for one operation"
+    );
+    record.request_id.clone()
+}
+
+fn ask_grant(
+    cp: &tunel_cp::daemon::Cp,
+    owner: &str,
+    path: &std::path::Path,
+    reason: &str,
+) -> String {
+    match tunel_cp::testing::request_access(cp, owner, path.to_str().unwrap(), reason) {
+        tunel_cp::adapter::McpResponse::Pending { operation_id } => operation_id,
+        other => panic!("expected pending grant, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_offer_never_accepts_an_answer_to_a_declined_or_expired_card() {
+    for expire in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cp, peer, owner, operation, asked_at) =
+            connected_pending_grant(tmp.path(), Arc::new(LifecycleRecordingLauncher::new()));
+        let path = tmp.path().join("generated/expiry-boundary");
+        let first = offered_card(tmp.path(), &operation);
+        let decide = |id: &str, word: &str| {
+            tunel_cp::testing::approve_write_grant(&cp, &owner, id, &operation, word)
+        };
+        if expire {
+            assert_eq!(
+                tunel_cp::testing::approve_write_grant_at(
+                    &cp,
+                    &owner,
+                    &first,
+                    &operation,
+                    "allow",
+                    asked_at + tunel_cp::daemon::APPROVAL_EXPIRY.as_millis() as u64
+                ),
+                "expired"
+            );
+        } else {
+            assert_eq!(decide(&first, "decline"), "declined");
+        }
+        assert_eq!(
+            ask_grant(&cp, &owner, &path, "Request output again"),
+            operation
+        );
+        let next = offered_card(tmp.path(), &operation);
+        assert_ne!(first, next, "a closed card id must never be reused");
+        assert_eq!(
+            ask_grant(&cp, &owner, &path, "Same live request"),
+            operation
+        );
+        assert_eq!(decide(&first, "allow"), "stale");
+        assert_eq!(decide(&first, "decline"), "stale");
+        assert_eq!(offered_card(tmp.path(), &operation), next);
+        assert!(tunel_cp::testing::grant_operation(&cp, &operation).is_none());
+        drop(peer);
+        drop(cp);
+        let reopened = cp_with_launcher(tmp.path(), Arc::new(LifecycleRecordingLauncher::new()));
+        assert_eq!(
+            tunel_cp::testing::approve_write_grant(&reopened, &owner, &next, &operation, "decline"),
+            "declined"
+        );
+        assert!(tunel_cp::testing::pending_on_disk(&tmp.path().join("registry.json")).is_empty());
+    }
+}
+
+#[test]
+fn concurrent_identical_offers_publish_one_card_and_one_trace() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, root, owner) = authority_fixture(tmp.path());
+    let cp = cp_with_launcher(tmp.path(), Arc::new(LiveRecordingLauncher));
+    let _peer = tunel_cp::testing::connect_shim(&cp, &owner);
+    let (observed, events) = std::sync::mpsc::channel();
+    let (release, parked) = std::sync::mpsc::channel();
+    let parked = Mutex::new(parked);
+    let first = AtomicBool::new(true);
+    tunel_cp::testing::set_grant_gate_hook(
+        &cp,
+        Arc::new(move |point| {
+            if point == "write-offer-after-miss" {
+                let park = first.swap(false, Ordering::SeqCst);
+                observed.send(point).unwrap();
+                if park {
+                    parked.lock().unwrap().recv_timeout(WAIT).unwrap();
+                }
+            } else if point == "write-offer-contended" {
+                observed.send(point).unwrap();
+            }
+        }),
+    );
+    let (operation, signal) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| ask_grant(&cp, &owner, &root, "Write report"));
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), "write-offer-after-miss");
+        let b = scope.spawn(|| ask_grant(&cp, &owner, &root, "Write a different report"));
+        let signal = events.recv_timeout(WAIT).unwrap();
+        release.send(()).unwrap();
+        let operation = a.join().unwrap();
+        assert_eq!(b.join().unwrap(), operation);
+        (operation, signal)
+    });
+    let id = offered_card(tmp.path(), &operation);
+    assert_eq!(signal, "write-offer-contended");
+    assert_eq!(
+        tunel_cp::testing::pending_approval_counts(&cp).get(&owner),
+        Some(&1)
+    );
+    tunel_cp::testing::set_session(&cp, &owner, "different-session").unwrap();
+    assert!(matches!(
+        tunel_cp::testing::request_access(&cp, &owner, root.to_str().unwrap(), "Changed session"),
+        tunel_cp::adapter::McpResponse::Refused {
+            reason: tunel_cp::adapter::RequestAccessRefusalReason::ExistingRequestBindingChanged,
+            ..
+        }
+    ));
+    assert_eq!(
+        tunel_cp::testing::approve_write_grant(&cp, &owner, &id, &operation, "decline"),
+        "declined"
+    );
+    assert!(tunel_cp::testing::pending_on_disk(&tmp.path().join("registry.json")).is_empty());
+    drop(cp);
+    let store = tunel_cp::store::TraceStore::open(&tmp.path().join("store"), u64::MAX).unwrap();
+    let cards: Vec<_> = store
+        .range(&format!("trace/{owner}"), 0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter_map(|f| f.body)
+        .filter(|body| body["subtype"] == "approval_request")
+        .map(|body| body["request_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(cards, [id]);
+}
+
+fn register_launch(
+    cp: &Arc<tunel_cp::daemon::Cp>,
+    owner: &str,
+    sandbox: ResolvedSandbox,
+) -> UnixStream {
+    let authority = tunel_cp::testing::resident_record(cp, owner)
+        .unwrap()
+        .unwrap()
+        .execution
+        .authority;
+    let peer = tunel_cp::testing::connect_shim(cp, owner);
+    tunel_cp::testing::deliver_registered_shim_message(
+        cp,
+        tunel_cp::adapter::ShimToCp::SessionStarted {
+            model_id: owner.into(),
+            session_id: "session-8".into(),
+            authority_generation: authority.launch_generation,
+            authority_revision: Some(authority.launch_policy.unwrap().revision),
+            resolved_sandbox: Some(sandbox),
+        },
+    )
+    .unwrap();
+    let row = tunel_cp::testing::resident_record(cp, owner)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, ResidentState::Running);
+    assert!(row.execution.authority.can_delegate());
+    peer
+}
+
+fn signed_grant(cp: &Arc<tunel_cp::daemon::Cp>, owner: &str, id: &str, nonce: &str) {
+    let frame = signed_approval_frame(serde_json::json!({
+        "action":"approval_response", "model_id":owner, "request_id":id,
+        "target_kind":"write_grant", "decision":"allow", "nonce":nonce,
+    }));
+    tunel_cp::testing::deliver(
+        cp,
+        proto::link::TunToCp::Inbound {
+            device_id: "device-1".into(),
+            frame,
+        },
+    )
+    .unwrap();
+    grant_workers_finish(cp);
+}
+
+fn grant_and_register(
+    tmp: &std::path::Path,
+    cp: &Arc<tunel_cp::daemon::Cp>,
+    owner: &str,
+    name: &str,
+) -> (String, UnixStream) {
+    let path = tmp.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    let op = ask_grant(cp, owner, &path, "Write generated reports");
+    signed_grant(cp, owner, &offered_card(tmp, &op), name);
+    let operation = tunel_cp::testing::grant_operation(cp, &op).expect("signed grant admitted");
+    assert_eq!(operation.phase, GrantPhase::AwaitingRegistration);
+    let peer = register_launch(cp, owner, ResolvedSandbox::Unrestricted);
+    let stored = tunel_cp::testing::grant_operation(cp, &op).unwrap();
+    assert_eq!(stored.phase, GrantPhase::Effective);
+    assert!(stored
+        .registered_desired_policy
+        .unwrap()
+        .writable_roots
+        .contains(&path));
+    (op, peer)
+}
+
+fn pick_up(cp: &Arc<tunel_cp::daemon::Cp>, owner: &str, sandbox: ResolvedSandbox) -> UnixStream {
+    assert_eq!(
+        cp.stop_resident(owner, tunel_cp::daemon::StopMode::Stop)
+            .unwrap(),
+        "stopped"
+    );
+    assert_eq!(
+        tunel_cp::testing::resume_resident(cp, owner, None).unwrap(),
+        "resumed"
+    );
+    register_launch(cp, owner, sandbox)
+}
+
+#[test]
+fn a_refused_grant_after_pick_up_remains_answerable_without_a_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = ResolvedSandbox::Restricted {
+        writable_roots: vec![tmp.path().to_owned()],
+    };
+    let (_, path, owner) = authority_fixture(tmp.path());
+    let launcher = Arc::new(LifecycleRecordingLauncher::new());
+    let cp = cp_with_launcher(tmp.path(), launcher.clone());
+    let _initial = tunel_cp::testing::connect_shim(&cp, &owner);
+    let (first, _effective) = grant_and_register(tmp.path(), &cp, &owner, "first");
+    let _new_peer = pick_up(&cp, &owner, sandbox.clone());
+    let stored = tunel_cp::testing::grant_operation(&cp, &first).unwrap();
+    let authority = tunel_cp::testing::resident_record(&cp, &owner)
+        .unwrap()
+        .unwrap()
+        .execution
+        .authority;
+    assert_ne!(
+        authority.effective_generation.as_deref(),
+        Some(stored.replacement_generation.as_str())
+    );
+    let current = authority.effective.unwrap();
+    assert_eq!(current.revision, stored.desired_revision);
+    assert_eq!(current.sandbox, sandbox);
+    let op = ask_grant(&cp, &owner, &path, "Write new reports");
+    let card = offered_card(tmp.path(), &op);
+    let launches = launcher.launches.lock().unwrap().len();
+    let decision = |word| tunel_cp::testing::approve_write_grant(&cp, &owner, &card, &op, word);
+    assert_eq!(decision("allow"), "invalid");
+    assert_eq!(offered_card(tmp.path(), &op), card);
+    assert!(tunel_cp::testing::grant_operation(&cp, &op).is_none());
+    assert_eq!(tunel_cp::testing::grant_worker_claim_count(&cp), 0);
+    assert_eq!(launcher.launches.lock().unwrap().len(), launches);
+    assert_eq!(decision("decline"), "declined");
+}
+
+#[test]
+fn grant_io_failure_preserves_the_offer_for_decline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cp, _peer, owner, op, _) =
+        connected_pending_grant(tmp.path(), Arc::new(LifecycleRecordingLauncher::new()));
+    let card = offered_card(tmp.path(), &op);
+    let path = GrantStore::path_under_store(&tmp.path().join("store"));
+    std::fs::create_dir_all(path).unwrap();
+    let decision = |word| tunel_cp::testing::approve_write_grant(&cp, &owner, &card, &op, word);
+    assert_eq!(decision("allow"), "busy");
+    assert_eq!(offered_card(tmp.path(), &op), card);
+    assert!(tunel_cp::testing::grant_operation(&cp, &op).is_none());
+    assert_eq!(decision("decline"), "declined");
+}
+
+#[test]
+fn an_unanswered_offer_does_not_hold_up_another_resident() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (policy, path, owner) = authority_fixture(tmp.path());
+    let other = "owner-2";
+    {
+        let mut registry = Registry::load_or_create(&tmp.path().join("registry.json")).unwrap();
+        let mut row = registry.get(&owner).unwrap().clone();
+        row.model_id = other.into();
+        row.unit = tunel_cp::launcher::unit_for(other);
+        row.session_id = Some("session-9".into());
+        row.execution = Default::default();
+        registry.insert(row).unwrap();
+        registry
+            .set_launch_authority(other, "other-generation", policy.clone())
+            .unwrap();
+        assert!(registry
+            .register_authority(
+                other,
+                "other-generation",
+                &policy.revision,
+                ResolvedSandbox::Unrestricted
+            )
+            .unwrap());
+    }
+    let cp = cp_with_launcher(tmp.path(), Arc::new(LiveRecordingLauncher));
+    let _peer = tunel_cp::testing::connect_shim(&cp, &owner);
+    let _other_peer = tunel_cp::testing::connect_shim(&cp, other);
+    let first = ask_grant(&cp, &owner, &path, "Report one");
+    let second = ask_grant(&cp, other, &path, "Report two");
+    assert_ne!(
+        offered_card(tmp.path(), &first),
+        offered_card(tmp.path(), &second)
+    );
+    assert_eq!(
+        tunel_cp::testing::pending_on_disk(&tmp.path().join("registry.json")).len(),
+        2
+    );
+}
+
+#[test]
+fn registration_cannot_replace_the_session_between_revalidation_and_admission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cp, _peer, owner, op, _) =
+        connected_pending_grant(tmp.path(), Arc::new(LifecycleRecordingLauncher::new()));
+    let card = offered_card(tmp.path(), &op);
+    let (events, observed) = std::sync::mpsc::channel();
+    let (release, parked) = std::sync::mpsc::channel();
+    let parked = Mutex::new(parked);
+    tunel_cp::testing::set_grant_gate_hook(
+        &cp,
+        Arc::new(move |point| match point {
+            "write-grant-approval-after-revalidation" => {
+                events.send(point).unwrap();
+                parked.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            "session-started-before-atomic-registration" => events.send(point).unwrap(),
+            _ => {}
+        }),
+    );
+    std::thread::scope(|scope| {
+        let approval = scope
+            .spawn(|| tunel_cp::testing::approve_write_grant(&cp, &owner, &card, &op, "allow"));
+        assert_eq!(
+            observed.recv_timeout(WAIT).unwrap(),
+            "write-grant-approval-after-revalidation"
+        );
+        let locked = cp.grant_registry_is_locked_for_test();
+        let registration = scope.spawn(|| {
+            tunel_cp::testing::deliver_registered_shim_message(
+                &cp,
+                tunel_cp::adapter::ShimToCp::SessionStarted {
+                    model_id: owner.clone(),
+                    session_id: "changed".into(),
+                    authority_generation: None,
+                    authority_revision: None,
+                    resolved_sandbox: None,
+                },
+            )
+        });
+        let contender = observed.recv_timeout(WAIT);
+        let still_locked = cp.grant_registry_is_locked_for_test();
+        release.send(()).unwrap();
+        assert!(
+            locked && still_locked,
+            "registry must remain locked through admission"
+        );
+        assert_eq!(
+            contender.unwrap(),
+            "session-started-before-atomic-registration"
+        );
+        assert_eq!(approval.join().unwrap(), "pending");
+        registration.join().unwrap().unwrap();
+    });
+    let grant = tunel_cp::testing::grant_operation(&cp, &op).unwrap();
+    assert_eq!(grant.owner_generation, "generation-1");
+    assert_eq!(grant.resumable_session.as_deref(), Some("session-8"));
+}
+
+#[test]
+fn registry_io_failure_keeps_the_card_for_decline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(LifecycleRecordingLauncher::new());
+    let (cp, _peer, owner, op, _) = connected_pending_grant(tmp.path(), launcher.clone());
+    let card = offered_card(tmp.path(), &op);
+    let decide = |word| tunel_cp::testing::approve_write_grant(&cp, &owner, &card, &op, word);
+    let registry = tmp.path().join("registry.json");
+    let backup = tmp.path().join("saved-registry");
+    let pending = tunel_cp::pending::path_beside(&registry);
+    let before = std::fs::read(&pending).unwrap();
+    std::fs::rename(&registry, &backup).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    let result = decide("allow");
+    std::fs::remove_dir(&registry).unwrap();
+    std::fs::rename(backup, &registry).unwrap();
+    assert_eq!(result, "busy");
+    assert_eq!(std::fs::read(pending).unwrap(), before);
+    assert!(tunel_cp::testing::grant_operation(&cp, &op).is_none());
+    assert!(launcher.launches.lock().unwrap().is_empty());
+    assert_eq!(decide("decline"), "declined");
+}
+
+#[test]
+fn recover_a_linked_grant_to_registration_or_rollback_and_extend_the_result() {
+    for rollback in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, path, owner) = authority_fixture(tmp.path());
+        let launcher = Arc::new(LifecycleRecordingLauncher::new());
+        let (first, authority) = {
+            let cp = cp_with_launcher(tmp.path(), launcher.clone());
+            let _initial = tunel_cp::testing::connect_shim(&cp, &owner);
+            let (first, _effective) = grant_and_register(tmp.path(), &cp, &owner, "first");
+            let _picked = pick_up(&cp, &owner, ResolvedSandbox::Unrestricted);
+            let row = tunel_cp::testing::resident_record(&cp, &owner)
+                .unwrap()
+                .unwrap();
+            (first, row.execution.authority)
+        };
+        let policy = authority.effective.unwrap();
+        let mut op = GrantOperation::new(
+            owner.clone(),
+            authority.effective_generation.unwrap(),
+            path,
+            policy.revision.clone(),
+            policy,
+            vec![],
+            proto::harness::Harness::ClaudeCode,
+            "replacement-after-pickup".into(),
+        )
+        .unwrap();
+        op.resumable_session = Some("session-8".into());
+        let id = op.id.clone();
+        let dir = tmp.path().join("store");
+        GrantStore::open(&dir)
+            .unwrap()
+            .write_linked_fixture(op)
+            .unwrap();
+
+        let cp = cp_with_launcher(tmp.path(), launcher.clone());
+        let stored = || tunel_cp::testing::grant_operation(&cp, &id).unwrap();
+        assert_eq!(stored().phase, GrantPhase::ApprovedDesired);
+        assert_eq!(stored().predecessor_id.as_ref(), Some(&first));
+        tunel_cp::testing::recover_write_grants(&cp);
+        grant_workers_finish(&cp);
+        assert_eq!(stored().phase, GrantPhase::AwaitingRegistration);
+        if rollback {
+            let _peer = tunel_cp::testing::connect_shim(&cp, &owner);
+            tunel_cp::testing::deliver_registered_shim_message(
+                &cp,
+                tunel_cp::adapter::ShimToCp::SessionStarted {
+                    model_id: owner.clone(),
+                    session_id: "session-8".into(),
+                    authority_generation: Some(stored().replacement_generation),
+                    authority_revision: Some(stored().desired_revision),
+                    resolved_sandbox: Some(ResolvedSandbox::Restricted {
+                        writable_roots: vec![tmp.path().join("workspace")],
+                    }),
+                },
+            )
+            .unwrap();
+            grant_workers_finish(&cp);
+            assert_eq!(stored().phase, GrantPhase::RollingBack);
+            assert!(stored().replacement_stopped);
+        }
+        let _registered = register_launch(&cp, &owner, ResolvedSandbox::Unrestricted);
+        let done = stored();
+        let (expected, generation) = if rollback {
+            (GrantPhase::Failed, done.rollback_generation.unwrap())
+        } else {
+            (GrantPhase::Effective, done.replacement_generation)
+        };
+        assert_eq!(done.phase, expected);
+        drop(cp);
+
+        let reopened = cp_with_launcher(tmp.path(), launcher);
+        let _peer = tunel_cp::testing::connect_shim(&reopened, &owner);
+        let terminal = tunel_cp::testing::grant_operation(&reopened, &id).unwrap();
+        assert_eq!(terminal.phase, expected);
+        assert_eq!(terminal.predecessor_id.as_ref(), Some(&first));
+        let (third, _third_peer) = grant_and_register(tmp.path(), &reopened, &owner, "third");
+        let next = tunel_cp::testing::grant_operation(&reopened, &third).unwrap();
+        assert_eq!(next.owner_generation, generation);
+        assert_eq!(next.predecessor_id, None);
+    }
+}
+
+#[test]
+fn signed_grants_follow_repeated_pick_up_and_interrupt_across_a_reopen() {
+    use tunel_cp::daemon::StopMode;
+    for interrupt in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, path, owner) = authority_fixture(tmp.path());
+        let launcher = Arc::new(LifecycleRecordingLauncher::new());
+        let cp = cp_with_launcher(tmp.path(), launcher.clone());
+        let _initial = tunel_cp::testing::connect_shim(&cp, &owner);
+        let (first, _effective) = grant_and_register(tmp.path(), &cp, &owner, "first");
+        let prior = tunel_cp::testing::grant_operation(&cp, &first).unwrap();
+        let old = ask_grant(&cp, &owner, &path, "Write report before restart");
+        let card = offered_card(tmp.path(), &old);
+        let _live = if interrupt {
+            assert_eq!(
+                cp.stop_resident(&owner, StopMode::Interrupt).unwrap(),
+                "interrupted"
+            );
+            register_launch(&cp, &owner, ResolvedSandbox::Unrestricted)
+        } else {
+            let _picked = pick_up(&cp, &owner, ResolvedSandbox::Unrestricted);
+            pick_up(&cp, &owner, ResolvedSandbox::Unrestricted)
+        };
+        signed_grant(&cp, &owner, &card, "old-offer");
+        assert!(tunel_cp::testing::grant_operation(&cp, &old).is_none());
+        let (second, _second_peer) = grant_and_register(tmp.path(), &cp, &owner, "generated");
+        let linked = tunel_cp::testing::grant_operation(&cp, &second).unwrap();
+        assert_ne!(linked.owner_generation, prior.replacement_generation);
+        assert_eq!(linked.predecessor_id.as_ref(), Some(&first));
+        assert_eq!(
+            Some(&linked.effective_policy),
+            prior.registered_desired_policy.as_ref()
+        );
+        assert_eq!(
+            tunel_cp::testing::grant_operation(&cp, &first)
+                .unwrap()
+                .replacement_generation,
+            prior.replacement_generation
+        );
+        drop(cp);
+        let reopened = cp_with_launcher(tmp.path(), launcher);
+        let _peer = tunel_cp::testing::connect_shim(&reopened, &owner);
+        let (third, _third_peer) = grant_and_register(tmp.path(), &reopened, &owner, "third");
+        let direct = tunel_cp::testing::grant_operation(&reopened, &third).unwrap();
+        assert_eq!(direct.owner_generation, linked.replacement_generation);
+        assert_eq!(direct.predecessor_id, None);
+        assert_eq!(
+            tunel_cp::testing::grant_operation(&reopened, &second)
+                .unwrap()
+                .predecessor_id,
+            Some(first)
+        );
+    }
 }

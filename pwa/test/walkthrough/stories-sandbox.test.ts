@@ -173,8 +173,10 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     phone.slide('[data-send]');
     await phone.until('the write-access request reaches its approval card', () => phone.$('[data-write-grant]'), 15000);
     const requestId = phone.$('[data-write-grant]')?.closest('[data-approval]')?.getAttribute('data-approval');
-    if (!requestId?.startsWith('grant-')) throw new Error('the write-grant card has no operation identity');
-    const operationId = requestId.slice('grant-'.length);
+    const operationId = phone.$('[data-write-grant]')?.getAttribute('data-write-grant');
+    if (!requestId?.startsWith('grant-') || !operationId || requestId === 'grant-' + operationId) {
+      throw new Error('expected distinct offer and operation identities on the write-grant card');
+    }
 
     // Enable failure after launch so the write-grant restart, rather than the initial
     // launch, encounters the unavailable sandbox.

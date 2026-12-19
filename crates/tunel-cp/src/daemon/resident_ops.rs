@@ -333,6 +333,11 @@ impl super::Cp {
                 harness: record.harness,
                 resumable_session: session_id.clone(),
             };
+            #[cfg(feature = "testing")]
+            if self.approvals.write_offer_is_locked() {
+                self.test_hooks.grant_gate("write-offer-contended");
+            }
+            let _offer = self.approvals.lock_write_offer();
             match self
                 .approvals
                 .existing_write_grant(owner_id, &binding, proto::frame::now_ms())
@@ -353,6 +358,8 @@ impl super::Cp {
                     self.save_pending_checked()?;
                 }
             }
+            #[cfg(feature = "testing")]
+            self.test_hooks.grant_gate("write-offer-after-miss");
             let card = crate::approval::ApprovalCard::WriteGrant {
                 operation_id: operation_id.clone(),
                 owner_id: owner_id.to_owned(),
@@ -369,7 +376,10 @@ impl super::Cp {
                 owner_scope: "independent-resident unit".into(),
                 consequence: "The resident unit will stop and restart with this exact path writable. Interrupted work must be reevaluated.".into(),
             };
-            let request_id = format!("grant-{}", operation_id);
+            // The operation identifies the expansion. Each new decision needs
+            // its own signed target, even after an identical offer expires.
+            let request_id = format!("grant-{}", hex::encode(rand::random::<[u8; 16]>()));
+
             let request = crate::approval::ApprovalRequest {
                 request_id: request_id.clone(),
                 tool_use_id: None,

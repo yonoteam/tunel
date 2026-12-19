@@ -173,8 +173,10 @@ runIf('approval-replacement-sandbox-out-of-date: a write grant whose restart is 
     await screen.waitForSelector('[data-write-grant]', 30_000);
     const requestId = await page.locator('[data-write-grant]').first()
       .evaluate((card) => card.closest('[data-approval]')?.getAttribute('data-approval') ?? '');
-    if (!requestId.startsWith('grant-')) throw new Error('the write-grant card has no operation identity');
-    const operationId = requestId.slice('grant-'.length);
+    const operationId = await page.locator('[data-write-grant]').first().getAttribute('data-write-grant');
+    if (!requestId?.startsWith('grant-') || !operationId || requestId === 'grant-' + operationId) {
+      throw new Error('expected distinct offer and operation identities on the write-grant card');
+    }
 
     // Refuse only the restart that applies the grant, after the initial launch succeeds.
     stack.refuseSandbox(true);

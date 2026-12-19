@@ -257,6 +257,24 @@ function sheetAfterTree(
   return before.tree?.roots.includes(confirming) === true ? null : confirming;
 }
 
+/** Either a lookup or a map can announce the new generation first. The
+ * second observation is already current and cannot initiate the refresh. */
+function onFinishedGeneration(
+  s: AppState, topId: string, beforeRows: ReturnType<typeof allRows>, effects: Effect[],
+): AppState {
+  const generation = s.finished.generations.get(topId)!;
+  const tree = generationStillValid(s.removal.tree, topId, generation);
+  const bulkRemoval = generationStillValid(s.bulkRemoval, topId, generation);
+  const parentId = s.navigation.openModel;
+  if (s.navigation.conversationPane === 'spawned' && parentId !== null
+    && topLevelId(beforeRows, parentId) === topId
+    && (s.finished.rows.has(parentId) || s.activity.models.some((row) => row.id === parentId))) {
+    effects.push({ kind: 'send-finished-list', parentId, topId });
+  }
+  return { ...s, bulkRemoval, removal: { ...s.removal, tree,
+    confirming: sheetAfterTree(s.removal.tree, tree, s.removal.confirming) } };
+}
+
 function knownRemovalTops(s: AppState, ids: readonly string[]): string[] {
   const rows = allRows(s);
   return [...new Set(ids.map((id) => topLevelId(rows, id))
@@ -460,33 +478,11 @@ function applyEvent(s: AppState, e: AppEvent, removedEditor?: EditedReport): Tra
             finished = generationChanged(finished, row.id, generation);
             if (previous !== undefined && previous !== generation) changedTop.add(row.id);
           }
-          for (const topId of changedTop) {
-            const generation = finished.generations.get(topId) ?? '';
-            const headerTouches = n.removal.tree.tree?.pending.some((entry) => entry.topId === topId)
-              || n.removal.tree.tree?.generations.has(topId) === true;
-            const landingTouches = n.bulkRemoval.tree?.pending.some((entry) => entry.topId === topId)
-              || n.bulkRemoval.tree?.generations.has(topId) === true;
-            if (headerTouches) {
-              const tree = generationStillValid(n.removal.tree, topId, generation);
-              n = { ...n, removal: {
-                ...n.removal,
-                tree,
-                confirming: sheetAfterTree(n.removal.tree, tree, n.removal.confirming),
-              } };
-            }
-            if (landingTouches) n = { ...n,
-              bulkRemoval: generationStillValid(n.bulkRemoval, topId, generation) };
-          }
-          n = { ...n, finished };
-          const retained = retainOpenRoute(n, n.finished, beforeRows);
+          const retained = retainOpenRoute(n, finished, beforeRows);
           n = { ...n, finished: retained.finished };
           effects.push(...retained.effects);
-          const openTop = n.navigation.openModel === null ? undefined
-            : topLevelId(beforeRows, n.navigation.openModel);
-          if (n.navigation.conversationPane === 'spawned' && n.navigation.openModel !== null
-            && openTop !== undefined && changedTop.has(openTop)) {
-            effects.push({ kind: 'send-finished-list', parentId: n.navigation.openModel,
-              topId: openTop });
+          for (const topId of changedTop) {
+            n = onFinishedGeneration(n, topId, beforeRows, effects);
           }
           const rows = allRows(n);
           n = { ...n, navigation: reconcileSpawnedNavigation(
@@ -1052,37 +1048,58 @@ function applyEvent(s: AppState, e: AppEvent, removedEditor?: EditedReport): Tra
         ? pageArrived(s.finished, e.answer.nonce, e.answer)
         : rowsById(s.finished, e.answer.nonce, e.answer);
       if (changed.state === s.finished) return { state: s, effects: askEffects(changed.asks) };
-      const withFinished = { ...s, finished: changed.state };
+      let withFinished = { ...s, finished: changed.state };
+      const refresh: Effect[] = [];
+      if (request?.kind === 'ids') {
+        const previous = s.finished.generations.get(request.topId);
+        if (previous !== undefined && previous !== changed.state.generations.get(request.topId)) {
+          withFinished = onFinishedGeneration(withFinished, request.topId, allRows(s), refresh);
+        }
+      }
+      const { removal, bulkRemoval } = withFinished;
       const rows = allRows(withFinished);
+      // A map can retain the old count until this lookup returns. Reconcile
+      // the pane only, since other ancestors may still be awaiting lookup.
+      if (s.navigation.conversationPane === 'spawned' && 'entries' in e.answer
+        && e.answer.entries.some((entry) => entry.id === s.navigation.openModel && 'row' in entry)) {
+        const { conversationPane } = reconcileSpawnedNavigation(
+          s.navigation, rows, projectionOwnerIds(s.trace),
+        );
+        withFinished = { ...withFinished, navigation: { ...s.navigation, conversationPane } };
+      }
       const headerRootsValid = treeRemovalRootsStillEligible(
-        s.removal.tree, rows, (root, all) => canRemoveConversation(root, all),
+        removal.tree, rows, (root, all) => canRemoveConversation(root, all),
       );
       const landingRootsValid = treeRemovalRootsStillEligible(
-        s.bulkRemoval, rows, (root, all) => s.bulkRemoval.scope !== undefined
-          && isBulkRemovalEligible(root, s.bulkRemoval.scope, all),
+        bulkRemoval, rows, (root, all) => bulkRemoval.scope !== undefined
+          && isBulkRemovalEligible(root, bulkRemoval.scope, all),
       );
-      const headerAdvanced = headerChanged || !headerRootsValid ? cancelTreeRemoval(s.removal.tree)
-        : advanceTreeRemoval(s.removal.tree, changed.state, rows);
-      const landingAdvanced = landingChanged || !landingRootsValid ? cancelTreeRemoval(s.bulkRemoval)
-        : advanceTreeRemoval(s.bulkRemoval, changed.state, rows);
+      const headerAdvanced = removal.tree.request?.state === 'pending'
+        ? { state: removal.tree, effects: [] }
+        : headerChanged || !headerRootsValid ? cancelTreeRemoval(removal.tree)
+        : advanceTreeRemoval(removal.tree, changed.state, rows);
+      const landingAdvanced = bulkRemoval.request?.state === 'pending'
+        ? { state: bulkRemoval, effects: [] }
+        : landingChanged || !landingRootsValid ? cancelTreeRemoval(bulkRemoval)
+        : advanceTreeRemoval(bulkRemoval, changed.state, rows);
       const header = revalidateTreeRemoval(
         headerAdvanced.state, rows, (root, all) => canRemoveConversation(root, all),
       );
       const landing = revalidateTreeRemoval(
         landingAdvanced.state, rows,
-        (root, all) => s.bulkRemoval.scope !== undefined
-          && isBulkRemovalEligible(root, s.bulkRemoval.scope, all),
+        (root, all) => bulkRemoval.scope !== undefined
+          && isBulkRemovalEligible(root, bulkRemoval.scope, all),
       );
       const root = header.state.tree?.roots[0];
       return { state: { ...withFinished,
-          removal: { ...s.removal, tree: header.state,
+          removal: { ...removal, tree: header.state,
             confirming: header.state.tree === undefined
-              ? sheetAfterTree(s.removal.tree, header.state, s.removal.confirming)
+              ? sheetAfterTree(removal.tree, header.state, removal.confirming)
               : header.state.confirming && root !== undefined
-                && (s.removal.confirming === null || s.removal.confirming === root)
-                ? root : s.removal.confirming },
+                && (removal.confirming === null || removal.confirming === root)
+                ? root : removal.confirming },
           bulkRemoval: landing.state,
-        }, effects: [...(headerChanged || landingChanged ? [] : askEffects(changed.asks)),
+        }, effects: [...refresh, ...(headerChanged || landingChanged ? [] : askEffects(changed.asks)),
           ...(header.state.tree ? headerAdvanced.effects : []),
           ...(landing.state.tree ? landingAdvanced.effects : [])] };
     }
